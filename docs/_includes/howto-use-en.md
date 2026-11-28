@@ -27,7 +27,31 @@ Requires Rust 1.70+ and macOS (arm64 or x86_64). No Linux/Windows support.
 
 ---
 
-## Quick Start
+## First cleanup: `sasurahime web`
+
+`sasurahime web` is available in v0.5.0 and later. On earlier versions, use the CLI steps in the next section.
+
+1. **Start the browser UI:**
+   ```bash
+   sasurahime web
+   ```
+   Your browser opens automatically.
+
+2. **Browse the scan:** the **Scan** tab shows cached sizes per target with the reclaimable total.
+
+3. **Pick a target and run a dry-run:** the page shows a preview of what would be removed.
+
+4. **Confirm:** press **confirm** when you are happy with the preview. Files go to the macOS Trash, so you can restore them from Finder.
+
+Stop the server with `Ctrl-C` in the terminal. It listens on `127.0.0.1` only and sends nothing anywhere.
+
+See [Web UI]({{ '/WEB-UI' | relative_url }}) for details.
+
+---
+
+## Using the CLI
+
+Use these steps when you want to stay in the terminal or build cleanup into a script.
 
 1. **Scan — see what's taking space (no deletion):**
    ```bash
@@ -49,6 +73,18 @@ That's it. Files go to macOS Trash by default — recoverable from Finder.
 ---
 
 ## Commands
+
+### `sasurahime web`
+
+Open a local browser UI for scanning and cleaning.
+
+```bash
+sasurahime web --no-open      # don't open the browser (print the address only)
+sasurahime web --port 8080    # fixed port (default is an empty one picked by the OS)
+sasurahime web --frozen       # read-only mode: browsing and previews work, changes are refused
+```
+
+See [Web UI]({{ '/WEB-UI' | relative_url }}) for details.
 
 ### `sasurahime scan`
 
@@ -551,6 +587,9 @@ last modified > 90 days ago) are hidden.
 ## Examples
 
 ```bash
+# Browser UI: scan, preview, and clean
+sasurahime web
+
 # Quick overview of reclaimable space
 sasurahime scan
 
@@ -582,7 +621,7 @@ sasurahime
 
 ---
 
-📖 See also: [Supported Targets]({{ '/SUPPORTED' | relative_url }}) · [How to Add a Target]({{ '/HOWTO-ADD-target' | relative_url }})
+📖 See also: [Supported Targets]({{ '/SUPPORTED' | relative_url }}) · [How to Add a Target]({{ '/HOWTO-ADD-target' | relative_url }}) · [Web UI]({{ '/WEB-UI' | relative_url }})
 
 </div>
 

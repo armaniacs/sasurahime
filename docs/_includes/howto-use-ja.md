@@ -27,9 +27,32 @@ Rust 1.70+ と macOS（arm64 または x86_64）が必要です。Linux/Windows 
 
 ---
 
-## クイックスタート
+## はじめての掃除: `sasurahime web`
 
-1. **スキャン — 何がディスクを使っているか確認（削除なし）:**
+`sasurahime web` は v0.5.0 以降で使えます。それより前のバージョンでは次節の CLI 手順を使ってください。
+
+1. **ターミナルで起動します。** ブラウザが自動で開き、URL に一度だけ使えるサインインコードが付きます。
+   ```bash
+   sasurahime web
+   ```
+
+2. **ブラウザで走査結果を見ます。** 対象ごとのキャッシュ量と、削除できる量の合計が表示されます。
+
+3. **対象を選び、まず `dry_run` で削除内容を確かめます。**
+
+4. **内容に納得してから確定を押します。** 削除したファイルは既定で macOS のゴミ箱に入るので、Finder から復元できます。
+
+停止はターミナルで `Ctrl-C` を押します。待ち受けるのは `127.0.0.1` だけで、外部への送信はありません。
+
+詳しくは [Web UI]({% if page.lang == 'ja' %}{{ '/ja/WEB-UI' | relative_url }}{% else %}{{ '/WEB-UI' | relative_url }}{% endif %}) を参照してください。
+
+---
+
+## CLI で使う
+
+ターミナルだけで済ませたいときや、スクリプトに組み込むときは次の手順を使います。
+
+1. **スキャンして、何がディスクを使っているかを確かめる（削除はしない）:**
    ```bash
    sasurahime scan
    ```
@@ -44,11 +67,23 @@ Rust 1.70+ と macOS（arm64 または x86_64）が必要です。Linux/Windows 
    sasurahime clean brew
    ```
 
-以上です。ファイルはデフォルトで macOS のゴミ箱に移動されます — Finder から復元できます。
+以上です。ファイルはデフォルトで macOS のゴミ箱に移動されるので、Finder から復元できます。
 
 ---
 
 ## コマンド
+
+### `sasurahime web`
+
+ブラウザで操作するローカル UI を起動します。主なフラグは次のとおりです。
+
+```bash
+sasurahime web --no-open      # ブラウザを開かず URL だけ表示する
+sasurahime web --port 8080    # ポートを固定する (既定は空きポートを自動で割り当てる)
+sasurahime web --frozen       # 読み取り専用モード: 閲覧と試算は動き、変更は拒否する
+```
+
+詳しくは [Web UI]({% if page.lang == 'ja' %}{{ '/ja/WEB-UI' | relative_url }}{% else %}{{ '/WEB-UI' | relative_url }}{% endif %}) を参照してください。
 
 ### `sasurahime scan`
 
@@ -157,7 +192,7 @@ sasurahime clean logs
 
 OmniDiskSweeper 風のディスク探索コマンドです。よく知られたキャッシュ・データディレクトリをスキャンし、第1レベルのサブディレクトリ（＝アプリ名）ごとに使用量をまとめて、発見したものに対してその場でアクションを取れます。
 
-`scan` と異なり、`explore` は sasurahime がクリーナーを登録していないアプリのフォルダも含め **すべて** カバーします。「ディスクを食っているのは誰か？」を犯人不明の状態から調べるときに最適です。
+`scan` と異なり、`explore` は sasurahime がクリーナーを登録していないアプリのフォルダも含め **すべて** カバーします。何がディスクを使っているのか見当がつかない状態から調べるときに最適です。
 
 ```bash
 $ sasurahime explore --top 5
@@ -193,8 +228,8 @@ Select unmanaged entries to inspect:
 
 出力は2つのセクションに分かれています：
 
-- **Managed（管理済み）** — sasurahime がクリーン方法を知っているパス。エントリを選択すると即座に `sasurahime clean <target>` を実行します。クリーン後はテーブルが更新されたサイズで再表示されます。
-- **Not managed（未管理）** — それ以外のすべて。エントリを選択するとフルパスを表示（コピー用）し、Finder でフォルダを開くか確認します。
+- **Managed（管理済み）**: sasurahime にクリーン方法が登録されているパス。エントリを選択すると即座に `sasurahime clean <target>` を実行します。クリーン後はテーブルが更新されたサイズで再表示されます。
+- **Not managed（未管理）**: それ以外のすべて。エントリを選択するとフルパスを表示（コピー用）し、Finder でフォルダを開くか確認します。
 
 デフォルトのスキャン対象：`~/Library/Application Support/`・`~/Library/Caches/`・`~/.cache/`・`~/.local/share/`。サイズ 0（空）のディレクトリは表示されません。
 
@@ -234,8 +269,8 @@ TTY（ターミナル）が必要です。CI やスクリプトでは代わり�
 
 ### `sasurahime --yes`
 
-非インタラクティブモード — 確認なしですべての削除可能ターゲットをクリーンします。
-削除されるのは無人実行対象のみです。docker、npm、cargo、downloads などは scan に表示されますが、--yes では実行されません。
+非インタラクティブモードです。確認なしで、削除可能なすべてのターゲットをクリーンします。
+削除されるのは無人実行の対象だけです。docker、npm、cargo、downloads などは scan に表示されますが、`--yes` では実行されません。
 
 ```bash
 # すべてクリーン、確認なし
@@ -275,7 +310,7 @@ Recent cleanups:
 sasurahime stats --last 5
 ```
 
-履歴ファイルがない場合や破損している場合は、親切なメッセージとともに
+履歴ファイルがない場合や破損している場合は、その旨のメッセージを表示して
 終了コード 0 で正常終了します。
 
 ---
@@ -347,7 +382,7 @@ sasurahime scan --config /tmp/my-config.toml
 
 ## 設定ファイル
 
-sasurahime は `~/.config/sasurahime/config.toml` が存在すれば読み込みます。このファイルはオプションです — デフォルト値は日常的な使用に適しています。
+sasurahime は `~/.config/sasurahime/config.toml` が存在すれば読み込みます。このファイルはなくてもかまいません。デフォルト値は日常的な使用に適しています。
 
 ### 例：ログ保持期間を 30 日に変更
 
@@ -410,7 +445,7 @@ older_than_days = 14
 `larger_than_mb` は閾値未満のエントリをスキップします。
 `logs` が受け付けるのは `older_than_days` だけです。
 
-効かないフィルタは起動時に stderr へ 1 回だけまとめて表示されます。対象は、
+効かないフィルタは起動時に stderr へ 1 回だけまとめて表示されます。対象は
 コマンドベースのクリーナー（uv, brew, bun 等）、対話型のクリーナー
 （orphan-containers, library-caches, app-support）、`logs` の
 `larger_than_mb`、存在しないクリーナー名です。例:
@@ -474,12 +509,12 @@ exclude = ["access.log"]
 
 ### ゴミ箱モード（デフォルト）
 
-デフォルトでは、削除されたすべてのファイルは macOS のゴミ箱に送られます。以下を行わない限り、完全に消去されることはありません：
+デフォルトでは削除されたすべてのファイルが macOS のゴミ箱に送られます。以下を行わない限り、完全に消去されることはありません：
 
 - `--permanent` フラグを渡す
 - `~/.config/sasurahime/config.toml` で `trash_mode = false` を設定する
 
-これにより安全網が確保されます — 誤って削除したキャッシュは Finder から復元できます。
+そのため、誤って削除したキャッシュも Finder から復元できます。
 
 ### まず `--dry-run`
 
@@ -491,7 +526,7 @@ mise ランタイムの削除は、バージョンを削除する前にグロー
 
 ### macOS 不変フラグ（`uchg`）
 
-ディレクトリに macOS 不変フラグ（`uchg`）が設定されている場合 — パッケージマネージャやシステムキャッシュで一般的 — sasurahime は削除前に自動的に `chflags -R nouchg` を実行します。これはディレクトリを削除するすべてのクリーナーに適用されます。
+ディレクトリに macOS 不変フラグ（`uchg`）が設定されている場合（パッケージマネージャやシステムキャッシュでよくあります）、sasurahime は削除前に自動的に `chflags -R nouchg` を実行します。これはディレクトリを削除するすべてのクリーナーに適用されます。
 
 ### Xcode 実行中検出
 
@@ -515,6 +550,9 @@ mise ランタイムの削除は、バージョンを削除する前にグロー
 ## 実行例
 
 ```bash
+# ブラウザで走査結果を見て掃除する
+sasurahime web
+
 # 回収可能な容量の概要を表示
 sasurahime scan
 
@@ -546,7 +584,7 @@ sasurahime
 
 ---
 
-📖 関連ドキュメント: [対応ターゲット一覧]({% if page.lang == 'ja' %}{{ '/ja/SUPPORTED' | relative_url }}{% else %}{{ '/SUPPORTED' | relative_url }}{% endif %}) · [ターゲット追加方法]({% if page.lang == 'ja' %}{{ '/ja/HOWTO-ADD-target' | relative_url }}{% else %}{{ '/HOWTO-ADD-target' | relative_url }}{% endif %})
+📖 関連ドキュメント: [対応ターゲット一覧]({% if page.lang == 'ja' %}{{ '/ja/SUPPORTED' | relative_url }}{% else %}{{ '/SUPPORTED' | relative_url }}{% endif %}) · [ターゲット追加方法]({% if page.lang == 'ja' %}{{ '/ja/HOWTO-ADD-target' | relative_url }}{% else %}{{ '/HOWTO-ADD-target' | relative_url }}{% endif %}) · [Web UI]({% if page.lang == 'ja' %}{{ '/ja/WEB-UI' | relative_url }}{% else %}{{ '/WEB-UI' | relative_url }}{% endif %})
 
 </div>
 

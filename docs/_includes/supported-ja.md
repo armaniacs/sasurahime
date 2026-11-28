@@ -9,8 +9,8 @@ sasurahime は **55 のクリーンターゲット** を提供しています。
 削除されるのはキャッシュや古いバージョンのみで、現在使用中のランタイムやパッケージには触れません。
 
 ターゲットの一覧は `src/main.rs` の `define_cleaners!` 定義表から生成されます
-（唯一の源: `command_name` / `dry_run` / `is_special` / `ALL_TARGETS` とこの一覧は
-すべて行から導かれます）。追加方法は `docs/HOWTO-ADD-target.md` を参照してください。
+（`command_name` / `dry_run` / `is_special` / `ALL_TARGETS` とこの一覧は、
+すべてこの表の行から導かれます）。追加方法は `docs/HOWTO-ADD-target.md` を参照してください。
 
 ### クイックリファレンス
 
@@ -61,11 +61,11 @@ sasurahime は **55 のクリーンターゲット** を提供しています。
 | `logs` | N 日より古いログファイル |
 | `library-logs` | `~/Library/Logs/`（ヒューリスティック、対話的） |
 | `downloads` | `~/Downloads/` の古いファイル |
-| `ios-backup` | iOS バックアップ ― 対話的のみ、`--yes` では非実行 |
-| `apfs-snapshot` | APFS ローカル Time Machine スナップショット ― 対話的、`--all`、または `--thin` |
-| `orphan-containers` | アンインストール済みアプリの `~/Library/Containers` と `~/Library/Group Containers` の残骸 - 対話的のみ、`--yes` では実行しない |
-| `library-caches` | `~/Library/Caches/` のアプリ別一覧。既知アプリのキャッシュのみ削除可能 - 対話的のみ、`--yes` では非実行 |
-| `app-support` | `~/Library/Application Support/` 内の既知アプリのキャッシュ、対話的のみ、`--yes` では非実行 |
+| `ios-backup` | iOS バックアップ（対話的のみ、`--yes` では非実行） |
+| `apfs-snapshot` | APFS ローカル Time Machine スナップショット（対話的、`--all`、または `--thin`） |
+| `orphan-containers` | アンインストール済みアプリの `~/Library/Containers` と `~/Library/Group Containers` の残骸（対話的のみ、`--yes` では非実行） |
+| `library-caches` | `~/Library/Caches/` のアプリ別一覧。既知アプリのキャッシュのみ削除可能（対話的のみ、`--yes` では非実行） |
+| `app-support` | `~/Library/Application Support/` 内の既知アプリのキャッシュ（対話的のみ、`--yes` では非実行） |
 | `trash` | `~/.Trash` のサイズを報告（スキャンのみ） |
 
 ---
@@ -177,7 +177,7 @@ sasurahime は **55 のクリーンターゲット** を提供しています。
 
 ## 5. `sasurahime clean bun`
 
-**カテゴリ:** Sprint 3 ― Generic caches
+**カテゴリ:** Sprint 3（Generic caches）
 
 **削除対象:** [Bun](https://bun.sh/) のパッケージキャッシュ。
 
@@ -196,7 +196,7 @@ sasurahime は **55 のクリーンターゲット** を提供しています。
 
 ## 6. `sasurahime clean go`
 
-**カテゴリ:** Sprint 3 ― Generic caches
+**カテゴリ:** Sprint 3（Generic caches）
 
 **削除対象:** [Go](https://go.dev/) のビルドキャッシュ。
 
@@ -215,7 +215,7 @@ sasurahime は **55 のクリーンターゲット** を提供しています。
 
 ## 7. `sasurahime clean pip`
 
-**カテゴリ:** Sprint 3 ― Generic caches
+**カテゴリ:** Sprint 3（Generic caches）
 
 **削除対象:** [pip](https://pip.pypa.io/) のパッケージキャッシュ。
 
@@ -234,7 +234,7 @@ sasurahime は **55 のクリーンターゲット** を提供しています。
 
 ## 8. `sasurahime clean node-gyp`
 
-**カテゴリ:** Sprint 3 ― Generic caches
+**カテゴリ:** Sprint 3（Generic caches）
 
 **削除対象:** [node-gyp](https://github.com/nodejs/node-gyp) のビルドキャッシュディレクトリ。
 
@@ -257,7 +257,7 @@ sasurahime は **55 のクリーンターゲット** を提供しています。
 
 ## 9. `sasurahime clean npm`
 
-**カテゴリ:** Sprint 3 ― Generic caches
+**カテゴリ:** Sprint 3（Generic caches）
 
 **削除対象:** [npm](https://www.npmjs.com/) のパッケージキャッシュ。
 
@@ -276,7 +276,7 @@ sasurahime は **55 のクリーンターゲット** を提供しています。
 
 ## 10. `sasurahime clean yarn`
 
-**カテゴリ:** Sprint 3 ― Generic caches
+**カテゴリ:** Sprint 3（Generic caches）
 
 **削除対象:** [Yarn](https://yarnpkg.com/) のパッケージキャッシュ。
 
@@ -295,7 +295,7 @@ sasurahime は **55 のクリーンターゲット** を提供しています。
 
 ## 11. `sasurahime clean pnpm`
 
-**カテゴリ:** Sprint 3 ― Generic caches
+**カテゴリ:** Sprint 3（Generic caches）
 
 **削除対象:** [pnpm](https://pnpm.io/) ストア。
 
@@ -314,7 +314,7 @@ sasurahime は **55 のクリーンターゲット** を提供しています。
 
 ## 12. `sasurahime clean caches`
 
-**カテゴリ:** Sprint 3 ― Generic caches（集約）
+**カテゴリ:** Sprint 3（Generic caches、集約）
 
 **削除対象:** **すべての** ジェネリックキャッシュを 1 コマンドで削除します。
 `bun`、`go`、`pip`、`node-gyp`、`npm`、`yarn`、`pnpm` を順次実行するのと同等です。
@@ -420,7 +420,7 @@ sasurahime は **55 のクリーンターゲット** を提供しています。
 **削除対象:** [Cargo](https://doc.rust-lang.org/cargo/) レジストリキャッシュ（`~/.cargo/registry/cache/`）と `target/` ビルドアーティファクトディレクトリ。
 
 **detect のスキャン対象:**
-1. `~/.cargo/registry/cache/` ― ダウンロード済みクレートアーカイブ。
+1. `~/.cargo/registry/cache/`: ダウンロード済みクレートアーカイブ。
 2. `~/src/`、`~/work/`、`~/dev/` 以下のユーザープロジェクトの `target/` ディレクトリ。
 
 **clean の動作:**
@@ -499,7 +499,7 @@ sasurahime は **55 のクリーンターゲット** を提供しています。
 
 **clean の動作:**
 1. `docker` が見つからない場合、メッセージを表示して終了します (0)。
-2. `docker system prune -f` を実行します（dangling イメージのみ ― タグ付きイメージは保持）。
+2. `docker system prune -f` を実行します（dangling イメージのみ。タグ付きイメージは保持）。
 3. 解放バイト数として 0 を報告します。
 
 **仮想ディスクの注意:**
@@ -594,7 +594,7 @@ image size を小さくするか、Troubleshoot > Clean / Purge data (全イメ�
 
 **カテゴリ:** Sprint 5
 
-**削除対象:** `~/Library/Logs/` 下のユーザーログファイル。ヒューリスティックルールを使用して削除候補を提案します。**インタラクティブ** ― `--all` が使用されない限り選択プロンプトが表示されます。
+**削除対象:** `~/Library/Logs/` 下のユーザーログファイル。ヒューリスティックルールを使用して削除候補を提案します。**インタラクティブ**で、`--all` を使わない限り選択プロンプトが表示されます。
 
 **detect の動作:**
 1. `~/Library/Logs/` の直下の子項目を読み取ります。
@@ -738,7 +738,7 @@ image size を小さくするか、Troubleshoot > Clean / Purge data (全イメ�
 
 **カテゴリ:** Sprint 5
 
-**削除対象:** `~/.Trash` ― **スキャンのみ**。sasurahime はゴミ箱ディレクトリのサイズを報告しますが、削除は行いません（ユーザーは Finder からゴミ箱を空にしてください）。
+**削除対象:** `~/.Trash`（**スキャンのみ**）。sasurahime はゴミ箱ディレクトリのサイズを報告しますが、削除は行いません（ユーザーは Finder からゴミ箱を空にしてください）。
 
 **detect の動作:**
 1. `~/.Trash` が存在するか確認します。
@@ -1022,7 +1022,7 @@ image size を小さくするか、Troubleshoot > Clean / Purge data (全イメ�
 5. 解放バイト数の合計を報告します。
 
 **安全性:**
-- iOS バックアップは **元に戻せません** ― 一度削除すると復元できません。
+- iOS バックアップは **元に戻せません**。一度削除すると復元できません。
 - **インタラクティブのみ:** `--yes` モードでは決して実行されません。非 TTY
   の呼び出しは安全にスキップされます。
 - `--dry-run` モードではバックアップが一覧表示されるのみで削除は行われません。
@@ -1061,7 +1061,7 @@ Time Machine スナップショット（`<date>` は `YYYY-MM-DD-HHMMSS`）。
 3. thin モードは `tmutil thinlocalsnapshots / <target-bytes> <urgency>`
    （urgency の既定は 2、4 は追加確認が必要）を実行し、どのスナップショットを
    削除するかは macOS に任せます。
-4. 解放バイト数は、実行前後の `/` の空き容量の増加分として報告します。
+4. 解放バイト数は実行前後の `/` の空き容量の増加分として報告します。
    purgeable 領域の反映が遅れるため、実際より小さい値になることがあります。
 
 **権限:** `tmutil deletelocalsnapshots` は root 権限が必要です。sasurahime は
@@ -1264,7 +1264,7 @@ Local Storage、ワークスペースには一切触れません。
 5. 履歴ファイルがない場合や壊れている場合でも、親切なメッセージとともに終了コード 0 で正常終了します。
 
 **オプション:**
-- `--last N` ― 直近 N 件のみ表示（デフォルト: 10）。
+- `--last N`: 直近 N 件のみ表示（デフォルト: 10）。
 
 **出力例:**
 ```
@@ -1338,7 +1338,7 @@ sasurahime scan --config /path/to/config.toml
 
 ## スキャン (`sasurahime scan`)
 
-すべてのクリーナーで `detect()` を実行し、`comfy_table` を使ってフォーマットされたテーブルを表示します。行はサイズの大きい順に並び、サイズのない対象（clean または not found）は末尾に表示します。副作用はありません ― ファイルの作成、変更、削除は一切行いません。
+すべてのクリーナーで `detect()` を実行し、`comfy_table` を使ってフォーマットされたテーブルを表示します。行はサイズの大きい順に並び、サイズのない対象（clean または not found）は末尾に表示します。副作用はありません。ファイルの作成、変更、削除は一切行いません。
 
 ---
 
