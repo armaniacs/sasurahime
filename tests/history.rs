@@ -318,12 +318,11 @@ fn stats_shows_trash_method_after_a_trash_clean() {
 
 #[test]
 fn written_history_entries_keep_the_rfc3339_local_offset_shape() {
-    // Parity pin for the chrono → jiff timestamp swap: a freshly written
-    // history row must keep the exact byte shape the chrono implementation
-    // produced with "%Y-%m-%dT%H:%M:%S%:z" — a 19-char local stem plus a
-    // colon-carrying ±HH:MM offset. The assert is wall-clock independent:
-    // it checks character classes at fixed positions, never the actual
-    // date or offset value.
+    // A freshly written history row must keep the shape owned by
+    // sasurahime::history — a 19-char local stem plus a colon-carrying
+    // ±HH:MM offset. The assert is wall-clock independent: it checks
+    // character classes at fixed positions, never the actual date or
+    // offset value.
     let tmp = TempDir::new().unwrap();
     let log_dir = tmp.path().join(".local/share/kilo/log");
     fs::create_dir_all(&log_dir).unwrap();
@@ -361,19 +360,10 @@ fn written_history_entries_keep_the_rfc3339_local_offset_shape() {
 }
 
 fn assert_rfc3339_local_offset_shape(ts: &str) {
-    let b = ts.as_bytes();
-    let digits_at = |idx: &[usize]| idx.iter().all(|&i| b[i].is_ascii_digit());
-    // 19-char stem + sign + HH:MM.
-    assert_eq!(ts.len(), 25, "YYYY-MM-DDTHH:MM:SS±HH:MM is 25 bytes: {ts}");
+    // Thin wrapper over the lib owner: integration tests use the box from
+    // the outside, so the verdict stays shared instead of re-spelled here.
     assert!(
-        digits_at(&[0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18, 20, 21, 23, 24]),
-        "date, time and offset digits in the chrono shape: {ts}"
+        sasurahime::history::is_rfc3339_local_offset_shape(ts),
+        "YYYY-MM-DDTHH:MM:SS±HH:MM is 25 bytes: {ts}"
     );
-    assert_eq!(b[4], b'-', "year-month separator: {ts}");
-    assert_eq!(b[7], b'-', "month-day separator: {ts}");
-    assert_eq!(b[10], b'T', "date-time separator: {ts}");
-    assert_eq!(b[13], b':', "hour-minute separator: {ts}");
-    assert_eq!(b[16], b':', "minute-second separator: {ts}");
-    assert!(b[19] == b'+' || b[19] == b'-', "offset sign: {ts}");
-    assert_eq!(b[22], b':', "offset must carry a colon: {ts}");
 }

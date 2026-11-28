@@ -227,6 +227,33 @@ pub fn default_history_dir(home: &Path) -> PathBuf {
     home.join(".local/share/sasurahime")
 }
 
+/// Single owner of the history timestamp: one format string feeds every
+/// writer, so a future shape change cannot leave a stale copy behind.
+pub fn current_timestamp_rfc3339() -> String {
+    jiff::ZonedDateTime::now()
+        .strftime("%Y-%m-%dT%H:%M:%S%:z")
+        .to_string()
+}
+
+/// Single owner of the timestamp shape check: unit and E2E pins share this
+/// verdict, so the expected shape cannot drift between layers.
+pub fn is_rfc3339_local_offset_shape(ts: &str) -> bool {
+    let b = ts.as_bytes();
+    if ts.len() != 25 {
+        return false;
+    }
+    let digits_at = |idx: &[usize]| idx.iter().all(|&i| b[i].is_ascii_digit());
+    digits_at(&[
+        0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18, 20, 21, 23, 24,
+    ]) && b[4] == b'-'
+        && b[7] == b'-'
+        && b[10] == b'T'
+        && b[13] == b':'
+        && b[16] == b':'
+        && (b[19] == b'+' || b[19] == b'-')
+        && b[22] == b':'
+}
+
 /// Best-effort recorder for one history row. It does NOT decide whether a run
 /// is record-worthy — the dry-run and zero-bytes policy lives in one place,
 /// [`crate::batch::write_history_entry_if_needed`]. Failures are logged.
@@ -239,12 +266,7 @@ pub fn write_history_entry(
     let home = crate::config::resolved_home_dir().unwrap_or_default();
     let history_dir = default_history_dir(&home);
     let entry = HistoryEntry {
-        // Same strtime format string the chrono implementation used: jiff's
-        // %:z emits the same colon-carrying local offset, so history.json
-        // stays byte-equal.
-        timestamp: jiff::ZonedDateTime::now()
-            .strftime("%Y-%m-%dT%H:%M:%S%:z")
-            .to_string(),
+        timestamp: current_timestamp_rfc3339(),
         cleaner: label.to_string(),
         freed_bytes,
         skipped_count,
@@ -639,27 +661,42 @@ mod tests {
 
     #[test]
     fn generated_timestamp_keeps_the_rfc3339_local_offset_shape() {
-        // Unit parity pin for the chrono → jiff swap: strtime with the same
-        // format string the chrono implementation used must emit the same
-        // byte shape — a 16-char "YYYY-MM-DDTHH:MM" slice, seconds, and a
-        // colon-carrying ±HH:MM offset. Wall-clock independent.
-        let ts = jiff::ZonedDateTime::now()
-            .strftime("%Y-%m-%dT%H:%M:%S%:z")
-            .to_string();
-        let b = ts.as_bytes();
-        let digits_at = |idx: &[usize]| idx.iter().all(|&i| b[i].is_ascii_digit());
-        assert_eq!(ts.len(), 25, "YYYY-MM-DDTHH:MM:SS±HH:MM is 25 bytes: {ts}");
+        // The generation pin rides the shared owner: the shape verdict lives
+        // in one place, so this test only checks that the single generator
+        // still emits that shape. Wall-clock independent.
+        let ts = current_timestamp_rfc3339();
         assert!(
-            digits_at(&[0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18, 20, 21, 23, 24]),
-            "date, time and offset digits in the chrono shape: {ts}"
+            is_rfc3339_local_offset_shape(&ts),
+            "the owned generator must keep the 25-byte local-offset shape: {ts}"
         );
-        assert_eq!(b[4], b'-', "year-month separator: {ts}");
-        assert_eq!(b[7], b'-', "month-day separator: {ts}");
-        assert_eq!(b[10], b'T', "date-time separator: {ts}");
-        assert_eq!(b[13], b':', "hour-minute separator: {ts}");
-        assert_eq!(b[16], b':', "minute-second separator: {ts}");
-        assert!(b[19] == b'+' || b[19] == b'-', "offset sign: {ts}");
-        assert_eq!(b[22], b':', "offset must carry a colon: {ts}");
+    }
+
+    #[test]
+    fn the_timestamp_format_string_has_one_owner() {
+        // Source pin (tests/AGENTS.md last-resort rule): a second format
+        // copy would let one writer drift while the other stays green, and
+        // no behavior test can see two identical outputs diverge. The needle
+        // is assembled from pieces so this pin never matches its own source.
+        let needle = ["%Y-", "%m-", "%dT", "%H:", "%M:", "%S%", ":z"].join("");
+        let src = include_str!("history.rs");
+        let start = src
+            .find("pub fn current_timestamp_rfc3339(")
+            .expect("the timestamp owner must stay defined");
+        let end = src[start..]
+            .find("\n}")
+            .map(|i| start + i)
+            .unwrap_or(src.len());
+        let body = &src[start..end];
+        assert_eq!(
+            body.matches(&needle).count(),
+            1,
+            "the format string must live exactly once, in the owner body"
+        );
+        let rest = format!("{}{}", &src[..start], &src[end..]);
+        assert!(
+            !rest.contains(&needle),
+            "a second format copy appeared outside the owner"
+        );
     }
 
     #[test]
