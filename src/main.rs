@@ -14,6 +14,7 @@ use command::SystemCommandRunner;
 use config::Config;
 use progress::{build_reporter_from_flags, merge_suppress_flags, ProgressReporter};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 /// Macro that generates the CleanTarget enum, SUPPORTED_TARGETS,
 /// SPECIAL_TARGETS, ALL_TARGETS, the identity methods (command_name /
@@ -600,6 +601,21 @@ enum Commands {
     },
     /// Diagnose Full Disk Access (FDA) problems before scanning
     Doctor,
+    /// Serve the local Web UI over loopback HTTP (token-gated)
+    Web {
+        /// Port to bind (0 = ephemeral)
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        /// Do not open the browser automatically
+        #[arg(long)]
+        no_open: bool,
+        /// Read-only mode: job submission and config writes are rejected
+        #[arg(long)]
+        frozen: bool,
+        /// Serve frontend assets from this directory instead of the embedded bundle
+        #[arg(long)]
+        dev_dir: Option<PathBuf>,
+    },
     /// Unattended policy apply: cleans only what the [policy] section allows.
     /// Irreversible (Risky) targets never run unattended.
     Auto {
@@ -1779,6 +1795,89 @@ fn run_clean_flow(
     Ok(())
 }
 
+/// The `web` flow: builds the loopback server state and blocks in `serve`
+/// until SIGINT. The clean seam mirrors `run_clean_flow`'s dispatch through
+/// the `clean_by_name` free function, so the TrashMode resolution and the
+/// history guard follow the same contracts as the CLI arms.
+#[allow(clippy::too_many_arguments)]
+fn run_web_flow(
+    home: &Path,
+    config: &Config,
+    config_path: PathBuf,
+    trash_mode: sasurahime::trash::TrashMode,
+    port: u16,
+    open_browser: bool,
+    frozen: bool,
+    dev_dir: Option<PathBuf>,
+) -> anyhow::Result<()> {
+    let home_owned = home.to_path_buf();
+    let config_owned = config.clone();
+    let home_for_list = home_owned.clone();
+    let config_for_list = config_owned.clone();
+    let home_for_clean = home_owned.clone();
+    let config_for_clean = config_owned.clone();
+    let config_path_for_list = config_path.clone();
+    let config_path_for_clean = config_path.clone();
+    let clean_opts = CleanOptions {
+        trash_mode,
+        ..Default::default()
+    };
+    let clean_opts_for_clean = clean_opts.clone();
+    // WHY reload per call: PUT /api/config writes the file mid-process, so
+    // startup captures would silently ignore GUI edits. Falls back to the
+    // startup copy when the file is missing or unparsable. TrashMode follows
+    // the same PBI-71 rule as main (web has no --permanent flag).
+    let deps = sasurahime::web::WebDeps {
+        home: home_owned,
+        config: config_owned,
+        trash_mode,
+        frozen,
+        dev_dir,
+        port,
+        open_browser,
+        target_count: ALL_TARGETS.len(),
+        list_cleaners: Arc::new(move || {
+            let cfg = config::Config::load_from_path(&config_path_for_list)
+                .unwrap_or_else(|_| config_for_list.clone());
+            all_cleaners(&home_for_list, &cfg)
+        }),
+        clean_by_name: Arc::new(move |name, sub, dry, rep| {
+            let cfg = config::Config::load_from_path(&config_path_for_clean)
+                .unwrap_or_else(|_| config_for_clean.clone());
+            let mode = if cfg.trash_mode {
+                sasurahime::trash::TrashMode::Trash
+            } else {
+                sasurahime::trash::TrashMode::Permanent
+            };
+            let opts = CleanOptions {
+                trash_mode: mode,
+                ..clean_opts_for_clean.clone()
+            };
+            clean_by_name(&home_for_clean, &cfg, name, sub, dry, rep, &opts)
+        }),
+        target_list: ALL_TARGETS
+            .iter()
+            .map(|(name, desc)| ((*name).to_string(), (*desc).to_string()))
+            .collect(),
+        config_path,
+    };
+    let token = sasurahime::web::auth::generate_token();
+    let state = Arc::new(sasurahime::web::AppState {
+        deps,
+        token: token.clone(),
+        exchange: Mutex::new(sasurahime::web::auth::ExchangeStore::new(token)),
+        snapshot: Mutex::new(sasurahime::web::ScanSnapshot {
+            targets_json: "[]".to_string(),
+            total_reclaimable_bytes: 0,
+            computed_at_secs: 0,
+            stale: true,
+        }),
+        jobs: Mutex::new(sasurahime::web::jobs::JobRegistry::default()),
+        config_lock: Mutex::new(()),
+    });
+    sasurahime::web::server::serve(state)
+}
+
 /// The `stats` (alias `history`) flow.
 fn run_stats_flow(home: &Path, last: usize) {
     let history_dir = history::default_history_dir(home);
@@ -1818,6 +1917,10 @@ fn main() -> anyhow::Result<()> {
             eprintln!("Error loading config: {e}");
             std::process::exit(1);
         }
+    };
+    let config_path = match &cli.config {
+        Some(path) => path.clone(),
+        None => home.join(".config/sasurahime/config.toml"),
     };
     if !config.per_cleaner.is_empty() {
         warn_ineffective_per_cleaner_settings(
@@ -1915,6 +2018,23 @@ fn main() -> anyhow::Result<()> {
             )?;
         }
         Some(Commands::Stats { last }) => run_stats_flow(&home, last),
+        Some(Commands::Web {
+            port,
+            no_open,
+            frozen,
+            dev_dir,
+        }) => {
+            run_web_flow(
+                &home,
+                &config,
+                config_path,
+                trash_mode,
+                port,
+                !no_open,
+                frozen,
+                dev_dir,
+            )?;
+        }
     }
 
     // The one scan_cache::flush call site: every flow's return funnels

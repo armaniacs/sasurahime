@@ -1,0 +1,877 @@
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::time::{Duration, Instant, SystemTime};
+use wait_timeout::ChildExt as _;
+
+struct Server {
+    child: Child,
+    port: u16,
+    code: String,
+    _tmp: tempfile::TempDir,
+}
+
+static HEAVY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn drain(pipe: std::process::ChildStdout) {
+    use std::io::Read as _;
+    let mut pipe = pipe;
+    let mut buf = [0u8; 8192];
+    while pipe.read(&mut buf).is_ok_and(|n| n > 0) {}
+}
+
+fn drain_stderr(pipe: std::process::ChildStderr) {
+    use std::io::Read as _;
+    let mut pipe = pipe;
+    let mut buf = [0u8; 8192];
+    while pipe.read(&mut buf).is_ok_and(|n| n > 0) {}
+}
+
+fn setup_home() -> tempfile::TempDir {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let config_dir = tmp.path().join(".config/sasurahime");
+    std::fs::create_dir_all(&config_dir).expect("config dir");
+    std::fs::write(config_dir.join("config.toml"), "trash_mode = false\n").expect("config file");
+    tmp
+}
+
+fn spawn(extra: &[&str], tmp: tempfile::TempDir) -> Server {
+    let bin = assert_cmd::cargo::cargo_bin("sasurahime");
+    let mut child = Command::new(bin)
+        .arg("web")
+        .arg("--no-open")
+        .arg("--port")
+        .arg("0")
+        .args(extra)
+        .env("HOME", tmp.path())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn server");
+    let stderr = child.stderr.take().expect("stderr");
+    let mut reader = BufReader::new(stderr);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let (port, code) = loop {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("timed out waiting for server URL");
+        }
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("stderr line");
+        let line = line.trim().to_string();
+        if let Some(rest) = line.strip_prefix("http://127.0.0.1:") {
+            if let Some((port_part, code_part)) = rest.split_once("/#exchange=") {
+                let port: u16 = port_part.parse().expect("port");
+                assert_ne!(port, 0, "ephemeral port must resolve");
+                break (port, code_part.to_string());
+            }
+        }
+    };
+    let stdout = child.stdout.take().expect("stdout");
+    std::thread::spawn(move || drain(stdout));
+    let rest = reader.into_inner();
+    std::thread::spawn(move || drain_stderr(rest));
+    Server {
+        child,
+        port,
+        code,
+        _tmp: tmp,
+    }
+}
+
+fn start(extra: &[&str]) -> Server {
+    let tmp = setup_home();
+    spawn(extra, tmp)
+}
+
+fn send_raw(port: u16, bytes: &[u8]) -> Vec<u8> {
+    let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect to server");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .expect("read timeout");
+    stream.write_all(bytes).expect("write request");
+    let mut out = Vec::new();
+    stream.read_to_end(&mut out).expect("read response");
+    out
+}
+
+fn parse_response(raw: &[u8]) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("header terminator");
+    let (head, body) = raw.split_at(sep + 4);
+    let head = String::from_utf8_lossy(head);
+    let mut lines = head.lines();
+    let status_line = lines.next().expect("status line");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .expect("status code")
+        .parse()
+        .expect("status number");
+    let headers = lines
+        .filter_map(|line| {
+            line.split_once(':')
+                .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        })
+        .collect();
+    (status, headers, body.to_vec())
+}
+
+fn request(
+    port: u16,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    host: Option<&str>,
+    with_origin: bool,
+    body: &[u8],
+) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    let host = host.map_or_else(
+        || format!("127.0.0.1:{port}"),
+        std::string::ToString::to_string,
+    );
+    let mut head = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
+    if with_origin {
+        head.push_str(&format!("Origin: http://127.0.0.1:{port}\r\n"));
+    }
+    if let Some(token) = token {
+        head.push_str(&format!("X-Sasurahime-Token: {token}\r\n"));
+    }
+    if !body.is_empty() {
+        head.push_str("Content-Type: application/json\r\n");
+        head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    head.push_str("\r\n");
+    let mut bytes = head.into_bytes();
+    bytes.extend_from_slice(body);
+    parse_response(&send_raw(port, &bytes))
+}
+
+fn get(port: u16, path: &str, token: Option<&str>) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    request(port, "GET", path, token, None, false, &[])
+}
+
+fn post_json(
+    port: u16,
+    path: &str,
+    token: Option<&str>,
+    body: &[u8],
+) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    request(port, "POST", path, token, None, true, body)
+}
+
+fn json_body(raw: &[u8]) -> serde_json::Value {
+    serde_json::from_slice(raw).expect("json body")
+}
+
+fn exchange(server: &Server) -> String {
+    let payload = format!("{{\"code\":\"{}\"}}", server.code);
+    let (status, _, body) = post_json(server.port, "/api/auth/exchange", None, payload.as_bytes());
+    assert_eq!(status, 200, "exchange: {}", String::from_utf8_lossy(&body));
+    let value = json_body(&body);
+    let token = value["token"].as_str().expect("token").to_string();
+    assert_eq!(token.len(), 64);
+    token
+}
+
+fn poll_until(timeout: Duration, step: Duration, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
+    while !done() {
+        if Instant::now() > deadline {
+            panic!("timed out waiting for condition");
+        }
+        std::thread::sleep(step);
+    }
+}
+
+fn seed_old_logs(home: &Path, count: usize) {
+    let dir = home.join(".local/share/kilo/log");
+    std::fs::create_dir_all(&dir).expect("log dir");
+    let old = SystemTime::now() - Duration::from_secs(30 * 86_400);
+    let chunk = vec![b'x'; 1024];
+    for i in 0..count {
+        let path = dir.join(format!("old-{i}.log"));
+        std::fs::write(&path, &chunk).expect("log file");
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .expect("open log")
+            .set_modified(old)
+            .expect("age log file");
+    }
+}
+
+fn config_path(home: &Path) -> PathBuf {
+    home.join(".config/sasurahime/config.toml")
+}
+
+#[test]
+fn exchange_then_meta_fields() {
+    let mut server = start(&[]);
+    let token = exchange(&server);
+    let (status, _, body) = get(server.port, "/api/meta", Some(&token));
+    assert_eq!(status, 200);
+    let value = json_body(&body);
+    assert!(value["version"].is_string());
+    assert_eq!(value["frozen"], false);
+    assert_eq!(value["language"], "ja");
+    assert!(value["target_count"].as_u64().unwrap_or(0) > 0);
+    let (status, _, _) = get(server.port, "/api/meta", None);
+    assert_eq!(status, 401);
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn evil_host_is_forbidden() {
+    let mut server = start(&[]);
+    let token = exchange(&server);
+    let (status, _, _) = request(
+        server.port,
+        "GET",
+        "/api/meta",
+        Some(&token),
+        Some("evil.com"),
+        false,
+        &[],
+    );
+    assert_eq!(status, 403);
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn exchange_code_single_use() {
+    let mut server = start(&[]);
+    let payload = format!("{{\"code\":\"{}\"}}", server.code);
+    let (first, _, _) = post_json(server.port, "/api/auth/exchange", None, payload.as_bytes());
+    assert_eq!(first, 200);
+    let (second, _, body) = post_json(server.port, "/api/auth/exchange", None, payload.as_bytes());
+    assert_eq!(second, 401);
+    assert_eq!(json_body(&body)["error"]["code"], "invalid_code");
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn scan_refresh_flow() {
+    let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
+    let mut server = start(&[]);
+    let token = exchange(&server);
+    let (status, _, body) = get(server.port, "/api/views/scan", Some(&token));
+    assert_eq!(status, 200);
+    let value = json_body(&body);
+    assert!(value["stale"].is_boolean());
+    let (status, _, _) = post_json(server.port, "/api/views/scan/refresh", Some(&token), &[]);
+    assert_eq!(status, 202);
+    poll_until(Duration::from_secs(90), Duration::from_millis(500), || {
+        let (status, _, body) = get(server.port, "/api/views/scan", Some(&token));
+        if status != 200 {
+            return false;
+        }
+        let value = json_body(&body);
+        value["stale"] == false && value["targets"].as_array().is_some_and(|t| !t.is_empty())
+    });
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn static_views_all_ok() {
+    let mut server = start(&[]);
+    let token = exchange(&server);
+    for path in [
+        "/api/views/targets",
+        "/api/views/history",
+        "/api/views/doctor",
+        "/api/views/explore-map",
+        "/api/views/config",
+    ] {
+        let (status, _, body) = get(server.port, path, Some(&token));
+        assert_eq!(status, 200, "{path}: {}", String::from_utf8_lossy(&body));
+    }
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn export_formats() {
+    let mut server = start(&[]);
+    let token = exchange(&server);
+    let (status, _, body) = get(server.port, "/api/export/scan.csv", Some(&token));
+    assert_eq!(status, 200);
+    let text = String::from_utf8(body).expect("csv utf8");
+    assert!(text.starts_with("name,size_bytes,status,risk,estimable\r\n"));
+    assert!(text.contains("\r\n"));
+    let (status, _, _) = get(server.port, "/api/export/scan.json", Some(&token));
+    assert_eq!(status, 200);
+    let (status, _, body) = get(server.port, "/api/export/snapshot.html", Some(&token));
+    assert_eq!(status, 200);
+    let html = String::from_utf8(body).expect("html utf8");
+    assert!(!html.contains("<script"));
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn policy_preview_without_write() {
+    let mut server = start(&[]);
+    let token = exchange(&server);
+    let home = server._tmp.path().to_path_buf();
+    let before = std::fs::metadata(config_path(&home))
+        .expect("config")
+        .modified()
+        .expect("mtime");
+    let payload = br#"{"older_than_days":null,"larger_than_mb":null,"include_manual":false}"#;
+    let (status, _, body) = post_json(server.port, "/api/policy/preview", Some(&token), payload);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let value = json_body(&body);
+    assert!(value["run"].is_array());
+    assert!(value["skipped"].is_array());
+    let after = std::fs::metadata(config_path(&home))
+        .expect("config")
+        .modified()
+        .expect("mtime");
+    assert_eq!(before, after);
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn jobs_lifecycle_with_duplicate_conflict() {
+    let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
+    let tmp = setup_home();
+    seed_old_logs(tmp.path(), 4000);
+    let mut server = spawn(&[], tmp);
+    let token = exchange(&server);
+    let payload = br#"{"target":"logs","dry_run":true}"#;
+    let (status, _, body) = post_json(server.port, "/api/jobs", Some(&token), payload);
+    assert_eq!(status, 202, "{}", String::from_utf8_lossy(&body));
+    let job_id = json_body(&body)["job_id"].as_u64().expect("job id");
+    let (status, _, body) = post_json(
+        server.port,
+        &format!("/api/jobs/{job_id}/confirm"),
+        Some(&token),
+        &[],
+    );
+    assert_eq!(status, 202, "{}", String::from_utf8_lossy(&body));
+    let (status, _, _) = post_json(server.port, "/api/jobs", Some(&token), payload);
+    assert_eq!(status, 409);
+    poll_until(Duration::from_secs(90), Duration::from_millis(500), || {
+        let (status, _, body) = get(server.port, &format!("/api/jobs/{job_id}"), Some(&token));
+        status == 200 && json_body(&body)["job"]["state"] == "done"
+    });
+    let (status, _, body) = get(
+        server.port,
+        &format!("/api/jobs/{job_id}/events"),
+        Some(&token),
+    );
+    assert_eq!(status, 200);
+    assert!(String::from_utf8_lossy(&body).contains("event:"));
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn frozen_server_rejects_jobs_but_allows_preview() {
+    let mut server = start(&["--frozen"]);
+    let token = exchange(&server);
+    let payload = br#"{"target":"logs","dry_run":true}"#;
+    let (status, _, body) = post_json(server.port, "/api/jobs", Some(&token), payload);
+    assert_eq!(status, 409);
+    assert_eq!(json_body(&body)["error"]["code"], "frozen_mode");
+    let preview = br#"{"older_than_days":null,"larger_than_mb":null,"include_manual":false}"#;
+    let (status, _, _) = post_json(server.port, "/api/policy/preview", Some(&token), preview);
+    assert_eq!(status, 200);
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn duplicate_host_header_is_forbidden() {
+    let mut server = start(&[]);
+    let token = exchange(&server);
+    let raw = format!(
+        "GET /api/meta HTTP/1.1\r\nHost: 127.0.0.1:{0}\r\nHost: 127.0.0.1:{0}\r\nX-Sasurahime-Token: {token}\r\nConnection: close\r\n\r\n",
+        server.port
+    );
+    let response = send_raw(server.port, raw.as_bytes());
+    let (status, _, _) = parse_response(&response);
+    assert_eq!(status, 403);
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn origin_less_post_is_forbidden() {
+    let mut server = start(&[]);
+    let token = exchange(&server);
+    let raw = format!(
+        "POST /api/views/scan/refresh HTTP/1.1\r\nHost: 127.0.0.1:{0}\r\nX-Sasurahime-Token: {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        server.port
+    );
+    let response = send_raw(server.port, raw.as_bytes());
+    let (status, _, _) = parse_response(&response);
+    assert_eq!(status, 403);
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn kill_child_ends_process() {
+    let mut server = start(&[]);
+    let _ = exchange(&server);
+    server.child.kill().expect("kill");
+    let _ = server.child.wait();
+}
+
+fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+type ParsedResponse = (u16, Vec<(String, String)>, Vec<u8>);
+
+fn parse_response_opt(raw: &[u8]) -> Option<ParsedResponse> {
+    let sep = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let (head, body) = raw.split_at(sep + 4);
+    let head = String::from_utf8_lossy(head);
+    let mut lines = head.lines();
+    let status: u16 = lines.next()?.split_whitespace().nth(1)?.parse().ok()?;
+    let headers = lines
+        .filter_map(|line| {
+            line.split_once(':')
+                .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        })
+        .collect();
+    Some((status, headers, body.to_vec()))
+}
+
+#[test]
+fn sigint_shutdown_exits_zero() {
+    let mut server = start(&[]);
+    let _ = exchange(&server);
+    let pid = server.child.id() as libc::pid_t;
+    unsafe {
+        assert_eq!(libc::kill(pid, libc::SIGINT), 0, "SIGINT delivery");
+    }
+    let status = server
+        .child
+        .wait_timeout(Duration::from_secs(60))
+        .expect("wait")
+        .expect("process ended after SIGINT");
+    assert_eq!(status.code(), Some(0));
+}
+
+#[test]
+fn sse_streams_live_frames() {
+    let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
+    let tmp = setup_home();
+    seed_old_logs(tmp.path(), 1500);
+    let mut server = spawn(&[], tmp);
+    let token = exchange(&server);
+    let payload = br#"{"target":"logs","dry_run":true}"#;
+    let (status, _, body) = post_json(server.port, "/api/jobs", Some(&token), payload);
+    assert_eq!(status, 202, "{}", String::from_utf8_lossy(&body));
+    let job_id = json_body(&body)["job_id"].as_u64().expect("job id");
+    let (status, _, _) = post_json(
+        server.port,
+        &format!("/api/jobs/{job_id}/confirm"),
+        Some(&token),
+        &[],
+    );
+    assert_eq!(status, 202);
+    let raw = format!(
+        "GET /api/jobs/{job_id}/events HTTP/1.1\r\nHost: 127.0.0.1:{0}\r\nX-Sasurahime-Token: {token}\r\nConnection: close\r\n\r\n",
+        server.port
+    );
+    let mut stream =
+        TcpStream::connect(format!("127.0.0.1:{}", server.port)).expect("events connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(90)))
+        .expect("read timeout");
+    stream.write_all(raw.as_bytes()).expect("events request");
+    let mut out = Vec::new();
+    stream.read_to_end(&mut out).expect("events stream");
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.contains("event: started"), "started frame");
+    assert!(text.contains("event: done"), "done frame");
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn concurrent_reads_during_job() {
+    let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
+    let tmp = setup_home();
+    seed_old_logs(tmp.path(), 2500);
+    let mut server = spawn(&[], tmp);
+    let token = exchange(&server);
+    let payload = br#"{"target":"logs","dry_run":true}"#;
+    let (status, _, body) = post_json(server.port, "/api/jobs", Some(&token), payload);
+    assert_eq!(status, 202, "{}", String::from_utf8_lossy(&body));
+    let job_id = json_body(&body)["job_id"].as_u64().expect("job id");
+    let (status, _, _) = post_json(
+        server.port,
+        &format!("/api/jobs/{job_id}/confirm"),
+        Some(&token),
+        &[],
+    );
+    assert_eq!(status, 202);
+    let port = server.port;
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let token = token.clone();
+        handles.push(std::thread::spawn(move || {
+            for _ in 0..10 {
+                let (status, _, _) = get(port, "/api/meta", Some(&token));
+                assert_eq!(status, 200);
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("reader thread");
+    }
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn config_put_round_trip_and_conflict() {
+    let mut server = start(&[]);
+    let token = exchange(&server);
+    let (status, _, body) = get(server.port, "/api/views/config", Some(&token));
+    assert_eq!(status, 200);
+    let version = json_body(&body)["config_version"]
+        .as_u64()
+        .expect("version");
+    let payload = format!(
+        "{{\"version\":{version},\"fields\":{{\"logs_keep_days\":45,\"trash_mode\":true}}}}"
+    );
+    let (status, _, body) = post_json_raw(
+        server.port,
+        "/api/config",
+        Some(&token),
+        payload.as_bytes(),
+        "PUT",
+    );
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let new_version = json_body(&body)["config_version"]
+        .as_u64()
+        .expect("new version");
+    assert_ne!(new_version, version);
+    let (status, _, body) = get(server.port, "/api/views/config", Some(&token));
+    assert_eq!(status, 200);
+    assert_eq!(json_body(&body)["logs_keep_days"], 45);
+    let stale = format!("{{\"version\":{version},\"fields\":{{\"logs_keep_days\":46}}}}");
+    let (status, _, body) = post_json_raw(
+        server.port,
+        "/api/config",
+        Some(&token),
+        stale.as_bytes(),
+        "PUT",
+    );
+    assert_eq!(status, 409);
+    assert_eq!(json_body(&body)["error"]["code"], "config_conflict");
+    let bad = format!("{{\"version\":{new_version},\"fields\":{{\"logs_keep_days\":0}}}}");
+    let (status, _, _) = post_json_raw(
+        server.port,
+        "/api/config",
+        Some(&token),
+        bad.as_bytes(),
+        "PUT",
+    );
+    assert_eq!(status, 400);
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+fn post_json_raw(
+    port: u16,
+    path: &str,
+    token: Option<&str>,
+    body: &[u8],
+    method: &str,
+) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    request(port, method, path, token, None, true, body)
+}
+
+#[test]
+fn job_cancel_preview_then_confirm_conflict() {
+    let mut server = start(&[]);
+    let token = exchange(&server);
+    let payload = br#"{"target":"logs","dry_run":true}"#;
+    let (status, _, body) = post_json(server.port, "/api/jobs", Some(&token), payload);
+    assert_eq!(status, 202, "{}", String::from_utf8_lossy(&body));
+    let job_id = json_body(&body)["job_id"].as_u64().expect("job id");
+    let (status, _, _) = post_json(
+        server.port,
+        &format!("/api/jobs/{job_id}/cancel"),
+        Some(&token),
+        &[],
+    );
+    assert_eq!(status, 200);
+    let (status, _, _) = post_json(
+        server.port,
+        &format!("/api/jobs/{job_id}/confirm"),
+        Some(&token),
+        &[],
+    );
+    assert_eq!(status, 409);
+    let (status, _, body) = get(server.port, &format!("/api/jobs/{job_id}"), Some(&token));
+    assert_eq!(status, 200);
+    assert_eq!(json_body(&body)["job"]["state"], "cancelled");
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn unknown_job_ids_are_404() {
+    let mut server = start(&[]);
+    let token = exchange(&server);
+    for path in [
+        "/api/jobs/999999".to_string(),
+        "/api/jobs/abc".to_string(),
+        "/api/jobs/999999/confirm".to_string(),
+        "/api/jobs/999999/cancel".to_string(),
+        "/api/jobs/999999/events".to_string(),
+    ] {
+        let method = if path.ends_with("/confirm") || path.ends_with("/cancel") {
+            "POST"
+        } else {
+            "GET"
+        };
+        let origin = method == "POST";
+        let (status, _, _) = request(server.port, method, &path, Some(&token), None, origin, &[]);
+        assert_eq!(status, 404, "{path}");
+    }
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn job_creation_validation_rejects() {
+    let mut server = start(&[]);
+    let token = exchange(&server);
+    let (status, _, _) = post_json(
+        server.port,
+        "/api/jobs",
+        Some(&token),
+        br#"{"target":"logs","dry_run":false}"#,
+    );
+    assert_eq!(status, 400);
+    let (status, _, body) = post_json(
+        server.port,
+        "/api/jobs",
+        Some(&token),
+        br#"{"target":"no-such-target","dry_run":true}"#,
+    );
+    assert_eq!(status, 404, "{}", String::from_utf8_lossy(&body));
+    let (status, _, _) = post_json(
+        server.port,
+        "/api/jobs",
+        Some(&token),
+        br#"{"dry_run":true}"#,
+    );
+    assert_eq!(status, 400);
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn head_returns_headers_without_body() {
+    let mut server = start(&[]);
+    let token = exchange(&server);
+    let (status, headers, body) = request(
+        server.port,
+        "HEAD",
+        "/api/meta",
+        Some(&token),
+        None,
+        false,
+        &[],
+    );
+    assert_eq!(status, 200);
+    assert!(body.is_empty());
+    assert!(header(&headers, "content-type").is_some());
+    let (status, _, body) = request(server.port, "HEAD", "/", None, None, false, &[]);
+    assert_eq!(status, 200);
+    assert!(body.is_empty());
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn oversized_body_is_rejected() {
+    let mut server = start(&[]);
+    let big = vec![b'x'; 70_000];
+    let (status, _, _) = post_json(server.port, "/api/auth/exchange", None, &big);
+    assert_eq!(status, 413);
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn invalid_json_body_is_400() {
+    let mut server = start(&[]);
+    let token = exchange(&server);
+    let (status, _, body) = post_json(server.port, "/api/policy/preview", Some(&token), b"{bad");
+    assert_eq!(status, 400, "{}", String::from_utf8_lossy(&body));
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn unknown_path_is_404_envelope() {
+    let mut server = start(&[]);
+    let token = exchange(&server);
+    let (status, _, body) = get(server.port, "/api/nope", Some(&token));
+    assert_eq!(status, 404);
+    assert_eq!(json_body(&body)["error"]["code"], "not_found");
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn asset_traversal_never_succeeds() {
+    let mut server = start(&[]);
+    let _ = exchange(&server);
+    for path in ["/../Cargo.toml", "/..%2fCargo.toml", "/%2e%2e/Cargo.toml"] {
+        let raw = format!(
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{0}\r\nConnection: close\r\n\r\n",
+            server.port
+        );
+        let response = send_raw(server.port, raw.as_bytes());
+        if let Some((status, _, body)) = parse_response_opt(&response) {
+            assert_ne!(status, 200, "{path}");
+            assert!(!String::from_utf8_lossy(&body).contains("[package]"));
+        }
+    }
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn scan_matches_cli_json() {
+    let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
+    let tmp = setup_home();
+    let home = tmp.path().to_path_buf();
+    seed_old_logs(&home, 50);
+    let mut server = spawn(&[], tmp);
+    let token = exchange(&server);
+    poll_until(Duration::from_secs(90), Duration::from_millis(500), || {
+        let (status, _, body) = get(server.port, "/api/views/scan", Some(&token));
+        if status != 200 {
+            return false;
+        }
+        let value = json_body(&body);
+        value["stale"] == false && value["targets"].as_array().is_some_and(|t| !t.is_empty())
+    });
+    let (status, _, body) = get(server.port, "/api/views/scan", Some(&token));
+    assert_eq!(status, 200);
+    let mut api_names: Vec<String> = json_body(&body)["targets"]
+        .as_array()
+        .expect("targets")
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(str::to_string))
+        .collect();
+    api_names.sort();
+    let bin = assert_cmd::cargo::cargo_bin("sasurahime");
+    let output = Command::new(bin)
+        .arg("scan")
+        .arg("--json")
+        .env("HOME", &home)
+        .output()
+        .expect("scan --json");
+    assert!(output.status.success());
+    let doc: serde_json::Value = serde_json::from_slice(&output.stdout).expect("cli json");
+    let mut cli_names: Vec<String> = doc["targets"]
+        .as_array()
+        .expect("cli targets")
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(str::to_string))
+        .collect();
+    cli_names.sort();
+    assert_eq!(api_names, cli_names);
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn history_records_completed_job() {
+    let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
+    let tmp = setup_home();
+    seed_old_logs(tmp.path(), 800);
+    let mut server = spawn(&[], tmp);
+    let token = exchange(&server);
+    let payload = br#"{"target":"logs","dry_run":true}"#;
+    let (status, _, body) = post_json(server.port, "/api/jobs", Some(&token), payload);
+    assert_eq!(status, 202, "{}", String::from_utf8_lossy(&body));
+    let job_id = json_body(&body)["job_id"].as_u64().expect("job id");
+    let (status, _, _) = post_json(
+        server.port,
+        &format!("/api/jobs/{job_id}/confirm"),
+        Some(&token),
+        &[],
+    );
+    assert_eq!(status, 202);
+    poll_until(Duration::from_secs(90), Duration::from_millis(500), || {
+        let (status, _, body) = get(server.port, &format!("/api/jobs/{job_id}"), Some(&token));
+        status == 200 && json_body(&body)["job"]["state"] == "done"
+    });
+    let (status, _, body) = get(server.port, "/api/views/history", Some(&token));
+    assert_eq!(status, 200);
+    let entries = json_body(&body)["entries"]
+        .as_array()
+        .expect("entries")
+        .clone();
+    assert!(entries.iter().any(|e| e["cleaner"] == "logs"));
+    let timeseries = json_body(&body)["timeseries"]
+        .as_array()
+        .expect("timeseries")
+        .clone();
+    assert!(!timeseries.is_empty());
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn events_require_auth() {
+    let mut server = start(&[]);
+    let (status, _, _) = get(server.port, "/api/jobs/1/events", None);
+    assert_eq!(status, 401);
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn snapshot_html_carries_no_secrets() {
+    let mut server = start(&[]);
+    let token = exchange(&server);
+    let (status, _, body) = get(server.port, "/api/export/snapshot.html", Some(&token));
+    assert_eq!(status, 200);
+    let html = String::from_utf8(body).expect("html utf8");
+    assert!(!html.contains(&token));
+    assert!(!html.contains("exchange="));
+    assert!(!html.contains("X-Sasurahime-Token"));
+    assert!(!html.contains("127.0.0.1"));
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn index_serves_shell_with_csp() {
+    let mut server = start(&[]);
+    let (status, headers, body) = get(server.port, "/", None);
+    assert_eq!(status, 200);
+    assert!(header(&headers, "content-type").is_some_and(|v| v.contains("text/html")));
+    assert!(header(&headers, "content-security-policy").is_some_and(|v| v.contains("default-src")));
+    assert!(String::from_utf8_lossy(&body).contains("<script type=\"module\""));
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
