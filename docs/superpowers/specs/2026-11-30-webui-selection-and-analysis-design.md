@@ -19,7 +19,7 @@
 - Web のバックグラウンド refresh スレッド (`refresh_snapshot`) で、`scan_json_document` の結果をパースし、次の 3 セクションを注入してからスナップショットへ保存する:
   - `advisories`: `[{ "target": String, "note": String }]` — 利用可能なクリーナーの `advisory()` を収集。
   - `notes`: `Vec<String>` — hints 行が Pruneable のときの重複注意文 (CLI の `src/scanner.rs:280` と同一条件・同一文言)。
-  - `hints_apps`: `[{ "name", "size_bytes", "running", "commands": [String] }]` — `hint::collect_hints()` の出力をそのまま生成する (CLI の Tip セクションと同一集合: 閾値以上の既知アプリ)。全エントリが `sub_targets()` の名前と一致し、sub 指定削除が可能。
+  - `hints_apps`: `[{ "name", "size_bytes", "running", "commands": [String] }]` — `hint::collect_hints()` の出力をそのまま生成する (CLI の Tip セクションと同一集合: 閾値以上の既知アプリ)。全エントリは KNOWN_ENTRIES の display_name と一致し、sub 指定削除が可能 (削除シームは top5 外・閾値下の既知アプリも静的解決できる)。全件 (閾値下含む) 表示は要望が出てから検討する (YAGNI)。
 - `collect_hints` 用の `CommandRunner` を `WebDeps` に追加し、テストではモックを注入できるようにする。
 - CSV / JSON / HTML エクスポートはスナップショット読みなので、JSON / HTML に新セクションが自動的に入る。CSV は現状維持。
 - トレードオフ: `collect_hints` は hints の `detect()` 内でも走るため refresh 中に 2 回ディスクウォークが発生する。バックグラウンド処理なので許容し、コアの `ScanResult` 構造は変更しない。
@@ -27,17 +27,19 @@
 ### 2. ジョブ API の sub 対応
 
 - `POST /api/jobs` のボディに任意の `sub` を追加: `{"target": "hints", "sub": "Microsoft Edge", "dry_run": true}`。
-- 検証: `sub` があれば target の `sub_targets()` の名前と完全一致必須 (不一致 400)、sub 非対応ターゲットへの sub は 400、unknown target は 404、frozen は既存どおり 409。`all` / `caches` / `trash` は sub の有無にかかわらず既存の拒否を継続。
+- 検証: `sub` があれば、その target が許容する sub 名と完全一致必須。検証ソースは `sub_targets()` ではなく target 固有の検証に委譲する — hints は `is_known_hint_name` (KNOWN_ENTRIES 全体)。`sub_targets()` は top5 打ち切り契約のため検証に使うと「消せるのに 400 になる」名前を生む (dig 項目 9)。不一致 400、sub 非対応ターゲットへの sub は 400、unknown target は 404、frozen は既存どおり 409。`all` / `caches` / `trash` は sub の有無にかかわらず既存の拒否を継続。
 - `WebDeps::clean_by_name` は既に `Option<&str>` を受けるので、ハンドラの `None` 固定を外して通すだけ。confirm / cancel / SSE は変更なし (sub ジョブも 1 ジョブ = 1 プレビュー = 1 confirm)。
 
 ### 3. UI (スキャン画面)
 
-- チェックボックス列: スキャン表の全行の先頭にチェックボックス。ヘッダーに全選択/全解除。frozen では無効化。
+- チェックボックス列: スキャン表の各行の先頭にチェックボックス。**Pruneable 状態の行のみ選択可**で、not found / unavailable / clean 行は disabled + 理由 tooltip (0 bytes プレビューの無意味な confirm を防ぐ)。ヘッダーの全選択/全解除は選択可能行のみ対象。frozen では無効化。
 - 選択バー: 選択数と合計サイズを表示し、「プレビュー作成」ボタンで選択ごとに個別ジョブを作成。
-- 候補カード: 作成されたジョブの一覧 (dry-run の freed_bytes / skipped) と「まとめて確認して削除」ボタン。confirm はジョブを順次実行し、各ジョブの SSE 進捗を既存のライブ表示で見せる。完了後、スキャンを refresh。
+- 候補カード: 作成されたジョブの一覧 (dry-run の freed_bytes / skipped) と「まとめて確認して削除」ボタン。confirm はジョブを順次実行し、各ジョブの SSE 進捗を既存のライブ表示で見せる。完了後、スキャンを refresh。カードには**プレビュー取得時刻**を表示する (ジョブは ID ベースで refresh 後も生存するため、値の鮮度をユーザーが確認できる)。
 - hints 展開: hints 行のトグルでアプリ別サブテーブル (チェックボックス・アプリ名・サイズ・実行中ラベル・手動コマンド+コピーボタン)。アプリ行のチェックは sub 付きジョブになる。
 - 排他ルール: アプリにチェックがある場合、hints 行自体のチェックは自動解除。hints 行をチェックするとアプリのチェックは全解除。トップ 5 一括とアプリ指定の混在を構造的に防ぐ。
-- 手動コマンドのコピーボタンは `navigator.clipboard` を使用 (127.0.0.1 は secure context)。
+- 手動コマンドのコピーボタンは `navigator.clipboard` を使用 (127.0.0.1 は secure context)。失敗時はコマンドテキストを選択状態で表示するフォールバックを付ける。
+- **Web からシェルコマンドを実行することはない** (表示とコピーのみ)。手動コマンドの実行はユーザーのターミナルで行う。
+- 選択・展開の state は views.js 内のモジュール変数に持ち、再描画 (`renderScan` の clearNode) をまたいで復元する。チェックボックスの選択は DOM に任せられない状態であるため。
 - Notes カード: 表の下に `advisories` (target 名付き) と `notes` を読み取り専用で表示。
 - 展開ヘッダーに「app-support / library-caches 行と重複、合計からは除外」の常設注意文。
 - 新規文字列は `i18n.js` の ja/en 両方に追加。
@@ -48,6 +50,7 @@
 - confirm 時、選択ターゲットに advisory があれば confirm ダイアログ内に再表示する (チェック時の情報と消す瞬間の情報を一致させる)。
 - frozen モードは UI 無効化 + サーバ 409 の二重ガード。
 - 新規リクエストは既存の bearer 認証ディスパッチャを通る。新しいガードは追加しない。
+- 一括 confirm の警告は**要約形式**で提示する: 実行中アプリの一覧と件数、最も重い advisory 1 件、プレビュー合計。個別警告の羅列は読まれず同意が形骸化するため。
 
 ### 5. エラー処理
 
@@ -77,3 +80,21 @@
 2. PBI-2: 選択削除 — チェックボックス + sub ジョブ API + バッチ confirm (PBI-1 の展開 UI の上に構築)。
 
 縦切り順序: PBI-1 で「見る」が完成し、PBI-2 で「消す」が乗る。
+
+## 深掘りセッション — 2026-11-30
+
+- 完全文書: 同ディレクトリの `2026-11-30-webui-selection-and-analysis-dig.md` (設計上の決定・仮定 30 項目 × なぜ 3 段階)。
+
+### 決定事項
+
+1. sub 検証は target 固有の検証に委譲する (hints は `is_known_hint_name`)。`sub_targets()` は top5 打ち切り契約のため検証ソースに使わない (dig 項目 9、設計バグ修正)。
+2. Pruneable 以外の行はチェック disabled + 理由 tooltip (dig 項目 15)。
+3. hints 内訳は v1 では閾値以上のみ (CLI Tip と同一集合)。全件表示は要望次第 (dig 項目 4)。
+4. 選択・展開 state は再描画をまたいで復元する (dig 項目 17)。
+5. 一括 confirm の警告は要約形式 (dig 項目 22)。
+6. clipboard フォールバック、候補カードへのプレビュー取得時刻表示 (dig 項目 18・13)。
+7. Web からのシェル実行は行わない (dig 項目 19)。
+
+### 未解決の疑問
+
+- なし (上記 1〜7 として決定済み)。
