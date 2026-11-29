@@ -1827,6 +1827,11 @@ fn run_web_flow(
     // startup captures would silently ignore GUI edits. Falls back to the
     // startup copy when the file is missing or unparsable. TrashMode follows
     // the same PBI-71 rule as main (web has no --permanent flag).
+    let target_list: Vec<(String, String)> = ALL_TARGETS
+        .iter()
+        .filter(|(name, _)| sasurahime::web::is_web_job_supported_target(name))
+        .map(|(name, desc)| ((*name).to_string(), (*desc).to_string()))
+        .collect();
     let deps = sasurahime::web::WebDeps {
         home: home_owned,
         config: config_owned,
@@ -1835,7 +1840,7 @@ fn run_web_flow(
         dev_dir,
         port,
         open_browser,
-        target_count: ALL_TARGETS.len(),
+        target_count: target_list.len(),
         list_cleaners: Arc::new(move || {
             let cfg = config::Config::load_from_path(&config_path_for_list)
                 .unwrap_or_else(|_| config_for_list.clone());
@@ -1855,10 +1860,7 @@ fn run_web_flow(
             };
             clean_by_name(&home_for_clean, &cfg, name, sub, dry, rep, &opts)
         }),
-        target_list: ALL_TARGETS
-            .iter()
-            .map(|(name, desc)| ((*name).to_string(), (*desc).to_string()))
-            .collect(),
+        target_list,
         config_path,
     };
     let token = sasurahime::web::auth::generate_token();

@@ -535,6 +535,9 @@ fn handle_jobs_create(req: &RawRequest, state: &AppState) -> RawResponse {
         Ok(true) => {}
         _ => return bad_request("invalid_body", "invalid body"),
     };
+    if !crate::web::is_web_job_supported_target(&target) {
+        return bad_request("unsupported_target", "unsupported target");
+    }
     if !state.deps.target_list.iter().any(|(n, _)| n == &target) {
         return not_found("unknown_target", "unknown target");
     }

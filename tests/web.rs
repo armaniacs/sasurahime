@@ -1018,3 +1018,65 @@ fn index_serves_shell_with_csp() {
     let _ = server.child.kill();
     let _ = server.child.wait();
 }
+
+#[test]
+fn jobs_reject_unsupported_special_targets() {
+    let mut server = start(&[]);
+    let token = exchange(&server);
+    for target in ["all", "caches", "trash"] {
+        let payload = format!(r#"{{"target":"{target}","dry_run":true}}"#);
+        let (status, _, body) =
+            post_json(server.port, "/api/jobs", Some(&token), payload.as_bytes());
+        assert_eq!(
+            status,
+            400,
+            "target {target}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let v = json_body(&body);
+        assert_eq!(v["error"]["code"], "unsupported_target", "target {target}");
+    }
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn views_targets_excludes_unsupported_special_targets() {
+    let mut server = start(&[]);
+    let token = exchange(&server);
+    let (status, _, body) = get(server.port, "/api/views/targets", Some(&token));
+    assert_eq!(status, 200);
+    let v = json_body(&body);
+    let names: Vec<&str> = v["targets"]
+        .as_array()
+        .expect("targets array")
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    for forbidden in ["all", "caches", "trash"] {
+        assert!(
+            !names.contains(&forbidden),
+            "targets should not include {forbidden}"
+        );
+    }
+    assert!(names.contains(&"uv"), "should still include normal targets");
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn jobs_create_supported_target_still_works() {
+    let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
+    let tmp = setup_home();
+    seed_old_logs(tmp.path(), 4000);
+    let mut server = spawn(&[], tmp);
+    let token = exchange(&server);
+    let payload = br#"{"target":"logs","dry_run":true}"#;
+    let (status, _, body) = post_json(server.port, "/api/jobs", Some(&token), payload);
+    assert_eq!(status, 202, "{}", String::from_utf8_lossy(&body));
+    let v = json_body(&body);
+    assert!(v["job_id"].as_u64().is_some());
+    assert!(v["preview"]["freed_bytes"].as_u64().is_some());
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}

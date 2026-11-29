@@ -26,6 +26,17 @@ pub mod jobs;
 pub mod query;
 pub mod server;
 
+/// Targets that are CLI-only special flows and must not be exposed or executed as Web jobs.
+const WEB_UNSUPPORTED_JOB_TARGETS: &[&str] = &["all", "caches", "trash"];
+
+/// Returns true when `name` can be executed as a Web job.
+///
+/// `caches`, `trash`, and `all` are CLI special flows and are rejected in Web
+/// target listing and job creation (defense in depth).
+pub fn is_web_job_supported_target(name: &str) -> bool {
+    !WEB_UNSUPPORTED_JOB_TARGETS.contains(&name)
+}
+
 pub struct WebDeps {
     pub home: PathBuf,
     pub config: crate::config::Config,
@@ -321,5 +332,15 @@ mod tests {
         assert_eq!(resp.status, 401);
         let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
         assert_eq!(v["error"]["code"], "invalid_code");
+    }
+
+    #[test]
+    fn web_job_supported_target_rejects_special_flows() {
+        for name in ["all", "caches", "trash"] {
+            assert!(!is_web_job_supported_target(name), "{name}");
+        }
+        for name in ["uv", "brew", "xcode", "hints", "logs"] {
+            assert!(is_web_job_supported_target(name), "{name}");
+        }
     }
 }
