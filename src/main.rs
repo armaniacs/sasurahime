@@ -1861,6 +1861,7 @@ fn run_web_flow(
             clean_by_name(&home_for_clean, &cfg, name, sub, dry, rep, &opts)
         }),
         target_list,
+        hint_runner: Arc::new(sasurahime::command::SystemCommandRunner),
         config_path,
     };
     let token = sasurahime::web::auth::generate_token();
@@ -1870,6 +1871,9 @@ fn run_web_flow(
         exchange: Mutex::new(sasurahime::web::auth::ExchangeStore::new(token)),
         snapshot: Mutex::new(sasurahime::web::ScanSnapshot {
             targets_json: "[]".to_string(),
+            advisories_json: "[]".to_string(),
+            notes_json: "[]".to_string(),
+            hints_apps_json: "[]".to_string(),
             total_reclaimable_bytes: 0,
             computed_at_secs: 0,
             stale: true,

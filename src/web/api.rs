@@ -234,6 +234,9 @@ pub fn refresh_snapshot(deps: &WebDeps, now_secs: u64) -> ScanSnapshot {
         .unwrap_or(total);
     ScanSnapshot {
         targets_json,
+        advisories_json: "[]".to_string(),
+        notes_json: "[]".to_string(),
+        hints_apps_json: "[]".to_string(),
         total_reclaimable_bytes: total_bytes,
         computed_at_secs: now_secs,
         stale: false,
@@ -1088,6 +1091,7 @@ mod tests {
             list_cleaners: Arc::new(Vec::new),
             clean_by_name: Arc::new(|_, _, _, _| anyhow::bail!("not implemented")),
             target_list: vec![("uv".to_string(), "Uv cache".to_string())],
+            hint_runner: Arc::new(crate::test_helpers::MockRunner::new()),
             config_path: dir.path().join("config.toml"),
         }
     }
@@ -1099,6 +1103,9 @@ mod tests {
             exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
             snapshot: Mutex::new(ScanSnapshot {
                 targets_json: "[]".to_string(),
+                advisories_json: "[]".to_string(),
+                notes_json: "[]".to_string(),
+                hints_apps_json: "[]".to_string(),
                 total_reclaimable_bytes: 0,
                 computed_at_secs: 0,
                 stale: true,
@@ -1254,6 +1261,19 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_has_analysis_fields() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let deps = test_deps_in(&tmp);
+        let snap = refresh_snapshot(&deps, 1);
+        let advisories: serde_json::Value = serde_json::from_str(&snap.advisories_json).unwrap();
+        assert!(advisories.is_array());
+        let notes: serde_json::Value = serde_json::from_str(&snap.notes_json).unwrap();
+        assert!(notes.is_array());
+        let apps: serde_json::Value = serde_json::from_str(&snap.hints_apps_json).unwrap();
+        assert!(apps.is_array());
+    }
+
+    #[test]
     fn views_targets_lists_names() {
         let tmp = tempfile::TempDir::new().unwrap();
         let state = test_state_in(&tmp);
@@ -1276,6 +1296,9 @@ mod tests {
             exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
             snapshot: Mutex::new(ScanSnapshot {
                 targets_json: "[]".to_string(),
+                advisories_json: "[]".to_string(),
+                notes_json: "[]".to_string(),
+                hints_apps_json: "[]".to_string(),
                 total_reclaimable_bytes: 0,
                 computed_at_secs: 0,
                 stale: true,
@@ -1392,6 +1415,9 @@ mod tests {
             exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
             snapshot: Mutex::new(ScanSnapshot {
                 targets_json: "[]".to_string(),
+                advisories_json: "[]".to_string(),
+                notes_json: "[]".to_string(),
+                hints_apps_json: "[]".to_string(),
                 total_reclaimable_bytes: 0,
                 computed_at_secs: 0,
                 stale: false,
@@ -1420,6 +1446,9 @@ mod tests {
             exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
             snapshot: Mutex::new(ScanSnapshot {
                 targets_json: "[]".to_string(),
+                advisories_json: "[]".to_string(),
+                notes_json: "[]".to_string(),
+                hints_apps_json: "[]".to_string(),
                 total_reclaimable_bytes: 0,
                 computed_at_secs: 0,
                 stale: false,
@@ -1459,6 +1488,9 @@ mod tests {
             exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
             snapshot: Mutex::new(ScanSnapshot {
                 targets_json: "[]".to_string(),
+                advisories_json: "[]".to_string(),
+                notes_json: "[]".to_string(),
+                hints_apps_json: "[]".to_string(),
                 total_reclaimable_bytes: 0,
                 computed_at_secs: 0,
                 stale: false,
@@ -1485,6 +1517,9 @@ mod tests {
             exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
             snapshot: Mutex::new(ScanSnapshot {
                 targets_json: "[]".to_string(),
+                advisories_json: "[]".to_string(),
+                notes_json: "[]".to_string(),
+                hints_apps_json: "[]".to_string(),
                 total_reclaimable_bytes: 0,
                 computed_at_secs: 0,
                 stale: false,
@@ -1538,6 +1573,9 @@ mod tests {
             exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
             snapshot: Mutex::new(ScanSnapshot {
                 targets_json: "[]".to_string(),
+                advisories_json: "[]".to_string(),
+                notes_json: "[]".to_string(),
+                hints_apps_json: "[]".to_string(),
                 total_reclaimable_bytes: 0,
                 computed_at_secs: 0,
                 stale: false,
@@ -1579,6 +1617,9 @@ mod tests {
             exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
             snapshot: Mutex::new(ScanSnapshot {
                 targets_json: "[]".to_string(),
+                advisories_json: "[]".to_string(),
+                notes_json: "[]".to_string(),
+                hints_apps_json: "[]".to_string(),
                 total_reclaimable_bytes: 0,
                 computed_at_secs: 0,
                 stale: false,
@@ -1640,6 +1681,9 @@ mod tests {
             exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
             snapshot: Mutex::new(ScanSnapshot {
                 targets_json: "[]".to_string(),
+                advisories_json: "[]".to_string(),
+                notes_json: "[]".to_string(),
+                hints_apps_json: "[]".to_string(),
                 total_reclaimable_bytes: 0,
                 computed_at_secs: 0,
                 stale: false,
@@ -1689,6 +1733,9 @@ mod tests {
             exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
             snapshot: Mutex::new(ScanSnapshot {
                 targets_json: "[]".to_string(),
+                advisories_json: "[]".to_string(),
+                notes_json: "[]".to_string(),
+                hints_apps_json: "[]".to_string(),
                 total_reclaimable_bytes: 0,
                 computed_at_secs: 0,
                 stale: false,
@@ -1764,6 +1811,9 @@ mod tests {
             exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
             snapshot: Mutex::new(ScanSnapshot {
                 targets_json: "[]".to_string(),
+                advisories_json: "[]".to_string(),
+                notes_json: "[]".to_string(),
+                hints_apps_json: "[]".to_string(),
                 total_reclaimable_bytes: 0,
                 computed_at_secs: 0,
                 stale: false,
@@ -1811,6 +1861,9 @@ mod tests {
             exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
             snapshot: Mutex::new(ScanSnapshot {
                 targets_json: "[]".to_string(),
+                advisories_json: "[]".to_string(),
+                notes_json: "[]".to_string(),
+                hints_apps_json: "[]".to_string(),
                 total_reclaimable_bytes: 0,
                 computed_at_secs: 0,
                 stale: false,
@@ -1856,6 +1909,9 @@ mod tests {
             exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
             snapshot: Mutex::new(ScanSnapshot {
                 targets_json: "[]".to_string(),
+                advisories_json: "[]".to_string(),
+                notes_json: "[]".to_string(),
+                hints_apps_json: "[]".to_string(),
                 total_reclaimable_bytes: 0,
                 computed_at_secs: 0,
                 stale: false,

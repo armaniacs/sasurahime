@@ -4,6 +4,10 @@ use comfy_table::presets::{ASCII_FULL, UTF8_FULL};
 use comfy_table::Table;
 use rayon::prelude::*;
 
+/// The one hints-overlap note: the CLI scan table and the Web snapshot print
+/// the same sentence, so the text lives here and drifts nowhere.
+pub const HINTS_OVERLAP_NOTE: &str = "Known app hints (shown above) overlap the app-support / library-caches rows and are excluded from the total; log dirs below the 100 MB log threshold are counted only in the hints row.";
+
 /// The one measured-bytes decision: a row's bytes are measurable exactly when
 /// its status is `Pruneable`. Every byte-count consumer (the size sort, the
 /// table's counted column, the JSON `size_bytes`/`estimable` pair and both
@@ -276,9 +280,7 @@ pub fn run_scan(cleaners: &[Box<dyn Cleaner>], home: &std::path::Path) {
         .iter()
         .any(|r| r.name == "hints" && matches!(r.status, ScanStatus::Pruneable(_)));
     if hints_row_shown {
-        println!(
-            "\nKnown app hints (shown above) overlap the app-support / library-caches rows and are excluded from the total; log dirs below the 100 MB log threshold are counted only in the hints row."
-        );
+        println!("\n{HINTS_OVERLAP_NOTE}");
     }
 
     if unavailable > 0 {

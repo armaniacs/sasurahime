@@ -59,11 +59,17 @@ pub struct WebDeps {
             + Sync,
     >,
     pub target_list: Vec<(String, String)>,
+    /// Runs the pgrep calls behind `collect_hints`. Injected so Web tests
+    /// never spawn real processes.
+    pub hint_runner: Arc<dyn crate::command::CommandRunner + Send + Sync>,
     pub config_path: PathBuf,
 }
 
 pub struct ScanSnapshot {
     pub targets_json: String,
+    pub advisories_json: String,
+    pub notes_json: String,
+    pub hints_apps_json: String,
     pub total_reclaimable_bytes: u64,
     pub computed_at_secs: u64,
     pub stale: bool,
@@ -151,6 +157,7 @@ mod tests {
             list_cleaners: Arc::new(Vec::new),
             clean_by_name: Arc::new(|_, _, _, _| anyhow::bail!("not implemented in test")),
             target_list: vec![("uv".to_string(), "Uv cache".to_string())],
+            hint_runner: Arc::new(crate::test_helpers::MockRunner::new()),
             config_path: dir.path().join("config.toml"),
         }
     }
@@ -162,6 +169,9 @@ mod tests {
             exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
             snapshot: Mutex::new(ScanSnapshot {
                 targets_json: "[]".to_string(),
+                advisories_json: "[]".to_string(),
+                notes_json: "[]".to_string(),
+                hints_apps_json: "[]".to_string(),
                 total_reclaimable_bytes: 0,
                 computed_at_secs: 0,
                 stale: true,
