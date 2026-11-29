@@ -602,6 +602,149 @@ fn post_json_raw(
 }
 
 #[test]
+fn config_put_accepts_web_ui_shaped_flat_payload() {
+    let mut server = start(&[]);
+    let token = exchange(&server);
+    let (status, _, body) = get(server.port, "/api/views/config", Some(&token));
+    assert_eq!(status, 200);
+    let version = json_body(&body)["config_version"]
+        .as_u64()
+        .expect("version");
+
+    let payload = format!(
+        "{{\"version\":{version},\"fields\":{{\"trash_mode\":true,\"logs_keep_days\":45,\"policy_older_than_days\":30,\"policy_larger_than_mb\":100,\"policy_include_manual\":true}}}}"
+    );
+    let (status, _, body) = post_json_raw(
+        server.port,
+        "/api/config",
+        Some(&token),
+        payload.as_bytes(),
+        "PUT",
+    );
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let new_version = json_body(&body)["config_version"]
+        .as_u64()
+        .expect("new version");
+    assert_ne!(new_version, version);
+
+    let (status, _, body) = get(server.port, "/api/views/config", Some(&token));
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let view = json_body(&body);
+    assert_eq!(view["trash_mode"], true);
+    assert_eq!(view["logs_keep_days"], 45);
+    assert_eq!(view["policy"]["older_than_days"], 30);
+    assert_eq!(view["policy"]["larger_than_mb"], 100);
+    assert_eq!(view["policy"]["include_manual"], true);
+
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn config_put_accepts_cleared_thresholds_and_omitted_logs_keep_days() {
+    let mut server = start(&[]);
+    let token = exchange(&server);
+    let (status, _, body) = get(server.port, "/api/views/config", Some(&token));
+    assert_eq!(status, 200);
+    let version = json_body(&body)["config_version"]
+        .as_u64()
+        .expect("version");
+
+    let payload = format!(
+        "{{\"version\":{version},\"fields\":{{\"trash_mode\":false,\"policy_older_than_days\":30,\"policy_larger_than_mb\":100,\"policy_include_manual\":false,\"logs_keep_days\":45}}}}"
+    );
+    let (status, _, body) = post_json_raw(
+        server.port,
+        "/api/config",
+        Some(&token),
+        payload.as_bytes(),
+        "PUT",
+    );
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let version = json_body(&body)["config_version"]
+        .as_u64()
+        .expect("version");
+
+    let payload = format!(
+        "{{\"version\":{version},\"fields\":{{\"trash_mode\":false,\"policy_older_than_days\":null,\"policy_larger_than_mb\":null,\"policy_include_manual\":false}}}}"
+    );
+    let (status, _, body) = post_json_raw(
+        server.port,
+        "/api/config",
+        Some(&token),
+        payload.as_bytes(),
+        "PUT",
+    );
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+
+    let (status, _, body) = get(server.port, "/api/views/config", Some(&token));
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let view = json_body(&body);
+    assert_eq!(view["trash_mode"], false);
+    assert_eq!(view["logs_keep_days"], 45);
+    assert!(view["policy"]["older_than_days"].is_null());
+    assert!(view["policy"]["larger_than_mb"].is_null());
+    assert_eq!(view["policy"]["include_manual"], false);
+
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn config_put_rejects_contract_violations() {
+    let mut server = start(&[]);
+    let token = exchange(&server);
+    let (status, _, body) = get(server.port, "/api/views/config", Some(&token));
+    assert_eq!(status, 200);
+    let version = json_body(&body)["config_version"]
+        .as_u64()
+        .expect("version");
+
+    let cases: [(&str, &str); 3] = [
+        (
+            &format!("{{\"version\":{version},\"fields\":{{\"trash_mode\":\"true\"}}}}"),
+            "invalid_body",
+        ),
+        (
+            &format!("{{\"version\":{version},\"fields\":{{\"policy\":{{\"present\":true}}}}}}"),
+            "invalid_field",
+        ),
+        (
+            &format!("{{\"version\":{version},\"fields\":{{\"logs_keep_days\":null}}}}"),
+            "invalid_body",
+        ),
+    ];
+
+    for (payload, expected_code) in cases {
+        let (status, _, body) = post_json_raw(
+            server.port,
+            "/api/config",
+            Some(&token),
+            payload.as_bytes(),
+            "PUT",
+        );
+        assert_eq!(
+            status,
+            400,
+            "payload={payload} body={}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(
+            json_body(&body)["error"]["code"],
+            expected_code,
+            "payload={payload}"
+        );
+    }
+
+    let (status, _, body) = get(server.port, "/api/views/config", Some(&token));
+    assert_eq!(status, 200);
+    assert_eq!(json_body(&body)["trash_mode"], false);
+
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
 fn job_cancel_preview_then_confirm_conflict() {
     let mut server = start(&[]);
     let token = exchange(&server);

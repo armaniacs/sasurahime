@@ -718,7 +718,7 @@ function renderConfigExcerpt(root, data) {
   card.appendChild(el("h3", T.configTitle));
   const policy = data.policy || {};
   const rows = [
-    [tdText(T.configTrashMode), tdText(String(data.trash_mode || ""))],
+    [tdText(T.configTrashMode), tdText(String(Boolean(data.trash_mode)))],
     [tdText(T.configLogsKeepDays), tdText(String(data.logs_keep_days ?? ""))],
     [tdText(T.configExcludeCount), tdText(String(data.exclude_count ?? 0))],
     [tdText(T.configVersion), tdText(String(data.config_version ?? 0))],
@@ -738,8 +738,8 @@ function renderConfigForm(root, data) {
   const trashField = el("div", null, "field");
   trashField.appendChild(el("label", T.configTrashMode));
   const trash = document.createElement("input");
-  trash.setAttribute("type", "text");
-  trash.value = String(data.trash_mode || "");
+  trash.setAttribute("type", "checkbox");
+  trash.checked = Boolean(data.trash_mode);
   trashField.appendChild(trash);
 
   const logsField = el("div", null, "field");
@@ -747,15 +747,8 @@ function renderConfigForm(root, data) {
   const logs = document.createElement("input");
   logs.setAttribute("type", "number");
   logs.setAttribute("min", "0");
-  logs.value = String(data.logs_keep_days ?? "");
+  logs.value = data.logs_keep_days === null || data.logs_keep_days === undefined ? "" : String(data.logs_keep_days);
   logsField.appendChild(logs);
-
-  const presentField = el("div", null, "field");
-  presentField.appendChild(el("label", T.configPolicyPresent));
-  const present = document.createElement("input");
-  present.setAttribute("type", "checkbox");
-  present.checked = Boolean(policy.present);
-  presentField.appendChild(present);
 
   const olderField = el("div", null, "field");
   olderField.appendChild(el("label", T.policyOlderThanDays));
@@ -783,7 +776,6 @@ function renderConfigForm(root, data) {
   const row = el("div", null, "row");
   row.appendChild(trashField);
   row.appendChild(logsField);
-  row.appendChild(presentField);
   row.appendChild(olderField);
   row.appendChild(largerField);
   row.appendChild(manualField);
@@ -801,15 +793,14 @@ function renderConfigForm(root, data) {
     ev.preventDefault();
     clearNode(msg);
     const fields = {
-      trash_mode: trash.value,
-      logs_keep_days: logs.value === "" ? null : Number(logs.value),
-      policy: {
-        present: present.checked,
-        older_than_days: older.value === "" ? null : Number(older.value),
-        larger_than_mb: larger.value === "" ? null : Number(larger.value),
-        include_manual: manual.checked,
-      },
+      trash_mode: trash.checked,
+      policy_older_than_days: older.value === "" ? null : Number(older.value),
+      policy_larger_than_mb: larger.value === "" ? null : Number(larger.value),
+      policy_include_manual: manual.checked,
     };
+    if (logs.value !== "") {
+      fields.logs_keep_days = Number(logs.value);
+    }
     try {
       await req("PUT", "/api/config", { version, fields });
       msg.appendChild(el("p", T.configSaved));
