@@ -42,7 +42,7 @@
 - 選択・展開の state は views.js 内のモジュール変数に持ち、再描画 (`renderScan` の clearNode) をまたいで復元する。チェックボックスの選択は DOM に任せられない状態であるため。
 - Notes カード: 表の下に `advisories` (target 名付き) と `notes` を読み取り専用で表示。
 - 展開ヘッダーに「app-support / library-caches 行と重複、合計からは除外」の常設注意文。
-- 新規文字列は `i18n.js` の ja/en 両方に追加。
+- 新規文字列は `i18n.js` (日本語単一の T オブジェクト) に追加する。
 
 ### 4. 安全性
 
