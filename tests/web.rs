@@ -1035,7 +1035,34 @@ fn jobs_reject_unsupported_special_targets() {
         );
         let v = json_body(&body);
         assert_eq!(v["error"]["code"], "unsupported_target", "target {target}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .is_some_and(|m| !m.is_empty()),
+            "target {target}: error message should be non-empty"
+        );
+        assert!(v.get("job_id").is_none(), "target {target}: no job_id");
+        assert!(v.get("preview").is_none(), "target {target}: no preview");
     }
+
+    let payload = br#"{"target":"all","dry_run":false}"#;
+    let (status, _, body) = post_json(server.port, "/api/jobs", Some(&token), payload);
+    assert_eq!(
+        status,
+        400,
+        "unsupported target should take precedence over dry_run validation: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let v = json_body(&body);
+    assert_eq!(v["error"]["code"], "unsupported_target");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .is_some_and(|m| !m.is_empty()),
+        "error message should be non-empty"
+    );
+    assert!(v.get("job_id").is_none(), "no job_id");
+    assert!(v.get("preview").is_none(), "no preview");
     let _ = server.child.kill();
     let _ = server.child.wait();
 }
