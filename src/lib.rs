@@ -36,3 +36,4 @@ pub mod scanner;
 pub mod test_helpers;
 pub mod trash;
 pub mod unattended;
+pub mod web;

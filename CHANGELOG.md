@@ -4,6 +4,43 @@ All notable changes to sasurahime will be documented in this file. The format is
 
 ---
 
+## [0.5.0] - 2026-11-29
+
+### Added
+
+- **`sasurahime web`: a local browser UI.** Everything the TUI can do
+  (scan, targets, history, doctor, explore) plus charts, CSV/JSON and
+  single-file HTML exports, and a policy preview that tests
+  unattended-cleanup thresholds against your real caches before saving.
+  Cleaning from the page runs a `dry_run` preview first, then confirm,
+  with live progress; files go to the Trash by default and pass the same
+  safety checks as the CLI. The server listens on `127.0.0.1` only,
+  signs in with a one-time code plus an in-memory token (never written
+  to disk, history, or exports), rejects other origins, and sends
+  nothing anywhere. Flags: `--no-open`, `--port` (default: an ephemeral
+  port), `--frozen` (read-only: browsing and previews work, changes are
+  refused). Stop it with `Ctrl-C`. New dependencies: `tiny_http`,
+  `getrandom`, `ctrlc`.
+
+### Changed
+
+- **Docs start with the Web UI.** HOWTO-USE (en/ja) and the README
+  usage now open with `sasurahime web` for first-time users; the
+  `scan` → `clean` CLI flow moves to a "Using the CLI" section. A new
+  Web UI page (en/ja) documents the browser workflow.
+- **Japanese docs proofread.** HOWTO-USE, HOWTO-ADD-target, and
+  SUPPORTED (ja) drop decorative dashes and literal translations of
+  English terms; content and structure are unchanged.
+- **History timestamp has one owner** with no user-facing behavior
+  change: `history::current_timestamp_rfc3339` is the only place that
+  holds the format string, and `is_rfc3339_local_offset_shape` is the
+  shared shape check for unit and E2E tests (a source pin fails if a
+  second format copy appears). `history.json` timestamps keep their
+  exact shape.
+- **Dependency updates:** `rstest` 0.28→0.29 (dev).
+
+---
+
 ## [0.4.10] - 2026-11-22
 
 ### Changed

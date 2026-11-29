@@ -1,6 +1,6 @@
 [package]
 name = "sasurahime"
-version = "0.4.10"
+version = "0.5.0"
 edition = "2021"
 description = "macOS developer cache cleaner — scan and wipe stale caches from 40+ tools"
 repository = "https://github.com/armaniacs/sasurahime"
@@ -52,6 +52,9 @@ rayon = "1"
 fs2    = "0.4"
 log    = "0.4"
 env_logger = "0.11"
+tiny_http = "0.12"
+getrandom = "0.4"
+ctrlc = { version = "3", features = ["termination"] }
 
 [profile.release]
 opt-level      = "z"      # Aggressive size optimization (s proved larger)
@@ -63,4 +66,4 @@ panic          = "abort"  # Abort on panic removes unwinding code
 [dev-dependencies]
 assert_cmd = "2"
 tempfile   = "3"
-rstest     = "0.28"
+rstest     = "0.29"

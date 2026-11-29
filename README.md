@@ -55,6 +55,9 @@ brew install sasurahime
 ## Usage
 
 ```bash
+# --- Step 0: start here (browser UI, v0.5.0+) ---
+sasurahime web                   # opens a local browser UI: scan, dry-run, confirm
+
 # --- Step 1: see what's reclaimable (no deletion) ---
 sasurahime scan
 sasurahime targets               # list all supported clean targets
@@ -83,6 +86,8 @@ sasurahime --yes                   # non-interactive clean of the unattended tar
 sasurahime clean uv --permanent    # permanently delete (bypass Trash)
 sasurahime --version
 ```
+
+See [Web UI](docs/WEB-UI.md) for details.
 
 ## Unattended policy
 
@@ -310,6 +315,9 @@ brew install sasurahime
 ## 使い方
 
 ```bash
+# --- Step 0: まずはここから（ブラウザ UI、v0.5.0 以降）---
+sasurahime web                   # ローカルのブラウザ UI を開く（走査・dry-run・確定）
+
 # --- Step 1: まず何があるか確認する（削除しない）---
 sasurahime scan
 sasurahime targets               # 対応している削除対象を一覧表示
@@ -338,6 +346,8 @@ sasurahime --yes                   # 確認なしで無人実行対象のみ削�
 sasurahime clean uv --permanent    # 完全削除（ゴミ箱を経由しない）
 sasurahime --version
 ```
+
+詳しくは [Web UI](docs/ja/WEB-UI.md) を参照してください。
 
 ## ポリシーによる無人実行
 

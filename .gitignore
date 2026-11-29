@@ -44,3 +44,4 @@ docs/_site/
 
 # Release article drafts (local only, not published)
 promo/
+.yomiyasu/

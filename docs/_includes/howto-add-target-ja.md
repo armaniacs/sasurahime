@@ -7,7 +7,7 @@ sasurahime に新しいキャッシュクリーンターゲットを追加する
 
 ## 1. まず Issue を開く
 
-コードを書く前に、**Issue を開いて**（または既存の PR にコメントして）提案を議論してください。以下を確認します：
+コードを書く前に、**Issue を開いて**（または既存の PR にコメントして）提案を議論してください。Issue では次の点を確かめます。
 
 - 対象ツールが使用するキャッシュ
 - ディスク上のキャッシュ位置
@@ -47,15 +47,15 @@ MyTool : "my-tool" => "MyTool パッケージキャッシュ";
 (|_home, _config| cleaners::generic::CliCleaner::my_tool(Box::new(SystemCommandRunner))),
 ```
 
-CLI 委譲とパス削除の分岐は 2 つの型に閉じているため、共有ディスパッチ列挙型を理解する必要はありません。サイズをファイルシステムから計測したい場合は `CliCleaner::with_detect_dir` ファクトリを、年齢やサイズのフィルタが必要なら `PathCleaner::with_older_than` / `with_larger_than` を使います。
+CLI への委譲とパスの削除の分岐は 2 つの型の中で完結しているため、共有のディスパッチ列挙型を理解する必要はありません。サイズをファイルシステムから計測したい場合は `CliCleaner::with_detect_dir` ファクトリを、年齢やサイズのフィルタが必要なら `PathCleaner::with_older_than` / `with_larger_than` を使います。
 
 ### パス A：標準クリーナー（推奨）
 
 ほとんどのクリーナー（シンプルな `{ dry_run: bool }` 型で単一のファクトリ関数を持つもの）は `src/main.rs` の `define_cleaners!` マクロを使用します。追加には **3 箇所** の変更が必要です：
 
-1. `Cleaner` トレイトを実装した `src/cleaners/<name>.rs` を **作成**
-2. `src/cleaners/mod.rs` に `pub mod <name>;` を **登録**
-3. `src/main.rs` の `define_cleaners!` 呼び出しに **1 行追加**：
+1. `Cleaner` トレイトを実装した `src/cleaners/<name>.rs` を作成する
+2. `src/cleaners/mod.rs` に `pub mod <name>;` を登録する
+3. `src/main.rs` の `define_cleaners!` 呼び出しに 1 行追加する
 
 ```rust
 // src/main.rs の define_cleaners! ブロック内：
@@ -71,7 +71,7 @@ MyNewTarget : "my-new-target" => "このクリーナーの説明";
 
 標準クリーナーでは `CleanTarget`、`SUPPORTED_TARGETS`、`all_cleaners()`、`main()` のマッチへの手動編集は不要です。
 
-新しい標準ターゲットは自動で scan に出ます。--yes（無人実行）の対象にするには、cleaner の `risk()` を `Risk::Safe` にしてください。`--yes` の対象は `risk()` 経由の `auto_clean_allowed()` から導かれ、Safe 以外の cleaner は自動で `ManualOnly` に包まれます。名前リストの管理は不要です。
+新しい標準ターゲットは自動で scan に出ます。`--yes`（無人実行）の対象にするには、cleaner の `risk()` を `Risk::Safe` にしてください。`--yes` の対象は `risk()` 経由の `auto_clean_allowed()` から導かれ、Safe 以外の cleaner は自動で `ManualOnly` に包まれます。名前リストの管理は不要です。
 
 ### パス B：特別ディスパッチクリーナー
 
@@ -86,7 +86,7 @@ MyNewTarget : "my-new-target" => "このクリーナーの説明";
 
 これらの場合は、`define_cleaners!` の表に **special 行** を 1 行追加し、`src/main.rs` に **手動ディスパッチ** を追加します：
 
-1. 表に special 行を 1 行追加します。行ヘッダが列挙子、CLI 名、clap 用の説明、`special` マーカー、`targets` 一覧の説明、`dry_run` マーカーを持ち、フィールドは verbatim で書きます：
+1. 表に special 行を 1 行追加します。行ヘッダが列挙子、CLI 名、clap 用の説明、`special` マーカー、`targets` 一覧の説明、`dry_run` マーカーを持ち、フィールドはそのまま書き写します：
 
 ```rust
 // src/main.rs の define_cleaners! 表の special 行セクション内：
@@ -114,10 +114,10 @@ CleanTarget::MySpecialTarget { dry_run } => {
 これだけです。マクロが行から自動生成するもの：
 - `CleanTarget::MySpecialTarget { ... }` 列挙子（clap の属性は行ヘッダから）
 - `SPECIAL_TARGETS` エントリと `ALL_TARGETS` への合流（`targets` の出力）
-- `command_name()` / `dry_run()` / `is_special()` のマッチアーム。`_` 腕なしの完全一致なので、行から CLI 名を削除するとコンパイルが落ちます
+- `command_name()` / `dry_run()` / `is_special()` のマッチアーム。`_` アームのない網羅的なマッチなので、行から CLI 名を削除するとコンパイルエラーになります
 - `main()` の `is_special()` ゲートが自動で列挙子を拾います
 
-special クリーナーでは `impl CleanTarget`、`SUPPORTED_TARGETS`、`matches!()` チェックへの手動編集は不要です。run 腕は手書きのままです。特殊な本体は validation・exit パスが genuinely に異なるため、腕の本体だけ手で書きます。
+special クリーナーでは `impl CleanTarget`、`SUPPORTED_TARGETS`、`matches!()` チェックへの手動編集は不要です。special クリーナーは検証や終了の経路が標準クリーナーと異なるため、run のアームの本体だけは手で書きます。
 
 ### 両方のパスに共通
 
