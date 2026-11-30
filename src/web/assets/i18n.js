@@ -43,6 +43,8 @@ export const T = {
   candidatesTitle: "削除ジョブ候補",
   previewAt: "プレビュー取得",
   totalPreview: "プレビュー合計 (試算値)",
+  previewNotEstimated: "プレビューは試算を報告しません",
+  scannedSize: "スキャン値",
   batchConfirm: "まとめて確認して削除",
   batchDone: "完了",
   batchFailed: "失敗",
@@ -102,6 +104,8 @@ export const T = {
   hintsOverlapNote:
     "この内訳は app-support / library-caches 行と重複するため、合計には含まれません。閾値以上のアプリが表示されます。",
   runningBadge: "実行中",
+  runningHeader: "実行中",
+  commandsHeader: "コマンド",
   runningWarn:
     "実行中のアプリは削除時に osascript で終了されてからキャッシュが削除されます。",
   copy: "コピー",

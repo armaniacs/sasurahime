@@ -511,21 +511,51 @@ function renderCandidatesCard(root) {
     (sum, c) => sum + (typeof c.preview.freed_bytes === "number" ? c.preview.freed_bytes : 0),
     0
   );
-  card.appendChild(el("p", T.totalPreview + ": " + formatBytes(total), "muted"));
+  // KnownAppHintsCleaner は dry-run で常に freed_bytes = 0 を返す (CLI と同じ契約)。
+  // サブ候補を含むバッチでは合計 0 B が誤解を招くため、注記を添える。
+  const hasSub = lastCandidates.some((c) => c.sub);
+  card.appendChild(
+    el(
+      "p",
+      T.totalPreview +
+        ": " +
+        formatBytes(total) +
+        (hasSub ? " (" + T.previewNotEstimated + ")" : ""),
+      "muted"
+    )
+  );
   for (const line of batchSummaryLines(lastCandidates)) {
     card.appendChild(el("p", line, "muted"));
   }
+  const apps =
+    lastScanData && Array.isArray(lastScanData.hints_apps) ? lastScanData.hints_apps : [];
   const ul = document.createElement("ul");
   for (const c of lastCandidates) {
-    const parts = [];
-    if (typeof c.preview.freed_bytes === "number") {
-      parts.push(T.freed + ": " + formatBytes(c.preview.freed_bytes));
-    }
-    if (typeof c.preview.skipped === "number") {
-      parts.push(T.jobSkipped + ": " + String(c.preview.skipped));
-    }
     const label = c.sub ? c.target + " / " + c.label : c.target;
-    ul.appendChild(el("li", parts.length > 0 ? label + " — " + parts.join(" / ") : label));
+    const app = c.sub ? apps.find((a) => a.name === c.sub) : null;
+    let line;
+    if (app && typeof app.size_bytes === "number") {
+      // サブ候補のプレビュー値は常に 0 B なので、誤解を避けてスキャン値を出す。
+      line =
+        label +
+        " — " +
+        T.scannedSize +
+        ": " +
+        formatBytes(app.size_bytes) +
+        " (" +
+        T.previewNotEstimated +
+        ")";
+    } else {
+      const parts = [];
+      if (typeof c.preview.freed_bytes === "number") {
+        parts.push(T.freed + ": " + formatBytes(c.preview.freed_bytes));
+      }
+      if (typeof c.preview.skipped === "number") {
+        parts.push(T.jobSkipped + ": " + String(c.preview.skipped));
+      }
+      line = parts.length > 0 ? label + " — " + parts.join(" / ") : label;
+    }
+    ul.appendChild(el("li", line));
   }
   card.appendChild(ul);
   const confirmBtn = el("button", T.batchConfirm, "primary");
@@ -670,7 +700,7 @@ function renderHintAppsCard(root, data) {
       ];
     });
     card.appendChild(
-      buildTable([T.selectHeader, T.name, T.size, T.status, "$"], rows)
+      buildTable([T.selectHeader, T.name, T.size, T.runningHeader, T.commandsHeader], rows)
     );
   }
   root.appendChild(card);
