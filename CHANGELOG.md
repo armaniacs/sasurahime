@@ -55,6 +55,12 @@ All notable changes to sasurahime will be documented in this file. The format is
   previews) and the per-cleaner selection pickers resolve
   non-interactively (colima's fallback full-delete refusal intact), and
   xcode's running-Xcode check aborts instead of waiting on stdin.
+- **The huggingface cleaner no longer fails on every run.** It ran
+  `huggingface-cli delete-cache --yes`, but the flag does not exist in any
+  CLI version (exit 2 every time). `delete-cache` is an interactive-only
+  TUI command, so the cleaner now always deletes the resolved HF `hub/`
+  directory directly (the same behavior as machines without the CLI) and
+  recreates the empty directory.
 
 ---
 

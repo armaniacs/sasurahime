@@ -562,11 +562,11 @@ image size を小さくするか、Troubleshoot > Clean / Purge data (全イメ�
 2. 合計サイズを報告します。
 
 **clean の動作:**
-1. まず CLI を試行：`huggingface-cli delete-cache --yes` を実行します。
-2. CLI が PATH にない場合は、`hub/` の内容を直接削除します（削除後に `hub/` ディレクトリを再作成）。
+1. 解決済みの `hub/` ディレクトリの内容を直接削除します（削除後に `hub/` ディレクトリを再作成）。
+2. `huggingface-cli delete-cache` は対話専用の TUI コマンドで非対話モードが存在しないため、sasurahime から実行しません。
 3. `$HF_HOME` は `is_safe_delete_target` で検証されます。
 
-**安全性:** `$HF_HOME` はシステムパスのブロックリストに対して検証されます。CLI が直接削除より優先されます。
+**安全性:** `$HF_HOME` はシステムパスのブロックリストに対して検証されます。削除対象は解決済みの `hub/` ディレクトリのみです。
 
 ---
 

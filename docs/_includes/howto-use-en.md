@@ -149,7 +149,7 @@ Clean a single cache target. Replace `<target>` with one of the names below.
 | `go`            | `go clean -cache`                                                     |
 | `gradle`        | Gradle old version caches                                             |
 | `hints`         | Known app hints: quit + delete + relaunch for the top 5 above-threshold caches (per-app via `--sub`) |
-| `huggingface`   | Hugging Face model cache (`hub/`) via CLI or fallback                  |
+| `huggingface`   | Hugging Face model cache (`hub/`), direct delete                      |
 | `ios-backup`    | iOS device backups (interactive only — never in --yes mode)           |
 | `jetbrains`     | JetBrains IDE caches (old versions)                                   |
 | `library-caches` | Per-app `~/Library/Caches/` listing; known app caches removable (interactive only) |
