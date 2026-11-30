@@ -39,6 +39,7 @@ export const T = {
   selectedCount: "選択中",
   previewSelected: "プレビューを作成",
   notSelectable: "この行は削除ジョブを作成できません (状態: ",
+  appSelectable: "このアプリのキャッシュを削除候補にします",
   candidatesTitle: "削除ジョブ候補",
   previewAt: "プレビュー取得",
   totalPreview: "プレビュー合計 (試算値)",

@@ -333,6 +333,17 @@ function onTargetChecked(name, checked) {
   renderScan();
 }
 
+function onAppChecked(name, checked) {
+  if (checked) {
+    // 排他ルール: hints 行 (トップ5一括) の選択を解除してからアプリを選ぶ。
+    selectionState.targets.delete("hints");
+    selectionState.apps.add(name);
+  } else {
+    selectionState.apps.delete(name);
+  }
+  renderScan();
+}
+
 function selectionSize() {
   const data = lastScanData || {};
   const targets = Array.isArray(data.targets) ? data.targets : [];
@@ -640,19 +651,27 @@ function renderHintAppsCard(root, data) {
   card.appendChild(el("p", T.hintsOverlapNote, "muted"));
   if (expandedHints) {
     const rows = apps.map((a) => {
+      const cbTd = tdCheckbox(
+        selectionState.apps.has(a.name),
+        frozenMode,
+        frozenMode ? T.frozen : T.appSelectable,
+        (checked) => onAppChecked(a.name, checked)
+      );
       const runningTd = document.createElement("td");
       if (a.running) {
         runningTd.appendChild(el("span", T.runningBadge, "badge badge-warn"));
-        runningTd.appendChild(el("span", " " + T.runningWarn, "muted"));
       }
       return [
+        cbTd,
         tdText(a.name),
         tdText(formatBytes(a.size_bytes), "num"),
         runningTd,
         commandCell(a),
       ];
     });
-    card.appendChild(buildTable([T.name, T.size, T.status, "$"], rows));
+    card.appendChild(
+      buildTable([T.selectHeader, T.name, T.size, T.status, "$"], rows)
+    );
   }
   root.appendChild(card);
 }
