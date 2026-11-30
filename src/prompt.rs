@@ -33,9 +33,30 @@ pub fn confirm_suppressed() -> bool {
     CONFIRM_SUPPRESSED.load(Ordering::Relaxed)
 }
 
-/// True when interactive prompts can run (a terminal is attached).
+/// The process-global prompt kill switch the web server sets at boot: every
+/// prompt path consults it through [`is_interactive`].
+static PROMPTS_DISABLED: AtomicBool = AtomicBool::new(false);
+
+/// Disable every prompt for the rest of the process: [`is_interactive`]
+/// reads false even when a terminal is attached. The web server sets this
+/// once at boot (`server::serve`): its confirmation surface is the browser
+/// (the preview -> confirm flow), and a job thread must never block on the
+/// terminal — a blocked dialoguer read hangs the job on a prompt the web
+/// user cannot see. With prompts disabled the existing non-TTY semantics
+/// take over per site: confirm prompts proceed silently (colima's PBI-69
+/// refusal floor still refuses the fallback full delete), selection
+/// prompts skip with the standard remedy line, and xcode's mid-clean
+/// check aborts. Distinct from [`set_confirm_suppressed`]: suppression
+/// means "already asked, keep selections interactive" (the TUI); this
+/// means "cannot ask at all" (the web).
+pub fn set_prompts_disabled(disabled: bool) {
+    PROMPTS_DISABLED.store(disabled, Ordering::Relaxed);
+}
+
+/// True when interactive prompts can run (prompts are enabled and a
+/// terminal is attached).
 pub fn is_interactive() -> bool {
-    std::io::stdin().is_terminal()
+    !PROMPTS_DISABLED.load(Ordering::Relaxed) && std::io::stdin().is_terminal()
 }
 
 /// The standard non-interactive remedy line. One owner of the wording: the
@@ -871,6 +892,52 @@ mod tests {
             rep.suspends.load(AtomicOrdering::Relaxed),
             0,
             "nothing to suspend: no dialoguer call happens"
+        );
+    }
+
+    #[test]
+    fn prompts_disabled_resolves_every_prompt_path_non_interactive() {
+        // The web server's boot flag (server::serve -> set_prompts_disabled):
+        // with prompts disabled a job thread must resolve every prompt path
+        // non-interactive even though the process inherited the launching
+        // terminal's TTY. The honest probe is the flag read plus the
+        // downstream Ok(None)/skip semantics: cargo test's stdin is not a
+        // TTY, so the ambient resolution is NonInteractive either way here —
+        // but on a TTY runner the probe cannot complete without the
+        // PROMPTS_DISABLED gate in is_interactive: confirm_on_tty falls
+        // through to dialoguer and hangs on the terminal. Every result is
+        // collected before the reset so a failed assert cannot leak the
+        // process-global flag into other tests.
+        set_prompts_disabled(true);
+        let interactive = is_interactive();
+        let rep = RecordingReporter::new();
+        let confirm = CleanPrompt::confirm_on_tty(&rep, "an explanation");
+        let items = vec!["a".to_string(), "b".to_string()];
+        let selects = multi_select_or_skip("ollama", &rep, None, &items, &[false, false]);
+        let suspends = rep.suspends.load(AtomicOrdering::Relaxed);
+        set_prompts_disabled(false);
+        assert!(
+            !interactive,
+            "prompts disabled must read non-interactive even on a TTY"
+        );
+        let confirm = confirm.expect("unavailable is a None, not an error");
+        assert!(
+            confirm.is_none(),
+            "a disabled run cannot show the confirm: it proceeds silently"
+        );
+        let selects = selects.expect("unavailable is a None, not an error");
+        assert!(
+            selects.is_none(),
+            "a disabled run must skip the selection (the NonInteractive port)"
+        );
+        assert_eq!(
+            suspends, 0,
+            "nothing to suspend: no dialoguer call happens on either path"
+        );
+        assert_eq!(
+            is_interactive(),
+            std::io::stdin().is_terminal(),
+            "after the reset the resolution is the ambient TTY state again"
         );
     }
 }

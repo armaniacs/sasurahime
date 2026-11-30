@@ -47,6 +47,15 @@ All notable changes to sasurahime will be documented in this file. The format is
   exact shape.
 - **Dependency updates:** `rstest` 0.28→0.29 (dev).
 
+### Fixed
+
+- **Web jobs no longer block on terminal prompts.** The server disables
+  prompt stdin at boot: the browser confirm flow is the only consent
+  surface. colima's `Proceed?` confirm (which fired even on dry-run
+  previews) and the per-cleaner selection pickers resolve
+  non-interactively (colima's fallback full-delete refusal intact), and
+  xcode's running-Xcode check aborts instead of waiting on stdin.
+
 ---
 
 ## [0.4.10] - 2026-11-22

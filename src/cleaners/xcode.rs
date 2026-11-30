@@ -178,8 +178,14 @@ impl Cleaner for XcodeCleaner {
             log::warn!("Xcode is running. DerivedData deletion may cause issues.");
             // The mid-clean check prompts on stderr (warnings above), sharing
             // the interactive y/N skeleton; aborting mid-clean yields an
-            // empty result instead of returning early.
-            if !crate::interactive::confirm("Continue? [y/N] ", &mut std::io::stderr())? {
+            // empty result instead of returning early. The is_interactive
+            // short-circuit keeps runs that cannot be asked off stdin (the
+            // web server disables prompts at boot): they abort
+            // deterministically instead of blocking a job thread on the
+            // launching terminal or declining by EOF accident.
+            if !crate::prompt::is_interactive()
+                || !crate::interactive::confirm("Continue? [y/N] ", &mut std::io::stderr())?
+            {
                 println!("Aborted.");
                 return Ok(CleanResult::empty(self.name()));
             }
@@ -446,5 +452,34 @@ mod tests {
             XcodeCleaner::new(tmp.path(), Box::new(PgrepRunner { running: false }));
         assert!(cleaner_running.is_xcode_running());
         assert!(!cleaner_stopped.is_xcode_running());
+    }
+
+    #[test]
+    fn clean_aborts_deterministically_while_prompts_are_disabled() {
+        // The web server boots with prompts disabled (server::serve): the
+        // mid-clean check must then abort WITHOUT reading stdin — a blocked
+        // y/N read would hang the job thread on the launching terminal, and
+        // an EOF decline would only abort by accident. On a TTY runner this
+        // test hangs if the is_interactive short-circuit is removed (ask_yn
+        // waits for a line); on a non-TTY runner the empty-result assertions
+        // pin the abort contract either way. The clean call sits between the
+        // set and the reset with no unwrap, so a failed assert cannot leak
+        // the process-global flag into other tests.
+        let tmp = TempDir::new().unwrap();
+        let dd = tmp.path().join("Library/Developer/Xcode/DerivedData");
+        fs::create_dir_all(dd.join("P")).unwrap();
+        fs::write(dd.join("P").join("f"), b"x").unwrap();
+        let cleaner = XcodeCleaner::new(tmp.path(), Box::new(PgrepRunner { running: true }));
+        crate::prompt::set_prompts_disabled(true);
+        let result = cleaner.clean(
+            false,
+            &crate::progress::VerboseProgress::new(),
+            &crate::cleaner::CleanOptions::default(),
+        );
+        crate::prompt::set_prompts_disabled(false);
+        let result = result.expect("the abort path is not an error");
+        assert_eq!(result.bytes_freed, 0, "the abort frees nothing");
+        assert!(result.skipped.is_empty(), "the abort records no skips");
+        assert!(dd.join("P").exists(), "DerivedData must survive the abort");
     }
 }

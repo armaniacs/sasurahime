@@ -208,6 +208,11 @@ fn handle_connection(
 }
 
 pub fn serve(state: Arc<AppState>) -> anyhow::Result<()> {
+    // The web UI is the confirmation surface (preview -> confirm in the
+    // browser): job threads must never read the terminal, or a per-cleaner
+    // prompt (colima's Proceed?, a selection picker) would hang the job on
+    // the launching terminal. See prompt::set_prompts_disabled.
+    crate::prompt::set_prompts_disabled(true);
     let stop = Arc::new(AtomicBool::new(false));
     {
         let stop = Arc::clone(&stop);
@@ -303,4 +308,36 @@ pub fn serve(state: Arc<AppState>) -> anyhow::Result<()> {
     }
     let _ = scan_handle.join();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn serve_disables_terminal_prompts_at_boot() {
+        // The fix's load-bearing line: a web job thread inherits the
+        // launching terminal's TTY, so a per-cleaner prompt (colima's
+        // Proceed?, a selection picker) would block the job on a dialoguer
+        // stdin read the web user cannot see — dialoguer has no timeout, so
+        // the job hangs until someone notices the terminal. A behavioral
+        // test cannot run the real socket loop here, so this pins the boot
+        // call inside serve's body (the same source-pin shape as main.rs's
+        // clean_all_arm pin and generic.rs's confirm-ownership pin); the
+        // flag's behavior is pinned behaviorally by prompt.rs's
+        // prompts_disabled_resolves_every_prompt_path_non_interactive. The
+        // body is sliced before this test module, so the needle cannot
+        // match the assertion below.
+        let src = include_str!("server.rs");
+        let start = src.find("pub fn serve(").expect("serve source present");
+        let end = src[start..]
+            .find("#[cfg(test)]")
+            .map(|i| start + i)
+            .unwrap_or(src.len());
+        let body = &src[start..end];
+        assert!(
+            body.contains("crate::prompt::set_prompts_disabled(true)"),
+            "serve must disable terminal prompts before any job can run: a \
+             web job thread must never block on a terminal prompt the web \
+             user cannot see"
+        );
+    }
 }
