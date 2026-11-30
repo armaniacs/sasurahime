@@ -1,4 +1,6 @@
-use crate::cleaner::{CleanResult, Cleaner, ScanResult, ScanStatus};
+use crate::cleaner::{
+    CleanResult, Cleaner, ConfirmationRequirement, ScanResult, ScanStatus, SelectableItem,
+};
 use crate::command::CommandRunner;
 use crate::format::dir_size;
 use crate::progress::ProgressReporter;
@@ -113,6 +115,64 @@ impl Cleaner for XcodeCleaner {
             .collect()
     }
 
+    fn supports_item_selection(&self) -> bool {
+        true
+    }
+
+    fn selectable_items(&self) -> Result<Vec<SelectableItem>> {
+        let xcode_running = self.is_xcode_running();
+        Ok(self
+            .detect_subcategories()
+            .into_iter()
+            .filter(|info| info.size > 0)
+            .map(|info| {
+                let running = info.sub == XcodeSubcategory::DerivedData && xcode_running;
+                let name = info.sub.display_name().to_string();
+                SelectableItem {
+                    id: name.clone(),
+                    label: name,
+                    detail: None,
+                    size_bytes: Some(info.size),
+                    default_selected: info.sub == XcodeSubcategory::DerivedData,
+                    running,
+                    warning: if running {
+                        Some("Xcode が実行中です".to_string())
+                    } else {
+                        None
+                    },
+                }
+            })
+            .collect())
+    }
+
+    fn web_confirmations(
+        &self,
+        selected_items: Option<&[String]>,
+        sub: Option<&str>,
+    ) -> Vec<ConfirmationRequirement> {
+        let targets_derived_data = if let Some(items) = selected_items {
+            items
+                .iter()
+                .any(|item| XcodeSubcategory::parse(item) == Some(XcodeSubcategory::DerivedData))
+        } else if let Some(s) = sub {
+            XcodeSubcategory::parse(s) == Some(XcodeSubcategory::DerivedData)
+        } else {
+            self.subs
+                .as_ref()
+                .is_none_or(|subs| subs.contains(&XcodeSubcategory::DerivedData))
+        };
+        if targets_derived_data && self.derived_data.exists() && self.is_xcode_running() {
+            vec![ConfirmationRequirement {
+                id: "xcode_running".to_string(),
+                target: "xcode".to_string(),
+                title: "Xcode 実行中の確認".to_string(),
+                message: "Xcode が起動中です。DerivedData を削除すると実行中のビルドに問題が生じる可能性があります。続行しますか？".to_string(),
+            }]
+        } else {
+            vec![]
+        }
+    }
+
     fn detect(&self) -> ScanResult {
         if let Some(ref subs) = self.subs {
             let total: u64 = subs
@@ -166,16 +226,35 @@ impl Cleaner for XcodeCleaner {
         reporter: &dyn ProgressReporter,
         opts: &crate::cleaner::CleanOptions,
     ) -> Result<CleanResult> {
-        let subs: Vec<XcodeSubcategory> = match self.subs {
-            Some(ref s) => s.clone(),
-            None => vec![XcodeSubcategory::DerivedData],
+        let subs: Vec<XcodeSubcategory> = match (&self.subs, &opts.selected_items) {
+            (Some(ref s), _) => s.clone(),
+            (None, Some(ref items)) => {
+                let mut parsed = Vec::new();
+                for item in items {
+                    if let Some(sub) = XcodeSubcategory::parse(item) {
+                        if !parsed.contains(&sub) {
+                            parsed.push(sub);
+                        }
+                    }
+                }
+                if parsed.is_empty() {
+                    return Ok(CleanResult::empty(self.name()));
+                }
+                parsed
+            }
+            (None, None) => vec![XcodeSubcategory::DerivedData],
         };
 
-        if subs.contains(&XcodeSubcategory::DerivedData)
+        if !(dry_run && opts.selected_items.is_some())
+            && subs.contains(&XcodeSubcategory::DerivedData)
             && self.derived_data.exists()
             && self.is_xcode_running()
         {
             log::warn!("Xcode is running. DerivedData deletion may cause issues.");
+            let web_approved = opts
+                .approved_confirmations
+                .iter()
+                .any(|id| id == "xcode_running");
             // The mid-clean check prompts on stderr (warnings above), sharing
             // the interactive y/N skeleton; aborting mid-clean yields an
             // empty result instead of returning early. The is_interactive
@@ -183,8 +262,9 @@ impl Cleaner for XcodeCleaner {
             // web server disables prompts at boot): they abort
             // deterministically instead of blocking a job thread on the
             // launching terminal or declining by EOF accident.
-            if !crate::prompt::is_interactive()
-                || !crate::interactive::confirm("Continue? [y/N] ", &mut std::io::stderr())?
+            if !web_approved
+                && (!crate::prompt::is_interactive()
+                    || !crate::interactive::confirm("Continue? [y/N] ", &mut std::io::stderr())?)
             {
                 println!("Aborted.");
                 return Ok(CleanResult::empty(self.name()));
@@ -238,6 +318,9 @@ impl Cleaner for XcodeCleaner {
                         "[dry-run] would remove: {label}/{entry_name} ({})",
                         crate::format::format_bytes(*size)
                     );
+                    if opts.selected_items.is_some() {
+                        total_freed += *size;
+                    }
                 }
                 continue;
             }
@@ -481,5 +564,168 @@ mod tests {
         assert_eq!(result.bytes_freed, 0, "the abort frees nothing");
         assert!(result.skipped.is_empty(), "the abort records no skips");
         assert!(dd.join("P").exists(), "DerivedData must survive the abort");
+    }
+
+    struct PromptDisableGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl PromptDisableGuard {
+        fn new() -> Self {
+            let lock = crate::context::TEST_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            crate::prompt::set_prompts_disabled(true);
+            Self { _lock: lock }
+        }
+    }
+
+    impl Drop for PromptDisableGuard {
+        fn drop(&mut self) {
+            crate::prompt::set_prompts_disabled(false);
+        }
+    }
+
+    #[test]
+    fn selectable_items_reflects_non_zero_subcategories_and_running_state() {
+        let tmp = TempDir::new().unwrap();
+        let dd = tmp.path().join("Library/Developer/Xcode/DerivedData");
+        let arch = tmp.path().join("Library/Developer/Xcode/Archives");
+        fs::create_dir_all(dd.join("P")).unwrap();
+        fs::write(dd.join("P/f"), vec![0u8; 64]).unwrap();
+        fs::create_dir_all(arch.join("A")).unwrap();
+        fs::write(arch.join("A/f"), vec![0u8; 32]).unwrap();
+
+        let running_cleaner =
+            XcodeCleaner::new(tmp.path(), Box::new(PgrepRunner { running: true }));
+        assert!(running_cleaner.supports_item_selection());
+        let items = running_cleaner.selectable_items().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].id, "DerivedData");
+        assert!(items[0].default_selected);
+        assert!(items[0].running);
+        assert!(items[0].warning.is_some());
+        assert_eq!(items[1].id, "Archives");
+        assert!(!items[1].default_selected);
+        assert!(!items[1].running);
+        assert!(items[1].warning.is_none());
+
+        let stopped_cleaner =
+            XcodeCleaner::new(tmp.path(), Box::new(PgrepRunner { running: false }));
+        let stopped_items = stopped_cleaner.selectable_items().unwrap();
+        assert!(!stopped_items[0].running);
+        assert!(stopped_items[0].warning.is_none());
+    }
+
+    #[test]
+    fn web_confirmations_gates_derived_data_when_xcode_running() {
+        let tmp = TempDir::new().unwrap();
+        let dd = tmp.path().join("Library/Developer/Xcode/DerivedData");
+        fs::create_dir_all(dd.join("P")).unwrap();
+        fs::write(dd.join("P/f"), b"x").unwrap();
+
+        let running = XcodeCleaner::new(tmp.path(), Box::new(PgrepRunner { running: true }));
+        let dd_sel = [String::from("DerivedData")];
+        let arch_sel = [String::from("Archives")];
+        assert_eq!(running.web_confirmations(Some(&dd_sel), None).len(), 1);
+        assert_eq!(
+            running.web_confirmations(Some(&dd_sel), None)[0].id,
+            "xcode_running"
+        );
+        assert_eq!(
+            running.web_confirmations(None, Some("derived-data")).len(),
+            1
+        );
+        assert_eq!(running.web_confirmations(None, None).len(), 1);
+        assert!(running.web_confirmations(Some(&arch_sel), None).is_empty());
+        assert!(running.web_confirmations(None, Some("archives")).is_empty());
+
+        let stopped = XcodeCleaner::new(tmp.path(), Box::new(PgrepRunner { running: false }));
+        assert!(stopped.web_confirmations(None, None).is_empty());
+    }
+
+    #[test]
+    fn selected_items_clean_preview_subset_and_confirmation_gating() {
+        let _guard = PromptDisableGuard::new();
+        let tmp = TempDir::new().unwrap();
+        let dd = tmp.path().join("Library/Developer/Xcode/DerivedData");
+        let arch = tmp.path().join("Library/Developer/Xcode/Archives");
+        fs::create_dir_all(dd.join("P")).unwrap();
+        fs::write(dd.join("P/f"), vec![0u8; 64]).unwrap();
+        fs::create_dir_all(arch.join("A")).unwrap();
+        fs::write(arch.join("A/f"), vec![0u8; 32]).unwrap();
+        let expected_dd = dir_size(&dd);
+        let expected_arch = dir_size(&arch);
+
+        let cleaner = XcodeCleaner::new(tmp.path(), Box::new(PgrepRunner { running: true }));
+        let dry = cleaner
+            .clean(
+                true,
+                &crate::progress::DeepSuppressReporter,
+                &crate::cleaner::CleanOptions {
+                    selected_items: Some(vec!["DerivedData".to_string()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(dry.bytes_freed, expected_dd);
+        assert!(dd.join("P").exists());
+
+        let empty = cleaner
+            .clean(
+                false,
+                &crate::progress::DeepSuppressReporter,
+                &crate::cleaner::CleanOptions {
+                    trash_mode: crate::trash::TrashMode::Permanent,
+                    selected_items: Some(vec![]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(empty.bytes_freed, 0);
+
+        let arch_only = cleaner
+            .clean(
+                false,
+                &crate::progress::DeepSuppressReporter,
+                &crate::cleaner::CleanOptions {
+                    trash_mode: crate::trash::TrashMode::Permanent,
+                    selected_items: Some(vec!["Archives".to_string()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(arch_only.bytes_freed, expected_arch);
+        assert!(!arch.join("A").exists());
+        assert!(dd.join("P").exists());
+
+        let aborted = cleaner
+            .clean(
+                false,
+                &crate::progress::DeepSuppressReporter,
+                &crate::cleaner::CleanOptions {
+                    trash_mode: crate::trash::TrashMode::Permanent,
+                    selected_items: Some(vec!["DerivedData".to_string()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(aborted.bytes_freed, 0);
+        assert!(dd.join("P").exists());
+
+        let approved = cleaner
+            .clean(
+                false,
+                &crate::progress::DeepSuppressReporter,
+                &crate::cleaner::CleanOptions {
+                    trash_mode: crate::trash::TrashMode::Permanent,
+                    selected_items: Some(vec!["DerivedData".to_string()]),
+                    approved_confirmations: vec!["xcode_running".to_string()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(approved.bytes_freed, expected_dd);
+        assert!(!dd.join("P").exists());
     }
 }

@@ -1,5 +1,6 @@
 use crate::cleaner::{
-    CleanOptions, CleanResult, Cleaner, ScanResult, ScanStatus, SkipCause, SkippedEntry,
+    CleanOptions, CleanResult, Cleaner, ConfirmationRequirement, ScanResult, ScanStatus,
+    SelectableItem, SkipCause, SkippedEntry,
 };
 use crate::command::CommandRunner;
 use crate::format::{dir_size, format_bytes};
@@ -644,12 +645,118 @@ impl Cleaner for AppSupportCleaner {
     /// Cleans with the run's options: `opts.trash_mode` is the resolved
     /// deletion mode, so `uses_trash` and the actual deletion can never
     /// disagree (the `CleanOptions` contract).
+    fn supports_item_selection(&self) -> bool {
+        true
+    }
+
+    fn selectable_items(&self) -> Result<Vec<SelectableItem>> {
+        let base = self.base();
+        if !base.exists() {
+            return Ok(vec![]);
+        }
+        let cands = scan_candidates(&base, self.min_app_bytes);
+        let running = self.running_apps(&cands);
+        Ok(cands
+            .into_iter()
+            .map(|c| {
+                let id = format!("{}/{}", c.target.root, c.sub);
+                let is_running = running.contains(c.target.hint_name);
+                SelectableItem {
+                    id: id.clone(),
+                    label: c.target.hint_name.to_string(),
+                    detail: Some(id),
+                    size_bytes: Some(c.size),
+                    default_selected: false,
+                    running: is_running,
+                    warning: if is_running {
+                        Some(format!(
+                            "{} は実行中です。削除前に自動終了の確認が必要です",
+                            c.target.hint_name
+                        ))
+                    } else {
+                        None
+                    },
+                }
+            })
+            .collect())
+    }
+
+    fn web_confirmations(
+        &self,
+        selected_items: Option<&[String]>,
+        _sub: Option<&str>,
+    ) -> Vec<ConfirmationRequirement> {
+        let base = self.base();
+        if !base.exists() {
+            return vec![];
+        }
+        let cands = scan_candidates(&base, self.min_app_bytes);
+        let filtered: Vec<Candidate> = match selected_items {
+            Some(ids) => cands
+                .into_iter()
+                .filter(|c| {
+                    ids.iter()
+                        .any(|id| *id == format!("{}/{}", c.target.root, c.sub))
+                })
+                .collect(),
+            None => cands,
+        };
+        let running = self.running_apps(&filtered);
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for c in &filtered {
+            let hint_name = c.target.hint_name;
+            if running.contains(hint_name) && seen.insert(hint_name) {
+                out.push(ConfirmationRequirement {
+                    id: format!("app_support_quit:{hint_name}"),
+                    target: NAME.to_string(),
+                    title: format!("{hint_name} の自動終了確認"),
+                    message: format!(
+                        "{hint_name} が現在実行中です。キャッシュ削除前にアプリを終了します（保存確認ダイアログが出る場合があります）。"
+                    ),
+                });
+            }
+        }
+        out
+    }
+
     fn clean(
         &self,
         dry_run: bool,
         reporter: &dyn ProgressReporter,
         opts: &CleanOptions,
     ) -> Result<CleanResult> {
+        if let Some(ref ids) = opts.selected_items {
+            let base = self.base();
+            if ids.is_empty() || !base.exists() {
+                return Ok(CleanResult::empty(NAME));
+            }
+            let selected: Vec<Candidate> = scan_candidates(&base, self.min_app_bytes)
+                .into_iter()
+                .filter(|c| {
+                    ids.iter()
+                        .any(|id| *id == format!("{}/{}", c.target.root, c.sub))
+                })
+                .collect();
+            if selected.is_empty() {
+                return Ok(CleanResult::empty(NAME));
+            }
+            if dry_run {
+                let bytes_freed = selected.iter().map(|c| c.size).sum();
+                return Ok(CleanResult::freed(NAME, bytes_freed, false));
+            }
+            let approved: HashSet<&'static str> = selected
+                .iter()
+                .filter_map(|c| {
+                    let req_id = format!("app_support_quit:{}", c.target.hint_name);
+                    opts.approved_confirmations
+                        .iter()
+                        .any(|id| id == &req_id)
+                        .then_some(c.target.hint_name)
+                })
+                .collect();
+            return self.apply_selection(&selected, &approved, reporter, opts.trash_mode);
+        }
         self.clean_with_mode(dry_run, reporter, opts.trash_mode)
     }
 
@@ -2099,6 +2206,7 @@ mod tests {
             older_than_days: None,
             larger_than_mb: None,
             trash_mode: crate::trash::TrashMode::Permanent,
+            ..Default::default()
         };
         let r = c
             .apply_selection(
@@ -2130,6 +2238,7 @@ mod tests {
             older_than_days: None,
             larger_than_mb: None,
             trash_mode: crate::trash::TrashMode::Trash,
+            ..Default::default()
         };
         let r = c
             .apply_selection(
@@ -2229,5 +2338,89 @@ mod tests {
             !counts_owned(BaseDir::Caches, "typescript"),
             "this row counts only Application Support"
         );
+    }
+
+    #[test]
+    fn selectable_items_and_web_confirmations_gate_running_apps() {
+        let tmp = TempDir::new().unwrap();
+        let base = base_of(&tmp);
+        put(&base, "Slack/Cache/a.bin", 4096);
+        put(&base, "Slack/logs/b.log", 2048);
+        put(&base, "Code/Cache/c.bin", 1024);
+        let expected_slack = crate::format::dir_size(&base.join("Slack/Cache"));
+        let expected_code = crate::format::dir_size(&base.join("Code/Cache"));
+
+        let fake = Fake::with_running(&["Slack"]);
+        let cl = cleaner_for(&tmp, &fake);
+        assert!(cl.supports_item_selection());
+
+        let items = cl.selectable_items().unwrap();
+        assert_eq!(items.len(), 3);
+        let slack_cache = items.iter().find(|i| i.id == "Slack/Cache").unwrap();
+        assert!(slack_cache.running);
+        assert!(slack_cache.warning.is_some());
+        let code_cache = items.iter().find(|i| i.id == "Code/Cache").unwrap();
+        assert!(!code_cache.running);
+
+        // Web confirmations deduplicate per running app and filter by selected_items.
+        let reqs_all = cl.web_confirmations(None, None);
+        assert_eq!(reqs_all.len(), 1);
+        assert_eq!(reqs_all[0].id, "app_support_quit:Slack");
+        let reqs_code_only = cl.web_confirmations(Some(&["Code/Cache".into()]), None);
+        assert!(reqs_code_only.is_empty());
+
+        // Dry run computes selected bytes without quitting.
+        let dry_opts = CleanOptions {
+            selected_items: Some(vec!["Slack/Cache".into(), "Code/Cache".into()]),
+            trash_mode: crate::trash::TrashMode::Permanent,
+            ..Default::default()
+        };
+        let dry = cl
+            .clean(true, &crate::progress::DeepSuppressReporter, &dry_opts)
+            .unwrap();
+        assert_eq!(dry.bytes_freed, expected_slack + expected_code);
+        assert!(base.join("Slack/Cache").exists());
+        assert!(base.join("Code/Cache").exists());
+
+        // Without approved_confirmations, running Slack is skipped while non-running Code is cleaned.
+        let partial = cl
+            .clean(false, &crate::progress::DeepSuppressReporter, &dry_opts)
+            .unwrap();
+        assert_eq!(partial.bytes_freed, expected_code);
+        assert_eq!(partial.skipped.len(), 1);
+        assert!(base.join("Slack/Cache").exists());
+        assert!(!base.join("Code/Cache").exists());
+
+        // With approved_confirmations, Slack is quit, cleaned, and relaunched; Slack/logs stays untouched.
+        let approved_opts = CleanOptions {
+            selected_items: Some(vec!["Slack/Cache".into()]),
+            approved_confirmations: vec!["app_support_quit:Slack".into()],
+            trash_mode: crate::trash::TrashMode::Permanent,
+            ..Default::default()
+        };
+        let full = cl
+            .clean(
+                false,
+                &crate::progress::DeepSuppressReporter,
+                &approved_opts,
+            )
+            .unwrap();
+        assert_eq!(full.bytes_freed, expected_slack);
+        assert!(!base.join("Slack/Cache").exists());
+        assert!(base.join("Slack/logs").exists());
+        assert!(fake.calls().iter().any(|c| c.starts_with("osascript")));
+        assert!(!fake.calls().iter().any(|c| c.starts_with("open")));
+
+        // Empty selection does nothing.
+        let empty_opts = CleanOptions {
+            selected_items: Some(vec![]),
+            trash_mode: crate::trash::TrashMode::Permanent,
+            ..Default::default()
+        };
+        let empty = cl
+            .clean(false, &crate::progress::DeepSuppressReporter, &empty_opts)
+            .unwrap();
+        assert_eq!(empty.bytes_freed, 0);
+        assert!(base.join("Slack/logs").exists());
     }
 }

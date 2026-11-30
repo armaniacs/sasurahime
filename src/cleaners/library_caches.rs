@@ -1,5 +1,6 @@
 use crate::cleaner::{
-    CleanOptions, CleanResult, Cleaner, ScanResult, ScanStatus, SkipCause, SkippedEntry,
+    CleanOptions, CleanResult, Cleaner, ScanResult, ScanStatus, SelectableItem, SkipCause,
+    SkippedEntry,
 };
 use crate::command::CommandRunner;
 use crate::format::format_bytes;
@@ -267,6 +268,18 @@ impl LibraryCachesCleaner {
         scan_caches(&self.caches_dir(), include_unknown, self.threshold_override)
     }
 
+    fn deletable_entries(&self) -> Vec<CacheEntry> {
+        if !self.caches_dir().exists() {
+            return vec![];
+        }
+        let mut entries = self.scan(true);
+        mark_running(&mut entries, self.runner.as_ref());
+        entries
+            .into_iter()
+            .filter(|e| e.disposition == Disposition::Deletable)
+            .collect()
+    }
+
     /// The one delete loop shared by `clean_with_mode` and the pin seam. ORs
     /// the seam-resolved trash truth across every deletion and records every
     /// failure (skippable or fatal) into the skipped channel instead of
@@ -415,12 +428,68 @@ impl Cleaner for LibraryCachesCleaner {
     /// Cleans with the run's options: `opts.trash_mode` is the resolved
     /// deletion mode, so `uses_trash` and the actual deletion can never
     /// disagree (the `CleanOptions` contract).
+    fn supports_item_selection(&self) -> bool {
+        true
+    }
+
+    fn selectable_items(&self) -> Result<Vec<SelectableItem>> {
+        Ok(self
+            .deletable_entries()
+            .into_iter()
+            .map(|e| {
+                let warning = if e.running {
+                    Some(format!(
+                        "{} は実行中のため削除時はスキップされます",
+                        e.display_name
+                    ))
+                } else {
+                    None
+                };
+                SelectableItem {
+                    id: e.name.clone(),
+                    label: e.display_name,
+                    detail: Some(e.name),
+                    size_bytes: Some(e.size),
+                    default_selected: false,
+                    running: e.running,
+                    warning,
+                }
+            })
+            .collect())
+    }
+
     fn clean(
         &self,
         dry_run: bool,
         reporter: &dyn ProgressReporter,
         opts: &CleanOptions,
     ) -> Result<CleanResult> {
+        if let Some(ref ids) = opts.selected_items {
+            if ids.is_empty() || !self.caches_dir().exists() {
+                return Ok(CleanResult::empty(self.name()));
+            }
+            let selected: Vec<CacheEntry> = self
+                .deletable_entries()
+                .into_iter()
+                .filter(|e| ids.iter().any(|id| id == &e.name))
+                .collect();
+            if selected.is_empty() {
+                return Ok(CleanResult::empty(self.name()));
+            }
+            let (to_delete, mut skipped) = split_running(selected);
+            if dry_run {
+                let bytes_freed = to_delete.iter().map(|e| e.size).sum();
+                return Ok(CleanResult {
+                    name: self.name(),
+                    bytes_freed,
+                    uses_trash: false,
+                    skipped,
+                });
+            }
+            let mut result = self.delete_entries(&to_delete, reporter, opts.trash_mode)?;
+            result.skipped.append(&mut skipped);
+            return Ok(result);
+        }
         self.clean_with_mode(dry_run, reporter, opts.trash_mode)
     }
 
@@ -948,6 +1017,7 @@ mod tests {
             older_than_days: None,
             larger_than_mb: None,
             trash_mode: crate::trash::TrashMode::Permanent,
+            ..Default::default()
         };
         let r = cl
             .delete_entries(
@@ -979,6 +1049,7 @@ mod tests {
             older_than_days: None,
             larger_than_mb: None,
             trash_mode: crate::trash::TrashMode::Trash,
+            ..Default::default()
         };
         let r = cl
             .delete_entries(
@@ -1076,5 +1147,87 @@ mod tests {
             !counts_owned(BaseDir::AppSupport, "Slack/Cache"),
             "this row counts only ~/Library/Caches"
         );
+    }
+
+    #[test]
+    fn selectable_items_and_selected_clean_respect_subset_and_running() {
+        let tmp = TempDir::new().unwrap();
+        let c = caches(&tmp);
+        put(&c, "typescript", 20_000);
+        put(&c, "gopls", 20_000);
+        put(&c, "BraveSoftware", 20_000);
+        put(&c, "SomeUnknownApp", 50_000);
+
+        let mut cl = LibraryCachesCleaner::new(
+            tmp.path(),
+            Box::new(
+                MockRunner::new()
+                    .with_success("pgrep")
+                    .with_success("chflags"),
+            ),
+        );
+        cl.threshold_override = Some(1);
+        assert!(cl.supports_item_selection());
+
+        let items = cl.selectable_items().unwrap();
+        let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+        assert!(ids.contains(&"typescript"));
+        assert!(ids.contains(&"gopls"));
+        assert!(ids.contains(&"BraveSoftware"));
+        assert!(!ids.contains(&"SomeUnknownApp"));
+
+        let brave_item = items.iter().find(|i| i.id == "BraveSoftware").unwrap();
+        assert!(brave_item.running);
+        assert!(brave_item.warning.is_some());
+
+        // Dry run with selected_items sums only non-running selected items and records running in skipped.
+        let dry_opts = CleanOptions {
+            selected_items: Some(vec!["typescript".into(), "BraveSoftware".into()]),
+            trash_mode: crate::trash::TrashMode::Permanent,
+            ..Default::default()
+        };
+        let dry_res = cl
+            .clean(true, &crate::progress::DeepSuppressReporter, &dry_opts)
+            .unwrap();
+        assert_eq!(
+            dry_res.bytes_freed,
+            crate::format::dir_size(&c.join("typescript"))
+        );
+        assert_eq!(dry_res.skipped.len(), 1);
+        assert!(c.join("typescript").exists());
+
+        // Clean subset deletes only typescript, keeps gopls and running BraveSoftware.
+        let real_res = cl
+            .clean(false, &crate::progress::DeepSuppressReporter, &dry_opts)
+            .unwrap();
+        assert!(real_res.bytes_freed > 0);
+        assert!(!c.join("typescript").exists());
+        assert!(c.join("gopls").exists());
+        assert!(c.join("BraveSoftware").exists());
+        assert_eq!(real_res.skipped.len(), 1);
+
+        // Empty selected_items deletes nothing.
+        let empty_opts = CleanOptions {
+            selected_items: Some(vec![]),
+            trash_mode: crate::trash::TrashMode::Permanent,
+            ..Default::default()
+        };
+        let empty_res = cl
+            .clean(false, &crate::progress::DeepSuppressReporter, &empty_opts)
+            .unwrap();
+        assert_eq!(empty_res.bytes_freed, 0);
+        assert!(c.join("gopls").exists());
+
+        // Unknown / traversal ID deletes nothing.
+        let bad_opts = CleanOptions {
+            selected_items: Some(vec!["../etc".into()]),
+            trash_mode: crate::trash::TrashMode::Permanent,
+            ..Default::default()
+        };
+        let bad_res = cl
+            .clean(false, &crate::progress::DeepSuppressReporter, &bad_opts)
+            .unwrap();
+        assert_eq!(bad_res.bytes_freed, 0);
+        assert!(c.join("gopls").exists());
     }
 }

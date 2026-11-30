@@ -1,4 +1,7 @@
-use crate::cleaner::{CleanResult, Cleaner, ScanResult, ScanStatus, SkipCause, SkippedEntry};
+use crate::cleaner::{
+    CleanResult, Cleaner, ConfirmationRequirement, ScanResult, ScanStatus, SelectableItem,
+    SkipCause, SkippedEntry,
+};
 use crate::command::CommandRunner;
 use crate::progress::ProgressReporter;
 use crate::prompt::PromptPort;
@@ -124,11 +127,8 @@ const TM_PREFIX: &str = "com.apple.TimeMachine.";
 /// next backup; only the verb differs.
 const TM_PROTECTION_WARNING: &str = "disables local Time Machine protection until the next backup.";
 
-/// Returns the `YYYY-MM-DD-HHMMSS` part of a Time Machine local snapshot name.
-/// `tmutil deletelocalsnapshots` accepts only this date form.
-pub fn snapshot_date(name: &str) -> Option<String> {
-    let rest = name.trim().strip_prefix(TM_PREFIX)?;
-    let date = rest.strip_suffix(".local").unwrap_or(rest);
+/// Validates a 17-character `YYYY-MM-DD-HHMMSS` snapshot timestamp.
+pub fn is_valid_snapshot_date(date: &str) -> bool {
     let valid = date.len() == 17
         && date.chars().enumerate().all(|(i, c)| {
             if matches!(i, 4 | 7 | 10) {
@@ -138,22 +138,30 @@ pub fn snapshot_date(name: &str) -> Option<String> {
             }
         });
     if !valid {
-        return None;
+        return false;
     }
     // `tmutil deletelocalsnapshots` accepts a date-shaped string, not a real
     // date, so an impossible timestamp would fail only after the user picked it.
     let part = |range: std::ops::Range<usize>| date[range].parse::<u32>().ok();
     let in_range =
         |value: Option<u32>, lo: u32, hi: u32| value.is_some_and(|v| (lo..=hi).contains(&v));
-    if !in_range(part(5..7), 1, 12)
-        || !in_range(part(8..10), 1, 31)
-        || !in_range(part(11..13), 0, 23)
-        || !in_range(part(13..15), 0, 59)
-        || !in_range(part(15..17), 0, 59)
-    {
-        return None;
+    in_range(part(5..7), 1, 12)
+        && in_range(part(8..10), 1, 31)
+        && in_range(part(11..13), 0, 23)
+        && in_range(part(13..15), 0, 59)
+        && in_range(part(15..17), 0, 59)
+}
+
+/// Returns the `YYYY-MM-DD-HHMMSS` part of a Time Machine local snapshot name.
+/// `tmutil deletelocalsnapshots` accepts only this date form.
+pub fn snapshot_date(name: &str) -> Option<String> {
+    let rest = name.trim().strip_prefix(TM_PREFIX)?;
+    let date = rest.strip_suffix(".local").unwrap_or(rest);
+    if is_valid_snapshot_date(date) {
+        Some(date.to_string())
+    } else {
+        None
     }
-    Some(date.to_string())
 }
 
 pub fn parse_snapshot_names(output: &str) -> Vec<String> {
@@ -212,28 +220,95 @@ impl Cleaner for ApfsSnapshotCleaner {
         ScanResult::new(self.name(), ScanStatus::Pruneable(size))
     }
 
+    fn supports_item_selection(&self) -> bool {
+        true
+    }
+
+    fn selectable_items(&self) -> Result<Vec<SelectableItem>> {
+        if !self.runner.exists("tmutil") {
+            return Ok(vec![]);
+        }
+        let Ok(output) = self.runner.run("tmutil", &["listlocalsnapshots", "/"]) else {
+            return Ok(vec![]);
+        };
+        if !output.status.success() {
+            return Ok(vec![]);
+        }
+        let names = parse_snapshot_names(&String::from_utf8_lossy(&output.stdout));
+        Ok(names
+            .into_iter()
+            .map(|name| SelectableItem {
+                id: name.clone(),
+                label: snapshot_date(&name).unwrap_or_else(|| name.clone()),
+                detail: Some(name),
+                size_bytes: None,
+                default_selected: true,
+                running: false,
+                warning: Some(
+                    "削除すると次回バックアップまでローカル保護が無効になります".to_string(),
+                ),
+            })
+            .collect())
+    }
+
+    fn web_confirmations(
+        &self,
+        _selected_items: Option<&[String]>,
+        _sub: Option<&str>,
+    ) -> Vec<ConfirmationRequirement> {
+        if matches!(self.mode, SnapshotMode::Thin { urgency: 4, .. }) {
+            vec![ConfirmationRequirement {
+                id: "apfs_snapshot_urgency_4".to_string(),
+                target: "apfs-snapshot".to_string(),
+                title: "APFS スナップショット強制削減 (緊急度 4)".to_string(),
+                message: "実行中の Time Machine バックアップを中断してスナップショットを削減します。書き込み中のデータが失われる可能性があります。".to_string(),
+            }]
+        } else {
+            vec![]
+        }
+    }
+
     fn clean(
         &self,
         dry_run: bool,
         reporter: &dyn ProgressReporter,
-        _opts: &crate::cleaner::CleanOptions,
+        opts: &crate::cleaner::CleanOptions,
     ) -> Result<CleanResult> {
         match self.mode {
-            SnapshotMode::Delete { all } => self.clean_delete(all, dry_run, reporter),
+            SnapshotMode::Delete { all } => {
+                self.clean_delete(all, dry_run, reporter, opts.selected_items.as_deref())
+            }
             SnapshotMode::Thin {
                 target_bytes,
                 urgency,
-            } => self.clean_thin(target_bytes, urgency, dry_run, reporter),
+            } => self.clean_thin(
+                target_bytes,
+                urgency,
+                dry_run,
+                reporter,
+                &opts.approved_confirmations,
+            ),
         }
     }
+}
+
+/// Builds validated `sudo tmutil deletelocalsnapshots <date>` commands from
+/// failed snapshot dates. Non-conforming date strings are filtered out.
+pub fn sudo_commands(failed_dates: &[String]) -> Vec<String> {
+    failed_dates
+        .iter()
+        .map(|d| d.trim())
+        .filter(|d| is_valid_snapshot_date(d))
+        .map(|d| format!("sudo tmutil deletelocalsnapshots {d}"))
+        .collect()
 }
 
 pub fn sudo_hint(failed_dates: &[String]) -> String {
     let mut s = String::from(
         "[apfs-snapshot] some snapshots could not be deleted (root privileges are required). Run:\n",
     );
-    for d in failed_dates {
-        s.push_str(&format!("  sudo tmutil deletelocalsnapshots {d}\n"));
+    for cmd in sudo_commands(failed_dates) {
+        s.push_str(&format!("  {cmd}\n"));
     }
     s
 }
@@ -256,6 +331,7 @@ impl ApfsSnapshotCleaner {
         all: bool,
         dry_run: bool,
         reporter: &dyn ProgressReporter,
+        selected_items: Option<&[String]>,
     ) -> Result<CleanResult> {
         if !self.runner.exists("tmutil") {
             return Ok(CleanResult::empty(self.name()));
@@ -265,6 +341,45 @@ impl ApfsSnapshotCleaner {
         if names.is_empty() {
             println!("[apfs-snapshot] no local snapshots found");
             return Ok(CleanResult::empty(self.name()));
+        }
+
+        if let Some(ids) = selected_items {
+            if ids.is_empty() {
+                return Ok(CleanResult::empty(self.name()));
+            }
+            let selected: Vec<String> = names
+                .into_iter()
+                .filter(|name| ids.iter().any(|id| id == name))
+                .collect();
+            if selected.is_empty() || dry_run {
+                return Ok(CleanResult::empty(self.name()));
+            }
+            eprintln!("⚠  Deleting snapshots {TM_PROTECTION_WARNING}");
+            let before = (self.free_space)();
+            let report = self.delete_snapshots(&selected);
+            let bytes_freed = if report.deleted == 0 {
+                0
+            } else {
+                free_space_delta(before, (self.free_space)())
+            };
+            if !report.failed.is_empty() {
+                let dates: Vec<String> = report.failed.iter().map(|(d, _)| d.clone()).collect();
+                eprint!("{}", sudo_hint(&dates));
+            }
+            let skipped = report
+                .failed
+                .iter()
+                .map(|(d, reason)| SkippedEntry {
+                    path: std::path::PathBuf::from(d),
+                    reason: SkipCause::Reason(reason.clone()),
+                })
+                .collect();
+            return Ok(CleanResult {
+                name: self.name(),
+                bytes_freed,
+                uses_trash: false,
+                skipped,
+            });
         }
 
         eprintln!("⚠  Deleting snapshots {TM_PROTECTION_WARNING}");
@@ -386,6 +501,7 @@ impl ApfsSnapshotCleaner {
         urgency: u32,
         dry_run: bool,
         reporter: &dyn ProgressReporter,
+        approved_confirmations: &[String],
     ) -> Result<CleanResult> {
         if !self.runner.exists("tmutil") {
             println!("[apfs-snapshot] tmutil not found — skipping thinning.");
@@ -401,14 +517,18 @@ impl ApfsSnapshotCleaner {
             eprintln!(
                 "⚠  Urgency 4 interrupts running backups: data written while thinning runs may be lost."
             );
+            let web_approved = approved_confirmations
+                .iter()
+                .any(|id| id == "apfs_snapshot_urgency_4");
             // Extra confirmation, TTY only; a pipeline cannot confirm, so
             // urgency 4 never runs unattended. The port owns the suspension
             // and the one-line Confirm prompt.
-            if !crate::prompt::is_interactive()
-                || !crate::prompt::TtyPrompt.confirm(
-                    reporter,
-                    "Interrupt running backups and thin with urgency 4?",
-                )?
+            if !web_approved
+                && (!crate::prompt::is_interactive()
+                    || !crate::prompt::TtyPrompt.confirm(
+                        reporter,
+                        "Interrupt running backups and thin with urgency 4?",
+                    )?)
             {
                 println!("[apfs-snapshot] cancelled");
                 return Ok(CleanResult::empty(self.name()));
@@ -1298,6 +1418,223 @@ mod tests {
         assert!(
             !body.contains("dialoguer::"),
             "the cleaner must not call dialoguer directly (the port owns the prompt)"
+        );
+    }
+
+    struct PromptDisableGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl PromptDisableGuard {
+        fn new() -> Self {
+            let lock = crate::context::TEST_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            crate::prompt::set_prompts_disabled(true);
+            Self { _lock: lock }
+        }
+    }
+
+    impl Drop for PromptDisableGuard {
+        fn drop(&mut self) {
+            crate::prompt::set_prompts_disabled(false);
+        }
+    }
+
+    #[test]
+    fn is_valid_snapshot_date_and_sudo_commands_validate_dates() {
+        assert!(is_valid_snapshot_date("2026-05-10-120000"));
+        assert!(!is_valid_snapshot_date("2026-99-10-120000"));
+        assert!(!is_valid_snapshot_date("2026-05-10-120000; rm -rf /"));
+        assert!(!is_valid_snapshot_date("bad"));
+
+        let dates = vec![
+            " 2026-05-10-120000 ".to_string(),
+            "2026-05-10-120000; rm -rf /".to_string(),
+            "2026-05-11-120000".to_string(),
+        ];
+        let cmds = sudo_commands(&dates);
+        assert_eq!(
+            cmds,
+            vec![
+                "sudo tmutil deletelocalsnapshots 2026-05-10-120000".to_string(),
+                "sudo tmutil deletelocalsnapshots 2026-05-11-120000".to_string(),
+            ]
+        );
+        let hint = sudo_hint(&dates);
+        for cmd in &cmds {
+            assert!(hint.contains(&format!("  {cmd}\n")), "{hint}");
+        }
+        assert!(!hint.contains("rm -rf"), "{hint}");
+    }
+
+    #[test]
+    fn selectable_items_enumerates_snapshots() {
+        let cleaner = ApfsSnapshotCleaner::new(Box::new(TwoSnapshots));
+        assert!(cleaner.supports_item_selection());
+        let items = cleaner.selectable_items().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].id, "com.apple.TimeMachine.2026-05-10-120000.local");
+        assert_eq!(items[0].label, "2026-05-10-120000");
+        assert_eq!(items[0].size_bytes, None);
+        assert!(items[0].default_selected);
+        assert!(items[0].warning.is_some());
+    }
+
+    #[test]
+    fn selected_items_clean_deletes_only_subset_and_respects_dry_run_and_empty() {
+        struct RecordingTwoSnapshots {
+            calls: Calls,
+        }
+        impl CommandRunner for RecordingTwoSnapshots {
+            fn run(&self, _: &str, args: &[&str]) -> anyhow::Result<std::process::Output> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(args.iter().map(|s| s.to_string()).collect());
+                if args.contains(&"listlocalsnapshots") {
+                    Ok(ok_output(
+                        b"com.apple.TimeMachine.2026-05-10-120000.local\ncom.apple.TimeMachine.2026-05-11-120000.local\n",
+                    ))
+                } else {
+                    Ok(ok_output(b""))
+                }
+            }
+            fn exists(&self, _: &str) -> bool {
+                true
+            }
+        }
+
+        let calls: Calls = Arc::new(Mutex::new(vec![]));
+        let (probe, _) = scripted_free_space(vec![Some(100), Some(350)]);
+        let cleaner = ApfsSnapshotCleaner::new(Box::new(RecordingTwoSnapshots {
+            calls: Arc::clone(&calls),
+        }))
+        .with_free_space(probe);
+
+        let dry = cleaner
+            .clean(
+                true,
+                &crate::progress::DeepSuppressReporter,
+                &crate::cleaner::CleanOptions {
+                    selected_items: Some(vec![
+                        "com.apple.TimeMachine.2026-05-11-120000.local".to_string()
+                    ]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(dry.bytes_freed, 0);
+
+        let empty = cleaner
+            .clean(
+                false,
+                &crate::progress::DeepSuppressReporter,
+                &crate::cleaner::CleanOptions {
+                    selected_items: Some(vec![]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(empty.bytes_freed, 0);
+        assert!(!calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.contains(&"deletelocalsnapshots".to_string())));
+
+        calls.lock().unwrap().clear();
+        let real = cleaner
+            .clean(
+                false,
+                &crate::progress::DeepSuppressReporter,
+                &crate::cleaner::CleanOptions {
+                    selected_items: Some(vec![
+                        "com.apple.TimeMachine.2026-05-11-120000.local".to_string()
+                    ]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(real.bytes_freed, 250);
+        let recorded = calls.lock().unwrap();
+        assert_eq!(
+            *recorded,
+            vec![
+                vec!["listlocalsnapshots".to_string(), "/".to_string()],
+                vec![
+                    "deletelocalsnapshots".to_string(),
+                    "2026-05-11-120000".to_string()
+                ],
+            ]
+        );
+    }
+
+    #[test]
+    fn web_confirmations_emits_urgency_4_only_for_thin_urgency_4() {
+        let del = ApfsSnapshotCleaner::new(Box::new(NoSnapshots));
+        assert!(del.web_confirmations(None, None).is_empty());
+
+        let thin2 = ApfsSnapshotCleaner::new(Box::new(NoSnapshots)).with_mode(SnapshotMode::Thin {
+            target_bytes: 1_000,
+            urgency: 2,
+        });
+        assert!(thin2.web_confirmations(None, None).is_empty());
+
+        let thin4 = ApfsSnapshotCleaner::new(Box::new(NoSnapshots)).with_mode(SnapshotMode::Thin {
+            target_bytes: 1_000,
+            urgency: 4,
+        });
+        let reqs = thin4.web_confirmations(None, None);
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].id, "apfs_snapshot_urgency_4");
+        assert_eq!(reqs[0].target, "apfs-snapshot");
+    }
+
+    #[test]
+    fn thin_urgency_4_requires_web_approval_when_non_interactive() {
+        let _guard = PromptDisableGuard::new();
+        let calls: Calls = Arc::new(Mutex::new(vec![]));
+        let (probe, _) = scripted_free_space(vec![Some(100), Some(350)]);
+        let cleaner = ApfsSnapshotCleaner::new(Box::new(Recording {
+            calls: Arc::clone(&calls),
+            delete_status: 0,
+        }))
+        .with_mode(SnapshotMode::Thin {
+            target_bytes: 1_000,
+            urgency: 4,
+        })
+        .with_free_space(probe);
+
+        let refused = cleaner
+            .clean(
+                false,
+                &crate::progress::DeepSuppressReporter,
+                &crate::cleaner::CleanOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(refused.bytes_freed, 0);
+        assert!(calls.lock().unwrap().is_empty());
+
+        let approved = cleaner
+            .clean(
+                false,
+                &crate::progress::DeepSuppressReporter,
+                &crate::cleaner::CleanOptions {
+                    approved_confirmations: vec!["apfs_snapshot_urgency_4".to_string()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(approved.bytes_freed, 250);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![vec![
+                "thinlocalsnapshots".to_string(),
+                "/".to_string(),
+                "1000".to_string(),
+                "4".to_string()
+            ]]
         );
     }
 }

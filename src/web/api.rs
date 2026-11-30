@@ -855,6 +855,7 @@ fn handle_policy_preview(req: &RawRequest, state: &AppState) -> RawResponse {
         older_than_days,
         larger_than_mb,
         trash_mode: state.deps.trash_mode,
+        ..Default::default()
     };
     let cleaners = (state.deps.list_cleaners)();
     let selection = crate::unattended::UnattendedPolicy::Auto.select(&cleaners, &opts);

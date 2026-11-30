@@ -1112,6 +1112,20 @@ fn clean_by_name(
     reporter: &dyn ProgressReporter,
     opts: &CleanOptions,
 ) -> anyhow::Result<CleanResult> {
+    clean_by_name_with_thin(home, config, name, sub, None, dry_run, reporter, opts)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clean_by_name_with_thin(
+    home: &std::path::Path,
+    config: &config::Config,
+    name: &str,
+    sub: Option<&str>,
+    apfs_thin: Option<(u64, u32)>,
+    dry_run: bool,
+    reporter: &dyn ProgressReporter,
+    opts: &CleanOptions,
+) -> anyhow::Result<CleanResult> {
     if name == "xcode" {
         if let Some(sub) = sub {
             // The seam shares the CLI arm's runner: the parse, the unknown
@@ -1131,6 +1145,23 @@ fn clean_by_name(
         // hints target, exactly like the `CleanTarget::Hints` arm.
         let subs = sub.map(|s| vec![s.to_string()]);
         return run_hints_clean(home, subs.as_deref(), dry_run, reporter, opts);
+    }
+    if name == "apfs-snapshot" {
+        if let Some((target_bytes, urgency)) = apfs_thin {
+            let cleaner =
+                cleaners::apfs_snapshot::ApfsSnapshotCleaner::new(Box::new(SystemCommandRunner))
+                    .with_mode(cleaners::apfs_snapshot::SnapshotMode::Thin {
+                        target_bytes,
+                        urgency,
+                    });
+            return run_clean_target(
+                cleaner.name(),
+                |dry, rep, opts| cleaner.clean(dry, rep, opts),
+                dry_run,
+                reporter,
+                opts,
+            );
+        }
     }
     let registry = core_cleaners(home, config);
     // Identity boundary (PBI 59): the standard targets' typed identity is the
@@ -1238,6 +1269,7 @@ fn run_auto_flow(
         older_than_days: config.policy.older_than_days,
         larger_than_mb: config.policy.larger_than_mb,
         trash_mode,
+        ..Default::default()
     };
     let cleaners_list = all_cleaners(home, config);
     // PBI 74: the run/skip classification is owned by
@@ -1419,6 +1451,7 @@ fn run_all_flow(
         older_than_days: older_than,
         larger_than_mb: larger_than,
         trash_mode,
+        ..Default::default()
     };
     let cleaners_list = all_cleaners(home, config);
     // PBI 74: the classification is owned by
@@ -3213,5 +3246,23 @@ mod tests {
             err.to_string().contains("unknown xcode subcategory"),
             "got: {err}"
         );
+    }
+
+    #[test]
+    fn clean_by_name_with_thin_routes_apfs_snapshot_dry_run() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let result = clean_by_name_with_thin(
+            tmp.path(),
+            &config::Config::default(),
+            "apfs-snapshot",
+            None,
+            Some((10_000_000_000, 2)),
+            true,
+            &sasurahime::progress::DeepSuppressReporter,
+            &CleanOptions::default(),
+        )
+        .expect("apfs-snapshot thin dry-run through the seam must succeed");
+        assert_eq!(result.name, "apfs-snapshot");
+        assert_eq!(result.bytes_freed, 0);
     }
 }

@@ -532,6 +532,7 @@ mod tests {
             older_than_days: Some(30),
             larger_than_mb: None,
             trash_mode: crate::trash::TrashMode::Permanent,
+            ..Default::default()
         };
         cleaner.clean(false, &reporter, &opts).unwrap();
         assert!(
@@ -566,6 +567,7 @@ mod tests {
             older_than_days: None,
             larger_than_mb: None,
             trash_mode: crate::trash::TrashMode::Permanent,
+            ..Default::default()
         };
         let reporter = crate::progress::DeepSuppressReporter;
         let result = cleaner.clean(false, &reporter, &opts).unwrap();
@@ -594,6 +596,7 @@ mod tests {
             older_than_days: None,
             larger_than_mb: None,
             trash_mode: crate::trash::TrashMode::Trash,
+            ..Default::default()
         };
         let reporter = crate::progress::DeepSuppressReporter;
         let result = cleaner.clean(false, &reporter, &opts).unwrap();

@@ -227,6 +227,36 @@ pub struct CleanOptions {
     /// can never disagree. Defaults to [`crate::trash::TrashMode::Trash`],
     /// matching the historical default.
     pub trash_mode: crate::trash::TrashMode,
+    /// Explicit item IDs pre-selected in the Web UI (`None` on CLI/TUI paths).
+    /// `Some(ids)` selects only enumerated items matching `ids`; `Some(vec![])`
+    /// cleans nothing.
+    pub selected_items: Option<Vec<String>>,
+    /// Warning confirmation IDs explicitly checked by the user in the Web UI.
+    /// Empty on all CLI/unattended runs so existing non-TTY guards remain active.
+    pub approved_confirmations: Vec<String>,
+}
+
+/// An individually selectable sub-item exposed by an interactive/sub-selectable
+/// cleaner for the Web UI (`GET /api/targets/:name/items`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SelectableItem {
+    pub id: String,
+    pub label: String,
+    pub detail: Option<String>,
+    pub size_bytes: Option<u64>,
+    pub default_selected: bool,
+    pub running: bool,
+    pub warning: Option<String>,
+}
+
+/// A confirmation prompt that must be explicitly checked in the Web UI before
+/// executing a destructive or running-app-disrupting clean.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ConfirmationRequirement {
+    pub id: String,
+    pub target: String,
+    pub title: String,
+    pub message: String,
 }
 
 #[derive(Debug)]
@@ -420,6 +450,25 @@ pub trait Cleaner: Send + Sync {
     fn sub_owned_paths(&self) -> Vec<(&'static str, OwnedPaths)> {
         vec![]
     }
+
+    /// Whether this cleaner supports per-item sub-selection in the Web UI.
+    fn supports_item_selection(&self) -> bool {
+        false
+    }
+
+    /// Enumerates selectable sub-items for this cleaner (read-only).
+    fn selectable_items(&self) -> Result<Vec<SelectableItem>> {
+        Ok(vec![])
+    }
+
+    /// Confirmation requirements needed before cleaning in the Web UI.
+    fn web_confirmations(
+        &self,
+        _selected_items: Option<&[String]>,
+        _sub: Option<&str>,
+    ) -> Vec<ConfirmationRequirement> {
+        vec![]
+    }
 }
 
 #[cfg(test)]
@@ -597,5 +646,42 @@ mod tests {
             "a non-skippable kind stays fatal regardless of message text: {e}"
         );
         assert!(!e.is_skippable());
+    }
+
+    #[test]
+    fn cleaner_item_selection_and_confirmations_default_empty() {
+        let c = StubCleaner { risk: None };
+        assert!(!c.supports_item_selection());
+        assert!(c.selectable_items().unwrap().is_empty());
+        assert!(c.web_confirmations(None, None).is_empty());
+        let opts = CleanOptions::default();
+        assert!(opts.selected_items.is_none());
+        assert!(opts.approved_confirmations.is_empty());
+    }
+
+    #[test]
+    fn selectable_item_and_confirmation_serialize() {
+        let item = SelectableItem {
+            id: "foo".into(),
+            label: "Foo".into(),
+            detail: Some("bar".into()),
+            size_bytes: Some(123),
+            default_selected: true,
+            running: false,
+            warning: Some("warn".into()),
+        };
+        let item_json = serde_json::to_value(&item).unwrap();
+        assert_eq!(item_json["id"], "foo");
+        assert_eq!(item_json["size_bytes"], 123);
+
+        let req = ConfirmationRequirement {
+            id: "req".into(),
+            target: "t".into(),
+            title: "T".into(),
+            message: "M".into(),
+        };
+        let req_json = serde_json::to_value(&req).unwrap();
+        assert_eq!(req_json["id"], "req");
+        assert_eq!(req_json["target"], "t");
     }
 }
