@@ -168,11 +168,15 @@ pub fn config_version(path: &Path) -> u64 {
     hash
 }
 
-fn snapshot_items(snapshot: &ScanSnapshot) -> Vec<serde_json::Value> {
-    match serde_json::from_str::<serde_json::Value>(&snapshot.targets_json) {
+fn snapshot_array(raw: &str) -> Vec<serde_json::Value> {
+    match serde_json::from_str::<serde_json::Value>(raw) {
         Ok(serde_json::Value::Array(items)) => items,
         _ => Vec::new(),
     }
+}
+
+fn snapshot_items(snapshot: &ScanSnapshot) -> Vec<serde_json::Value> {
+    snapshot_array(&snapshot.targets_json)
 }
 
 fn snapshot_size_map(snapshot: &ScanSnapshot) -> std::collections::HashMap<String, u64> {
@@ -412,6 +416,9 @@ fn handle_views_scan(state: &AppState) -> RawResponse {
             "total_reclaimable_bytes": snapshot.total_reclaimable_bytes,
             "computed_at_secs": snapshot.computed_at_secs,
             "stale": snapshot.stale,
+            "advisories": snapshot_array(&snapshot.advisories_json),
+            "notes": snapshot_array(&snapshot.notes_json),
+            "hints_apps": snapshot_array(&snapshot.hints_apps_json),
         }),
     )
 }
@@ -1262,6 +1269,27 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
         assert_eq!(v["stale"], true);
         assert_eq!(v["total_reclaimable_bytes"], 0);
+    }
+
+    #[test]
+    fn views_scan_returns_analysis_sections() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_state_in(&tmp);
+        {
+            let mut snap = state.snapshot.lock().unwrap();
+            snap.targets_json = "[{\"name\":\"uv\",\"size_bytes\":10,\"status\":\"pruneable\",\"risk\":\"Safe\",\"estimable\":true}]".to_string();
+            snap.advisories_json = "[{\"target\":\"uv\",\"note\":\"n\"}]".to_string();
+            snap.notes_json = "[\"overlap note\"]".to_string();
+            snap.hints_apps_json =
+                "[{\"name\":\"Microsoft Edge\",\"size_bytes\":681574400,\"running\":false,\"commands\":[]}]".to_string();
+        }
+        let token = state.token.hex();
+        let resp = handle_api(&get("/api/views/scan", 8471, &token), &state, 0);
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["advisories"][0]["target"], "uv");
+        assert_eq!(v["notes"][0], "overlap note");
+        assert_eq!(v["hints_apps"][0]["name"], "Microsoft Edge");
     }
 
     #[test]
