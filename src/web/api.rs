@@ -232,11 +232,43 @@ pub fn refresh_snapshot(deps: &WebDeps, now_secs: u64) -> ScanSnapshot {
         .get("total_reclaimable_bytes")
         .and_then(|t| t.as_u64())
         .unwrap_or(total);
+    let advisories: Vec<serde_json::Value> = available
+        .iter()
+        .filter_map(|&i| {
+            cleaners[i]
+                .advisory()
+                .map(|note| serde_json::json!({"target": cleaners[i].name(), "note": note}))
+        })
+        .collect();
+    // CLI の scanner.rs と同一条件・同一文言: hints 行が Pruneable のときだけ
+    // 重複注意文を載せる。文言は scanner::HINTS_OVERLAP_NOTE の一括所有。
+    let hints_row_shown = rows
+        .iter()
+        .any(|r| r.name == "hints" && matches!(r.status, crate::cleaner::ScanStatus::Pruneable(_)));
+    let notes: Vec<String> = if hints_row_shown {
+        vec![crate::scanner::HINTS_OVERLAP_NOTE.to_string()]
+    } else {
+        Vec::new()
+    };
+    // CLI の Tip セクションと同一集合 (閾値以上・top5)。detect() 内の集計で
+    // 捨てられているのと同じデータを、Web では表示のために保持する。
+    let hints_apps: Vec<serde_json::Value> =
+        crate::hint::collect_hints(&deps.home, deps.hint_runner.as_ref())
+            .iter()
+            .map(|h| {
+                serde_json::json!({
+                    "name": h.entry.display_name,
+                    "size_bytes": h.size_bytes,
+                    "running": h.running,
+                    "commands": h.entry.commands,
+                })
+            })
+            .collect();
     ScanSnapshot {
         targets_json,
-        advisories_json: "[]".to_string(),
-        notes_json: "[]".to_string(),
-        hints_apps_json: "[]".to_string(),
+        advisories_json: serde_json::to_string(&advisories).unwrap_or_else(|_| "[]".to_string()),
+        notes_json: serde_json::to_string(&notes).unwrap_or_else(|_| "[]".to_string()),
+        hints_apps_json: serde_json::to_string(&hints_apps).unwrap_or_else(|_| "[]".to_string()),
         total_reclaimable_bytes: total_bytes,
         computed_at_secs: now_secs,
         stale: false,
@@ -1271,6 +1303,61 @@ mod tests {
         assert!(notes.is_array());
         let apps: serde_json::Value = serde_json::from_str(&snap.hints_apps_json).unwrap();
         assert!(apps.is_array());
+    }
+
+    struct AdvisoryStubCleaner;
+
+    impl crate::cleaner::Cleaner for AdvisoryStubCleaner {
+        fn name(&self) -> &'static str {
+            "advisory-stub"
+        }
+        fn detect(&self) -> crate::cleaner::ScanResult {
+            crate::cleaner::ScanResult::new(
+                "advisory-stub",
+                crate::cleaner::ScanStatus::Pruneable(123),
+            )
+        }
+        fn clean(
+            &self,
+            _dry_run: bool,
+            _reporter: &dyn crate::progress::ProgressReporter,
+            _opts: &crate::cleaner::CleanOptions,
+        ) -> anyhow::Result<crate::cleaner::CleanResult> {
+            Ok(crate::cleaner::CleanResult::empty("advisory-stub"))
+        }
+        fn advisory(&self) -> Option<String> {
+            Some("test advisory".to_string())
+        }
+    }
+
+    #[test]
+    fn refresh_snapshot_collects_advisories() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut deps = test_deps_in(&tmp);
+        deps.list_cleaners = Arc::new(|| vec![Box::new(AdvisoryStubCleaner)]);
+        let snap = refresh_snapshot(&deps, 7);
+        let advisories: serde_json::Value = serde_json::from_str(&snap.advisories_json).unwrap();
+        assert_eq!(advisories[0]["target"], "advisory-stub");
+        assert_eq!(advisories[0]["note"], "test advisory");
+        let notes: serde_json::Value = serde_json::from_str(&snap.notes_json).unwrap();
+        // hints 行が無いので重複注意文は空。
+        assert!(notes.as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn refresh_snapshot_lists_hint_apps_above_threshold() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let deps = test_deps_in(&tmp);
+        // "Microsoft Edge" エントリ (src/hint/apps.rs の第1エントリ): 閾値 64 MB。
+        // dir_size はブロック数で計測するため実バイトを書く (既存 hint テストと同一パターン)。
+        let app_dir = tmp.path().join("Library/Caches/Microsoft Edge");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::write(app_dir.join("cache.bin"), vec![0u8; 70 * 1024 * 1024]).unwrap();
+        let snap = refresh_snapshot(&deps, 7);
+        let apps: serde_json::Value = serde_json::from_str(&snap.hints_apps_json).unwrap();
+        assert_eq!(apps[0]["name"], "Microsoft Edge");
+        assert_eq!(apps[0]["running"], false);
+        assert!(apps[0]["size_bytes"].as_u64().unwrap() > 64 * 1024 * 1024);
     }
 
     #[test]
