@@ -1269,3 +1269,266 @@ fn shutdown_endpoint_stops_server_cleanly_including_frozen() {
         assert_eq!(exit_status.code(), Some(0));
     }
 }
+
+#[test]
+fn scan_status_and_events_require_auth_and_stream_digest_to_done() {
+    let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
+    let mut server = start(&[]);
+    let token = exchange(&server);
+
+    // Unauthenticated requests -> 401
+    let (status, _, _) = get(server.port, "/api/views/scan/status", None);
+    assert_eq!(status, 401);
+    let (status, _, _) = get(server.port, "/api/views/scan/events", None);
+    assert_eq!(status, 401);
+
+    // Authenticated status -> 200 JSON
+    let (status, _, body) = get(server.port, "/api/views/scan/status", Some(&token));
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let status_json = json_body(&body);
+    assert!(status_json["scanning"].is_boolean());
+    assert!(status_json["stale"].is_boolean());
+
+    // Trigger refresh and stream /api/views/scan/events over TCP
+    let (status, _, _) = post_json(server.port, "/api/views/scan/refresh", Some(&token), &[]);
+    assert_eq!(status, 202);
+
+    let raw = format!(
+        "GET /api/views/scan/events HTTP/1.1\r\nHost: 127.0.0.1:{0}\r\nX-Sasurahime-Token: {token}\r\nConnection: close\r\n\r\n",
+        server.port
+    );
+    let mut stream =
+        TcpStream::connect(format!("127.0.0.1:{}", server.port)).expect("scan events connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(90)))
+        .expect("read timeout");
+    stream.write_all(raw.as_bytes()).expect("scan events req");
+    let mut out = Vec::new();
+    stream.read_to_end(&mut out).expect("scan events read");
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.contains("200 OK"), "expected 200 OK, got: {text}");
+    assert!(
+        text.to_ascii_lowercase().contains("text/event-stream"),
+        "expected text/event-stream, got: {text}"
+    );
+    assert!(
+        text.contains("event: digest"),
+        "expected digest frame: {text}"
+    );
+    assert!(text.contains("event: done"), "expected done frame: {text}");
+    assert!(
+        text.contains("\"phase\":\"scan\""),
+        "expected scan phase in digest: {text}"
+    );
+
+    let (status, _, body) = get(server.port, "/api/views/scan/status", Some(&token));
+    assert_eq!(status, 200);
+    let after = json_body(&body);
+    assert_eq!(after["scanning"], false);
+    assert_eq!(after["stale"], false);
+
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn jobs_preview_async_streams_digest_and_allows_confirm() {
+    let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
+    let tmp = setup_home();
+    seed_old_logs(tmp.path(), 500);
+    let mut server = spawn(&[], tmp);
+    let token = exchange(&server);
+
+    // Auth required
+    let (status, _, _) = post_json(
+        server.port,
+        "/api/jobs/preview",
+        None,
+        br#"{"target":"logs"}"#,
+    );
+    assert_eq!(status, 401);
+
+    // Start async preview
+    let (status, _, body) = post_json(
+        server.port,
+        "/api/jobs/preview",
+        Some(&token),
+        br#"{"target":"logs"}"#,
+    );
+    assert_eq!(status, 202, "{}", String::from_utf8_lossy(&body));
+    let v = json_body(&body);
+    let job_id = v["job_id"].as_u64().expect("job_id");
+    assert_eq!(v["state"], "previewing");
+
+    // Stream preview SSE to completion
+    let raw = format!(
+        "GET /api/jobs/{job_id}/events HTTP/1.1\r\nHost: 127.0.0.1:{0}\r\nX-Sasurahime-Token: {token}\r\nConnection: close\r\n\r\n",
+        server.port
+    );
+    let mut stream =
+        TcpStream::connect(format!("127.0.0.1:{}", server.port)).expect("preview events connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .expect("read timeout");
+    stream
+        .write_all(raw.as_bytes())
+        .expect("preview events req");
+    let mut out = Vec::new();
+    stream.read_to_end(&mut out).expect("preview events read");
+    let text = String::from_utf8_lossy(&out);
+    assert!(
+        text.contains("event: preview"),
+        "expected preview event: {text}"
+    );
+    assert!(text.contains("event: done"), "expected done event: {text}");
+
+    let (status, _, body) = get(server.port, &format!("/api/jobs/{job_id}"), Some(&token));
+    assert_eq!(status, 200);
+    let job_json = json_body(&body);
+    assert_eq!(job_json["job"]["state"], "preview");
+    assert!(job_json["job"]["freed_bytes"].as_u64().is_some());
+
+    // Confirm and run actual clean
+    let (status, _, _) = post_json(
+        server.port,
+        &format!("/api/jobs/{job_id}/confirm"),
+        Some(&token),
+        &[],
+    );
+    assert_eq!(status, 202);
+    poll_until(Duration::from_secs(60), Duration::from_millis(250), || {
+        let (status, _, body) = get(server.port, &format!("/api/jobs/{job_id}"), Some(&token));
+        status == 200 && json_body(&body)["job"]["state"] == "done"
+    });
+
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn batches_async_preview_streams_digest_and_returns_results() {
+    let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
+    let tmp = setup_home();
+    seed_old_logs(tmp.path(), 300);
+    let mut server = spawn(&[], tmp);
+    let token = exchange(&server);
+
+    let payload = br#"{"items":[{"target":"logs","sub":null},{"target":"uv","sub":null}]}"#;
+    let (status, _, body) = post_json(server.port, "/api/batches", Some(&token), payload);
+    assert_eq!(status, 202, "{}", String::from_utf8_lossy(&body));
+    let batch_id = json_body(&body)["batch_id"].as_u64().expect("batch_id");
+    assert_eq!(json_body(&body)["state"], "previewing");
+
+    let raw = format!(
+        "GET /api/batches/{batch_id}/events HTTP/1.1\r\nHost: 127.0.0.1:{0}\r\nX-Sasurahime-Token: {token}\r\nConnection: close\r\n\r\n",
+        server.port
+    );
+    let mut stream =
+        TcpStream::connect(format!("127.0.0.1:{}", server.port)).expect("batch events connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .expect("read timeout");
+    stream.write_all(raw.as_bytes()).expect("batch events req");
+    let mut out = Vec::new();
+    stream.read_to_end(&mut out).expect("batch events read");
+    let text = String::from_utf8_lossy(&out);
+    assert!(
+        text.contains("event: digest"),
+        "expected digest event: {text}"
+    );
+    assert!(text.contains("event: done"), "expected done event: {text}");
+
+    let (status, _, body) = get(
+        server.port,
+        &format!("/api/batches/{batch_id}"),
+        Some(&token),
+    );
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let batch = json_body(&body);
+    assert_eq!(batch["batch"]["state"], "ready");
+    let results = batch["batch"]["results"].as_array().expect("results array");
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["target"], "logs");
+    assert!(results[0]["job_id"].as_u64().is_some());
+    assert!(results[0]["preview"]["freed_bytes"].as_u64().is_some());
+    assert_eq!(results[1]["target"], "uv");
+
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn frozen_rejects_async_preview_and_batches() {
+    let mut server = start(&["--frozen"]);
+    let token = exchange(&server);
+
+    let (status, _, body) = post_json(
+        server.port,
+        "/api/jobs/preview",
+        Some(&token),
+        br#"{"target":"logs"}"#,
+    );
+    assert_eq!(status, 409);
+    assert_eq!(json_body(&body)["error"]["code"], "frozen_mode");
+
+    let (status, _, body) = post_json(
+        server.port,
+        "/api/batches",
+        Some(&token),
+        br#"{"items":[{"target":"logs"}]}"#,
+    );
+    assert_eq!(status, 409);
+    assert_eq!(json_body(&body)["error"]["code"], "frozen_mode");
+
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn jobs_events_stream_delivers_digest_during_execution() {
+    let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
+    let tmp = setup_home();
+    seed_old_logs(tmp.path(), 1500);
+    let mut server = spawn(&[], tmp);
+    let token = exchange(&server);
+
+    let (status, _, body) = post_json(
+        server.port,
+        "/api/jobs",
+        Some(&token),
+        br#"{"target":"logs","dry_run":true}"#,
+    );
+    assert_eq!(status, 202);
+    let job_id = json_body(&body)["job_id"].as_u64().expect("job_id");
+    let (status, _, _) = post_json(
+        server.port,
+        &format!("/api/jobs/{job_id}/confirm"),
+        Some(&token),
+        &[],
+    );
+    assert_eq!(status, 202);
+
+    let raw = format!(
+        "GET /api/jobs/{job_id}/events HTTP/1.1\r\nHost: 127.0.0.1:{0}\r\nX-Sasurahime-Token: {token}\r\nConnection: close\r\n\r\n",
+        server.port
+    );
+    let mut stream =
+        TcpStream::connect(format!("127.0.0.1:{}", server.port)).expect("events connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(90)))
+        .expect("read timeout");
+    stream.write_all(raw.as_bytes()).expect("events req");
+    let mut out = Vec::new();
+    stream.read_to_end(&mut out).expect("events read");
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.contains("event: started"), "started frame");
+    assert!(text.contains("event: digest"), "digest frame: {text}");
+    assert!(text.contains("event: done"), "done frame");
+    assert!(
+        !text.contains("/var/folders") && !text.contains("/tmp/"),
+        "must not leak full OS path in SSE digest: {text}"
+    );
+
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}

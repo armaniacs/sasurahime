@@ -15,8 +15,15 @@ const CONFIG_FIELDS: &[&str] = &[
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::sync::atomic::Ordering;
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
+pub use super::jobs::format_event;
+use super::jobs::{
+    safe_display_name, BatchItemResult, BatchItemSpec, DigestCollector, PreviewSummary,
+    ProgressDigest,
+};
 use super::{AppState, ScanSnapshot, WebDeps};
 use crate::web::http::{self, HttpMethod, RawRequest, RawResponse, WebError};
 
@@ -134,12 +141,17 @@ pub(crate) fn job_id_from(path: &str, suffix: &str) -> Option<u64> {
     id_part.parse::<u64>().ok()
 }
 
-pub fn format_event(kind: &str, data: &str) -> String {
-    let single: String = data
-        .chars()
-        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
-        .collect();
-    format!("event: {kind}\ndata: {single}\n\n")
+pub(crate) fn batch_id_from(path: &str, suffix: &str) -> Option<u64> {
+    let rest = path.strip_prefix("/api/batches/")?;
+    let id_part = if suffix.is_empty() {
+        rest
+    } else {
+        rest.strip_suffix(suffix)?
+    };
+    if id_part.is_empty() || id_part.contains('/') {
+        return None;
+    }
+    id_part.parse::<u64>().ok()
 }
 
 pub fn config_version(path: &Path) -> u64 {
@@ -190,11 +202,227 @@ fn snapshot_size_map(snapshot: &ScanSnapshot) -> std::collections::HashMap<Strin
     map
 }
 
+struct HeartbeatSignal {
+    stopped: Mutex<bool>,
+    cvar: Condvar,
+}
+
+impl HeartbeatSignal {
+    fn new() -> Self {
+        Self {
+            stopped: Mutex::new(false),
+            cvar: Condvar::new(),
+        }
+    }
+}
+
+struct ScopedHeartbeatGuard<'scope, 'env> {
+    signal: &'env HeartbeatSignal,
+    handle: Option<std::thread::ScopedJoinHandle<'scope, ()>>,
+}
+
+impl Drop for ScopedHeartbeatGuard<'_, '_> {
+    fn drop(&mut self) {
+        if let Ok(mut stopped) = self.signal.stopped.lock() {
+            *stopped = true;
+            self.signal.cvar.notify_all();
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn spawn_scoped_heartbeat<'scope, 'env, F>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    signal: &'env HeartbeatSignal,
+    collector: &'env Mutex<DigestCollector>,
+    stop: &'env std::sync::atomic::AtomicBool,
+    start: Instant,
+    on_digest: F,
+) -> ScopedHeartbeatGuard<'scope, 'env>
+where
+    F: Fn(ProgressDigest) + Send + 'scope,
+{
+    let handle = scope.spawn(move || loop {
+        {
+            let Ok(guard) = signal.stopped.lock() else {
+                break;
+            };
+            if *guard || stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let (guard, _) = match signal.cvar.wait_timeout(guard, Duration::from_millis(200)) {
+                Ok(pair) => pair,
+                Err(_) => break,
+            };
+            if *guard || stop.load(Ordering::SeqCst) {
+                break;
+            }
+        }
+        let maybe_digest = collector
+            .lock()
+            .ok()
+            .and_then(|mut c| c.record_heartbeat(start.elapsed()));
+        if let Some(digest) = maybe_digest {
+            on_digest(digest);
+        }
+    });
+    ScopedHeartbeatGuard {
+        signal,
+        handle: Some(handle),
+    }
+}
+
+pub struct WebProgressReporter<'a> {
+    state: &'a AppState,
+    job_id: u64,
+    collector: &'a Mutex<DigestCollector>,
+    start: Instant,
+}
+
+impl<'a> WebProgressReporter<'a> {
+    pub fn new(
+        state: &'a AppState,
+        job_id: u64,
+        collector: &'a Mutex<DigestCollector>,
+        start: Instant,
+    ) -> Self {
+        Self {
+            state,
+            job_id,
+            collector,
+            start,
+        }
+    }
+}
+
+impl crate::progress::ProgressReporter for WebProgressReporter<'_> {
+    fn show_spinner(&self) -> bool {
+        false
+    }
+
+    fn progress_init(&self, label: &str, total: usize) {
+        let digest = self
+            .collector
+            .lock()
+            .ok()
+            .map(|mut c| c.record_init(label, total, self.start.elapsed()));
+        if let Some(d) = digest {
+            if let Ok(mut jobs) = self.state.jobs.lock() {
+                jobs.push_digest(self.job_id, d);
+            }
+        }
+    }
+
+    fn progress_tick(&self, path: &Path, current: usize, size_bytes: u64) {
+        let name = safe_display_name(path);
+        let maybe_digest = self
+            .collector
+            .lock()
+            .ok()
+            .and_then(|mut c| c.record_tick(&name, current, size_bytes, self.start.elapsed()));
+        if let Some(d) = maybe_digest {
+            if let Ok(mut jobs) = self.state.jobs.lock() {
+                jobs.push_digest(self.job_id, d);
+            }
+        }
+    }
+
+    fn progress_finish(&self) {}
+}
+
+struct BatchProgressReporter<'a> {
+    state: &'a AppState,
+    batch_id: u64,
+    collector: &'a Mutex<DigestCollector>,
+    start: Instant,
+}
+
+impl crate::progress::ProgressReporter for BatchProgressReporter<'_> {
+    fn show_spinner(&self) -> bool {
+        false
+    }
+
+    fn progress_init(&self, _label: &str, _total: usize) {}
+
+    fn progress_tick(&self, path: &Path, _current: usize, size_bytes: u64) {
+        let name = safe_display_name(path);
+        let maybe_digest = self
+            .collector
+            .lock()
+            .ok()
+            .and_then(|mut c| c.record_tick(&name, 0, size_bytes, self.start.elapsed()));
+        if let Some(d) = maybe_digest {
+            if let Ok(mut batches) = self.state.batches.lock() {
+                batches.push_digest(self.batch_id, d);
+            }
+        }
+    }
+
+    fn progress_finish(&self) {}
+}
+
 pub fn refresh_snapshot(deps: &WebDeps, now_secs: u64) -> ScanSnapshot {
     let cleaners = (deps.list_cleaners)();
     let (results, available) = crate::scanner::detect_all(&cleaners);
+    build_snapshot(deps, &cleaners, &results, &available, now_secs)
+}
+
+pub fn refresh_snapshot_with_progress(state: &AppState, now_secs: u64) {
+    let cleaners = (state.deps.list_cleaners)();
+    let start = Instant::now();
+    let collector = Mutex::new(DigestCollector::new("scan", "scan"));
+    if let Ok(mut sp) = state.scan_progress.lock() {
+        sp.start_run();
+        if let Ok(mut c) = collector.lock() {
+            let init = c.record_init("scan", cleaners.len(), Duration::ZERO);
+            sp.push_digest(init);
+        }
+    }
+    let signal = HeartbeatSignal::new();
+    let (results, available) = std::thread::scope(|scope| {
+        let hb = spawn_scoped_heartbeat(scope, &signal, &collector, &state.stop, start, |digest| {
+            if let Ok(mut sp) = state.scan_progress.lock() {
+                sp.push_digest(digest);
+            }
+        });
+        let outcome = crate::scanner::detect_all_with_progress(
+            &cleaners,
+            |name, completed, total, total_bytes| {
+                let maybe_digest = collector.lock().ok().and_then(|mut c| {
+                    c.record_snapshot_tick(name, completed, total, total_bytes, start.elapsed())
+                });
+                if let Some(digest) = maybe_digest {
+                    if let Ok(mut sp) = state.scan_progress.lock() {
+                        sp.push_digest(digest);
+                    }
+                }
+            },
+        );
+        drop(hb);
+        outcome
+    });
+    let fresh = build_snapshot(&state.deps, &cleaners, &results, &available, now_secs);
+    let total_bytes = fresh.total_reclaimable_bytes;
+    let count = available.len();
+    if let Ok(mut guard) = state.snapshot.lock() {
+        *guard = fresh;
+    }
+    if let Ok(mut sp) = state.scan_progress.lock() {
+        sp.finish_run(total_bytes, count);
+    }
+}
+
+fn build_snapshot(
+    deps: &WebDeps,
+    cleaners: &[Box<dyn crate::cleaner::Cleaner>],
+    results: &[crate::cleaner::ScanResult],
+    available: &[usize],
+    now_secs: u64,
+) -> ScanSnapshot {
     let mut risks = std::collections::HashMap::new();
-    for &i in &available {
+    for &i in available {
         risks.insert(cleaners[i].name(), cleaners[i].risk());
     }
     let denied = crate::doctor::denied_paths(&deps.home);
@@ -488,6 +716,35 @@ fn handle_views_scan(state: &AppState) -> RawResponse {
     )
 }
 
+fn handle_views_scan_status(state: &AppState) -> RawResponse {
+    let stale = match lock_or_500(state.snapshot.lock()) {
+        Ok(g) => g.stale,
+        Err(e) => return e,
+    };
+    let (scanning, digest) = match lock_or_500(state.scan_progress.lock()) {
+        Ok(sp) => (sp.active, sp.latest_digest.clone()),
+        Err(e) => return e,
+    };
+    http::json(
+        200,
+        &serde_json::json!({
+            "scanning": scanning,
+            "stale": stale,
+            "digest": digest,
+        }),
+    )
+}
+
+fn handle_views_scan_events(state: &AppState) -> RawResponse {
+    match lock_or_500(state.scan_progress.lock()) {
+        Ok(sp) => {
+            let body: String = sp.events.iter().cloned().collect();
+            http::text(200, body, "text/event-stream")
+        }
+        Err(e) => e,
+    }
+}
+
 fn handle_views_targets(state: &AppState) -> RawResponse {
     let targets: Vec<serde_json::Value> = state
         .deps
@@ -733,8 +990,379 @@ fn handle_jobs_confirm(path: &str, state: &AppState) -> RawResponse {
     }
 }
 
+fn validate_target_and_sub(
+    target: &str,
+    sub: Option<&str>,
+    deps: &WebDeps,
+) -> Result<(), RawResponse> {
+    if !crate::web::is_web_job_supported_target(target) {
+        return Err(bad_request("unsupported_target", "unsupported target"));
+    }
+    if !deps.target_list.iter().any(|(n, _)| n == target) {
+        return Err(not_found("unknown_target", "unknown target"));
+    }
+    if let Some(s) = sub {
+        if !sub_is_valid(target, s, deps) {
+            return Err(bad_request("unsupported_sub", "unsupported sub-target"));
+        }
+    }
+    Ok(())
+}
+
+fn handle_jobs_preview(req: &RawRequest, state: &AppState) -> RawResponse {
+    if state.deps.frozen {
+        return conflict("frozen_mode");
+    }
+    let value = match json_body(req) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let target = match req_str(&value, "target") {
+        Ok(t) => t.to_string(),
+        Err(e) => return e,
+    };
+    match opt_bool_field(&value, "dry_run") {
+        Ok(Some(false)) => return bad_request("invalid_body", "invalid body"),
+        Ok(_) => {}
+        Err(e) => return e,
+    }
+    let sub: Option<String> = match value.get("sub") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s.clone()),
+        Some(_) => return bad_request("invalid_body", "invalid body"),
+    };
+    if let Err(resp) = validate_target_and_sub(&target, sub.as_deref(), &state.deps) {
+        return resp;
+    }
+    let id = match lock_or_500(state.jobs.lock()) {
+        Ok(mut jobs) => match jobs.submit_preview(&target, sub.as_deref()) {
+            Ok(id) => {
+                let mut collector = DigestCollector::new("preview", &target);
+                let init = collector.record_init(&target, 1, Duration::ZERO);
+                jobs.push_digest(id, init);
+                id
+            }
+            Err(e) => return http::error_response(e, false),
+        },
+        Err(e) => return e,
+    };
+    http::json(
+        202,
+        &serde_json::json!({"job_id": id, "state": "previewing"}),
+    )
+}
+
+pub fn run_preview_job(state: &AppState, id: u64) {
+    let (target, sub) = match state.jobs.lock() {
+        Ok(jobs) => match jobs.get(id) {
+            Some(view) => (view.target, view.sub),
+            None => return,
+        },
+        Err(_) => return,
+    };
+    let start = Instant::now();
+    let collector = Mutex::new(DigestCollector::new("preview", &target));
+    if let Ok(mut c) = collector.lock() {
+        let _ = c.record_init(&target, 1, Duration::ZERO);
+    }
+    let signal = HeartbeatSignal::new();
+    let outcome = std::thread::scope(|scope| {
+        let hb = spawn_scoped_heartbeat(scope, &signal, &collector, &state.stop, start, |digest| {
+            if let Ok(mut jobs) = state.jobs.lock() {
+                jobs.push_digest(id, digest);
+            }
+        });
+        let reporter = WebProgressReporter::new(state, id, &collector, start);
+        let res = (state.deps.clean_by_name)(&target, sub.as_deref(), true, &reporter);
+        drop(hb);
+        res
+    });
+    if let Ok(mut jobs) = state.jobs.lock() {
+        match outcome {
+            Ok(result) => {
+                let freed = result.bytes_freed;
+                let skipped = result.skipped.len();
+                if jobs.finish_preview(id, freed, skipped) {
+                    jobs.push_event(
+                        id,
+                        format_event(
+                            "preview",
+                            &serde_json::json!({"job_id": id, "freed_bytes": freed, "skipped": skipped})
+                                .to_string(),
+                        ),
+                    );
+                    jobs.push_event(
+                        id,
+                        format_event(
+                            "done",
+                            &serde_json::json!({"job_id": id, "state": "preview", "freed_bytes": freed, "skipped": skipped})
+                                .to_string(),
+                        ),
+                    );
+                }
+            }
+            Err(e) => {
+                eprintln!("[web] job {id} preview failed: {e:#}");
+                jobs.push_event(id, format_event("error", "preview failed"));
+                jobs.fail_preview(id);
+            }
+        }
+    }
+}
+
+fn parse_batch_items(value: &serde_json::Value) -> Result<Vec<BatchItemSpec>, RawResponse> {
+    let raw_items = value
+        .get("items")
+        .or_else(|| value.get("targets"))
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| bad_request("invalid_body", "invalid body"))?;
+    if raw_items.is_empty() || raw_items.len() > 100 {
+        return Err(bad_request("invalid_body", "invalid body"));
+    }
+    let mut specs = Vec::with_capacity(raw_items.len());
+    for entry in raw_items {
+        if let Some(s) = entry.as_str() {
+            specs.push(BatchItemSpec {
+                target: s.to_string(),
+                sub: None,
+            });
+        } else if let Some(obj) = entry.as_object() {
+            let target = obj
+                .get("target")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| bad_request("invalid_body", "invalid body"))?;
+            let sub = match obj.get("sub") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(s)) => Some(s.clone()),
+                Some(_) => return Err(bad_request("invalid_body", "invalid body")),
+            };
+            specs.push(BatchItemSpec {
+                target: target.to_string(),
+                sub,
+            });
+        } else {
+            return Err(bad_request("invalid_body", "invalid body"));
+        }
+    }
+    Ok(specs)
+}
+
+fn handle_batches_create(req: &RawRequest, state: &AppState) -> RawResponse {
+    if state.deps.frozen {
+        return conflict("frozen_mode");
+    }
+    let value = match json_body(req) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let items = match parse_batch_items(&value) {
+        Ok(items) => items,
+        Err(e) => return e,
+    };
+    for item in &items {
+        if let Err(resp) = validate_target_and_sub(&item.target, item.sub.as_deref(), &state.deps) {
+            return resp;
+        }
+    }
+    let first_target = items[0].target.clone();
+    let count = items.len();
+    let id = match lock_or_500(state.batches.lock()) {
+        Ok(mut batches) => match batches.create(items) {
+            Ok(id) => {
+                let mut collector = DigestCollector::new("preview", &first_target);
+                let init = collector.record_init(&first_target, count, Duration::ZERO);
+                batches.push_digest(id, init);
+                id
+            }
+            Err(e) => return http::error_response(e, false),
+        },
+        Err(e) => return e,
+    };
+    http::json(
+        202,
+        &serde_json::json!({"batch_id": id, "state": "previewing"}),
+    )
+}
+
+fn handle_batches_get(path: &str, state: &AppState) -> RawResponse {
+    let id = match batch_id_from(path, "") {
+        Some(id) => id,
+        None => return not_found("unknown_batch", "unknown batch"),
+    };
+    match lock_or_500(state.batches.lock()) {
+        Ok(batches) => match batches.get(id) {
+            Some(view) => http::json(200, &serde_json::json!({"batch": view})),
+            None => not_found("unknown_batch", "unknown batch"),
+        },
+        Err(e) => e,
+    }
+}
+
+fn handle_batches_events(path: &str, state: &AppState) -> RawResponse {
+    let id = match batch_id_from(path, "/events") {
+        Some(id) => id,
+        None => return not_found("unknown_batch", "unknown batch"),
+    };
+    match lock_or_500(state.batches.lock()) {
+        Ok(batches) => match batches.get(id) {
+            Some(view) => {
+                let body: String = view.events_tail.concat();
+                http::text(200, body, "text/event-stream")
+            }
+            None => not_found("unknown_batch", "unknown batch"),
+        },
+        Err(e) => e,
+    }
+}
+
+pub fn run_batch(state: &AppState, id: u64) {
+    let items = match state.batches.lock() {
+        Ok(batches) => match batches.items(id) {
+            Some(items) => items,
+            None => return,
+        },
+        Err(_) => return,
+    };
+    let total = items.len();
+    let start = Instant::now();
+    let first_target = items.first().map(|i| i.target.as_str()).unwrap_or("batch");
+    let collector = Mutex::new(DigestCollector::new("preview", first_target));
+    if let Ok(mut c) = collector.lock() {
+        let _ = c.record_init(first_target, total, Duration::ZERO);
+    }
+    let mut cumulative_bytes: u64 = 0;
+    let mut any_ok = false;
+
+    let signal = HeartbeatSignal::new();
+    std::thread::scope(|scope| {
+        let hb = spawn_scoped_heartbeat(scope, &signal, &collector, &state.stop, start, |digest| {
+            if let Ok(mut batches) = state.batches.lock() {
+                batches.push_digest(id, digest);
+            }
+        });
+        let reporter = BatchProgressReporter {
+            state,
+            batch_id: id,
+            collector: &collector,
+            start,
+        };
+        for (idx, item) in items.iter().enumerate() {
+            if state.stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let start_digest = collector.lock().ok().map(|mut c| {
+                c.set_target(&item.target, total);
+                c.set_progress(idx, total, cumulative_bytes);
+                c.force_digest(start.elapsed())
+            });
+            if let Some(d) = start_digest {
+                if let Ok(mut batches) = state.batches.lock() {
+                    batches.push_digest(id, d);
+                }
+            }
+            let job_res = state
+                .jobs
+                .lock()
+                .ok()
+                .map(|mut jobs| jobs.submit(&item.target, item.sub.as_deref()));
+            let item_result = match job_res {
+                Some(Ok(job_id)) => {
+                    let outcome = (state.deps.clean_by_name)(
+                        &item.target,
+                        item.sub.as_deref(),
+                        true,
+                        &reporter,
+                    );
+                    match outcome {
+                        Ok(res) => {
+                            let freed = res.bytes_freed;
+                            let skipped = res.skipped.len();
+                            cumulative_bytes = cumulative_bytes.saturating_add(freed);
+                            any_ok = true;
+                            if let Ok(mut jobs) = state.jobs.lock() {
+                                jobs.set_preview(job_id, freed, skipped);
+                                jobs.push_event(
+                                    job_id,
+                                    format_event(
+                                        "preview",
+                                        &format!("freed_bytes {freed} skipped {skipped}"),
+                                    ),
+                                );
+                            }
+                            BatchItemResult {
+                                target: item.target.clone(),
+                                sub: item.sub.clone(),
+                                job_id: Some(job_id),
+                                preview: Some(PreviewSummary {
+                                    freed_bytes: freed,
+                                    skipped,
+                                }),
+                                error: None,
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[web] batch {id} item {} preview failed: {e:#}",
+                                item.target
+                            );
+                            if let Ok(mut jobs) = state.jobs.lock() {
+                                let _ = jobs.cancel(job_id);
+                            }
+                            BatchItemResult {
+                                target: item.target.clone(),
+                                sub: item.sub.clone(),
+                                job_id: None,
+                                preview: None,
+                                error: Some("preview failed".to_string()),
+                            }
+                        }
+                    }
+                }
+                Some(Err(WebError::Conflict { code })) => BatchItemResult {
+                    target: item.target.clone(),
+                    sub: item.sub.clone(),
+                    job_id: None,
+                    preview: None,
+                    error: Some(code.to_string()),
+                },
+                _ => BatchItemResult {
+                    target: item.target.clone(),
+                    sub: item.sub.clone(),
+                    job_id: None,
+                    preview: None,
+                    error: Some("internal".to_string()),
+                },
+            };
+            if let Ok(mut batches) = state.batches.lock() {
+                batches.record_item(id, item_result);
+            }
+            let done_digest = collector.lock().ok().and_then(|mut c| {
+                c.record_snapshot_tick(
+                    &item.target,
+                    idx + 1,
+                    total,
+                    cumulative_bytes,
+                    start.elapsed(),
+                )
+            });
+            if let Some(d) = done_digest {
+                if let Ok(mut batches) = state.batches.lock() {
+                    batches.push_digest(id, d);
+                }
+            }
+        }
+        drop(hb);
+    });
+
+    if let Ok(mut batches) = state.batches.lock() {
+        batches.finish(id, !any_ok && !items.is_empty());
+    }
+}
+
 // WHY detached run: confirm only flips state, so the real clean borrows process-lifetime AppState here.
 pub fn run_job(state: &AppState, id: u64) {
+    let start = Instant::now();
+    let collector = Mutex::new(DigestCollector::new("clean", ""));
     let (target, sub) = match state.jobs.lock() {
         Ok(mut jobs) => {
             let (target, sub) = match jobs.get(id) {
@@ -742,12 +1370,26 @@ pub fn run_job(state: &AppState, id: u64) {
                 None => return,
             };
             jobs.push_event(id, format_event("started", "running"));
+            if let Ok(mut c) = collector.lock() {
+                let init = c.record_init(&target, 0, Duration::ZERO);
+                jobs.push_digest(id, init);
+            }
             (target, sub)
         }
         Err(_) => return,
     };
-    let reporter = crate::progress::DeepSuppressReporter;
-    let outcome = (state.deps.clean_by_name)(&target, sub.as_deref(), false, &reporter);
+    let signal = HeartbeatSignal::new();
+    let outcome = std::thread::scope(|scope| {
+        let hb = spawn_scoped_heartbeat(scope, &signal, &collector, &state.stop, start, |digest| {
+            if let Ok(mut jobs) = state.jobs.lock() {
+                jobs.push_digest(id, digest);
+            }
+        });
+        let reporter = WebProgressReporter::new(state, id, &collector, start);
+        let res = (state.deps.clean_by_name)(&target, sub.as_deref(), false, &reporter);
+        drop(hb);
+        res
+    });
     if let Ok(mut jobs) = state.jobs.lock() {
         match outcome {
             Ok(result) => {
@@ -1157,6 +1799,8 @@ pub fn handle_api(req: &RawRequest, state: &AppState, now_secs: u64) -> RawRespo
         (HttpMethod::Post, "/api/auth/resume") => handle_resume(req, state),
         (HttpMethod::Post, "/api/server/shutdown") => handle_server_shutdown(state),
         (HttpMethod::Get, "/api/views/scan") => handle_views_scan(state),
+        (HttpMethod::Get, "/api/views/scan/status") => handle_views_scan_status(state),
+        (HttpMethod::Get, "/api/views/scan/events") => handle_views_scan_events(state),
         (HttpMethod::Post, "/api/views/scan/refresh") => {
             if let Ok(mut snapshot) = state.snapshot.lock() {
                 snapshot.stale = true;
@@ -1182,6 +1826,16 @@ pub fn handle_api(req: &RawRequest, state: &AppState, now_secs: u64) -> RawRespo
         }
         (HttpMethod::Post, "/api/policy/preview") => handle_policy_preview(req, state),
         (HttpMethod::Post, "/api/jobs") => handle_jobs_create(req, state),
+        (HttpMethod::Post, "/api/jobs/preview") => handle_jobs_preview(req, state),
+        (HttpMethod::Post, "/api/batches") => handle_batches_create(req, state),
+        (HttpMethod::Get, path)
+            if path.starts_with("/api/batches/") && path.ends_with("/events") =>
+        {
+            handle_batches_events(path, state)
+        }
+        (HttpMethod::Get, path) if path.starts_with("/api/batches/") => {
+            handle_batches_get(path, state)
+        }
         (HttpMethod::Get, path) if path.starts_with("/api/jobs/") && path.ends_with("/events") => {
             handle_jobs_events(path, state)
         }
@@ -1242,6 +1896,8 @@ mod tests {
                 stale: true,
             }),
             jobs: Mutex::new(crate::web::jobs::JobRegistry::default()),
+            scan_progress: Mutex::new(crate::web::jobs::ScanStreamState::default()),
+            batches: Mutex::new(crate::web::jobs::BatchRegistry::default()),
             config_lock: Mutex::new(()),
             token,
             resume_secret: auth::generate_resume_secret(),
@@ -2209,5 +2865,167 @@ mod tests {
             assert_eq!(v["shutting_down"], true);
             assert!(state.stop.load(std::sync::atomic::Ordering::SeqCst));
         }
+    }
+
+    #[test]
+    fn web_progress_reporter_hides_full_os_paths_in_digest() {
+        use crate::progress::ProgressReporter;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_state_in(&tmp);
+        let id = state.jobs.lock().unwrap().submit("logs", None).unwrap();
+        let collector = Mutex::new(DigestCollector::new("clean", "logs"));
+        let rep = WebProgressReporter::new(&state, id, &collector, Instant::now());
+        rep.progress_init("/tmp/secret/logs", 2);
+        rep.progress_tick(Path::new("/Users/alice/secret/old-1.log"), 1, 1024);
+        rep.progress_tick(Path::new("/var/folders/xyz/old-2.log"), 2, 2048);
+
+        let view = state.jobs.lock().unwrap().get(id).unwrap();
+        let digest = view.latest_digest.expect("latest_digest");
+        assert_eq!(digest.completed, 2);
+        assert_eq!(digest.bytes_so_far, 3072);
+        assert_eq!(digest.recent_items, vec!["old-1.log", "old-2.log"]);
+        let serialized = serde_json::to_string(&digest).unwrap();
+        for forbidden in ["/Users/alice", "/var/folders", "/tmp/secret"] {
+            assert!(
+                !serialized.contains(forbidden),
+                "leaked path {forbidden} in {serialized}"
+            );
+        }
+    }
+
+    #[test]
+    fn scan_status_and_events_routes_return_expected_shapes() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_state_in(&tmp);
+        let token = state.token.hex();
+        let resp = handle_api(&get("/api/views/scan/status", 8471, &token), &state, 0);
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["scanning"], false);
+        assert_eq!(v["stale"], true);
+        assert!(v["digest"].is_null());
+
+        refresh_snapshot_with_progress(&state, 42);
+        let resp = handle_api(&get("/api/views/scan/status", 8471, &token), &state, 0);
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["scanning"], false);
+        assert_eq!(v["stale"], false);
+        assert!(v["digest"].is_object());
+
+        let ev = handle_api(&get("/api/views/scan/events", 8471, &token), &state, 0);
+        assert_eq!(ev.status, 200);
+        assert!(ev
+            .headers
+            .iter()
+            .any(|(_, v)| v.contains("text/event-stream")));
+        let body = String::from_utf8(ev.body).unwrap();
+        assert!(body.contains("event: digest"));
+        assert!(body.contains("event: done"));
+    }
+
+    #[test]
+    fn jobs_preview_validates_frozen_target_sub_and_runs_async_preview() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut deps = test_deps_in(&tmp);
+        deps.clean_by_name = Arc::new(|_, _, dry, rep| {
+            assert!(dry);
+            rep.progress_init("uv", 1);
+            rep.progress_tick(Path::new("/tmp/secret/cache.bin"), 1, 512);
+            Ok(crate::cleaner::CleanResult::freed("uv", 512, false))
+        });
+        let state = test_state_with_deps(deps);
+        let token = state.token.hex();
+
+        let bad_target = handle_api(
+            &post(
+                "/api/jobs/preview",
+                br#"{"target":"all"}"#.to_vec(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(bad_target.status, 400);
+
+        let resp = handle_api(
+            &post(
+                "/api/jobs/preview",
+                br#"{"target":"uv"}"#.to_vec(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(resp.status, 202);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        let id = v["job_id"].as_u64().unwrap();
+        assert_eq!(v["state"], "previewing");
+
+        run_preview_job(&state, id);
+        let view = state.jobs.lock().unwrap().get(id).unwrap();
+        assert_eq!(view.state, "preview");
+        assert_eq!(view.freed_bytes, 512);
+        assert!(view
+            .events_tail
+            .iter()
+            .any(|e| e.starts_with("event: preview")));
+        assert!(view
+            .events_tail
+            .iter()
+            .any(|e| e.starts_with("event: done")));
+    }
+
+    #[test]
+    fn batches_validates_frozen_targets_and_runs_batch() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut deps = test_deps_in(&tmp);
+        deps.clean_by_name =
+            Arc::new(|_, _, _, _| Ok(crate::cleaner::CleanResult::freed("uv", 256, false)));
+        let state = test_state_with_deps(deps);
+        let token = state.token.hex();
+
+        let empty = handle_api(
+            &post("/api/batches", br#"{"items":[]}"#.to_vec(), 8471, &token),
+            &state,
+            0,
+        );
+        assert_eq!(empty.status, 400);
+
+        let unknown = handle_api(
+            &post(
+                "/api/batches",
+                br#"{"items":[{"target":"nope"}]}"#.to_vec(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(unknown.status, 404);
+
+        let resp = handle_api(
+            &post(
+                "/api/batches",
+                br#"{"items":[{"target":"uv"}]}"#.to_vec(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(resp.status, 202);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        let id = v["batch_id"].as_u64().unwrap();
+        assert_eq!(v["state"], "previewing");
+
+        run_batch(&state, id);
+        let get_resp = handle_api(&get(&format!("/api/batches/{id}"), 8471, &token), &state, 0);
+        assert_eq!(get_resp.status, 200);
+        let bv: serde_json::Value = serde_json::from_slice(&get_resp.body).unwrap();
+        assert_eq!(bv["batch"]["state"], "ready");
+        assert_eq!(bv["batch"]["results"][0]["preview"]["freed_bytes"], 256);
     }
 }

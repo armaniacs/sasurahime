@@ -84,6 +84,8 @@ pub struct AppState {
     pub exchange: Mutex<auth::ExchangeStore>,
     pub snapshot: Mutex<ScanSnapshot>,
     pub jobs: Mutex<jobs::JobRegistry>,
+    pub scan_progress: Mutex<jobs::ScanStreamState>,
+    pub batches: Mutex<jobs::BatchRegistry>,
     pub config_lock: Mutex<()>,
 }
 
@@ -187,6 +189,8 @@ mod tests {
                 stale: true,
             }),
             jobs: Mutex::new(jobs::JobRegistry::default()),
+            scan_progress: Mutex::new(jobs::ScanStreamState::default()),
+            batches: Mutex::new(jobs::BatchRegistry::default()),
             config_lock: Mutex::new(()),
             token,
             resume_secret: auth::generate_resume_secret(),

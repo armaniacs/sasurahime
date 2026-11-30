@@ -14,12 +14,36 @@ use crate::web::http::{self, HttpMethod, RawRequest, RawResponse, WebError};
 // WHY 4 slots for 4 workers: streams run detached and never hold a worker,
 // so the cap bounds concurrent streams, not pool occupancy.
 const MAX_SSE_STREAMS: usize = 4;
+const SSE_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SseKind {
+    Job(u64),
+    Scan,
+    Batch(u64),
+}
+
+fn sse_kind_for(method: &HttpMethod, path: &str) -> Option<SseKind> {
+    if !matches!(method, HttpMethod::Get) {
+        return None;
+    }
+    if path == "/api/views/scan/events" {
+        return Some(SseKind::Scan);
+    }
+    if let Some(id) = api::job_id_from(path, "/events") {
+        return Some(SseKind::Job(id));
+    }
+    if let Some(id) = api::batch_id_from(path, "/events") {
+        return Some(SseKind::Batch(id));
+    }
+    None
 }
 
 struct SseSlot(Arc<Mutex<usize>>);
@@ -53,19 +77,7 @@ fn write_response(req: tiny_http::Request, resp: &RawResponse) {
     let _ = req.respond(response);
 }
 
-fn stream_events(
-    req: tiny_http::Request,
-    state: &AppState,
-    initial: &RawResponse,
-    raw_path: &str,
-    _slot: SseSlot,
-    stop: &AtomicBool,
-) {
-    let id = match api::job_id_from(raw_path, "/events") {
-        Some(id) => id,
-        None => return,
-    };
-    let mut writer = req.into_writer();
+fn write_sse_head(writer: &mut dyn Write, initial: &RawResponse) -> std::io::Result<()> {
     let mut head = String::from("HTTP/1.1 200 OK\r\n");
     for (k, v) in &initial.headers {
         if k.eq_ignore_ascii_case("content-length") {
@@ -77,40 +89,176 @@ fn stream_events(
         head.push_str("\r\n");
     }
     head.push_str("Connection: close\r\n\r\n");
-    if writer.write_all(head.as_bytes()).is_err() {
+    writer.write_all(head.as_bytes())?;
+    writer.flush()
+}
+
+fn flush_tail_slice(
+    writer: &mut dyn Write,
+    tail: &[String],
+    total_events: u64,
+    sent: &mut u64,
+) -> std::io::Result<()> {
+    if total_events > *sent {
+        let pending = (total_events - *sent) as usize;
+        let start = tail.len().saturating_sub(pending);
+        let chunk = tail[start..].concat();
+        writer.write_all(chunk.as_bytes())?;
+        writer.flush()?;
+        *sent = total_events;
+    }
+    Ok(())
+}
+
+fn stream_events(
+    req: tiny_http::Request,
+    state: &AppState,
+    initial: &RawResponse,
+    kind: SseKind,
+    _slot: SseSlot,
+    stop: &AtomicBool,
+) {
+    let mut writer = req.into_writer();
+    if write_sse_head(&mut writer, initial).is_err() {
         return;
     }
-    // WHY stream from index 0 instead of the snapshot body: the body was
-    // rendered before this thread started, so events pushed in between were
-    // either duplicated or skipped depending on thread timing. Replaying
-    // from the log with an event-count cursor covers both sides of the race.
-    let mut sent: u64 = 0;
-    loop {
-        std::thread::sleep(Duration::from_millis(500));
-        if stop.load(Ordering::SeqCst) {
-            return;
-        }
-        let view = match state.jobs.lock() {
-            Ok(jobs) => jobs.get(id),
-            Err(_) => return,
-        };
-        let Some(view) = view else {
-            return;
-        };
-        if view.event_count > sent {
-            let pending = (view.event_count - sent) as usize;
-            let start = view.events_tail.len().saturating_sub(pending);
-            let chunk = view.events_tail[start..].concat();
-            if writer.write_all(chunk.as_bytes()).is_err() {
-                return;
+    match kind {
+        SseKind::Job(id) => {
+            // WHY stream from index 0 instead of the snapshot body: the body was
+            // rendered before this thread started, so events pushed in between were
+            // either duplicated or skipped depending on thread timing. Replaying
+            // from the log with an event-count cursor covers both sides of the race.
+            let mut sent: u64 = 0;
+            loop {
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                let view = match state.jobs.lock() {
+                    Ok(jobs) => jobs.get(id),
+                    Err(_) => return,
+                };
+                let Some(view) = view else {
+                    return;
+                };
+                if flush_tail_slice(&mut writer, &view.events_tail, view.event_count, &mut sent)
+                    .is_err()
+                {
+                    return;
+                }
+                let terminal = view.state == "done"
+                    || view.state == "cancelled"
+                    || (view.async_preview && view.state == "preview");
+                if terminal && sent >= view.event_count {
+                    return;
+                }
+                std::thread::sleep(SSE_POLL_INTERVAL);
             }
-            if writer.flush().is_err() {
-                return;
-            }
-            sent = view.event_count;
         }
-        if view.state == "done" || view.state == "cancelled" {
-            return;
+        SseKind::Batch(id) => {
+            let mut sent: u64 = 0;
+            loop {
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                let view = match state.batches.lock() {
+                    Ok(batches) => batches.get(id),
+                    Err(_) => return,
+                };
+                let Some(view) = view else {
+                    return;
+                };
+                if flush_tail_slice(&mut writer, &view.events_tail, view.event_count, &mut sent)
+                    .is_err()
+                {
+                    return;
+                }
+                if (view.state == "ready" || view.state == "error") && sent >= view.event_count {
+                    return;
+                }
+                std::thread::sleep(SSE_POLL_INTERVAL);
+            }
+        }
+        SseKind::Scan => {
+            let mut sent = {
+                let stale = state.snapshot.lock().map(|s| s.stale).unwrap_or(false);
+                let Ok(sp) = state.scan_progress.lock() else {
+                    return;
+                };
+                if sp.active {
+                    sp.run_start_seq
+                } else if stale {
+                    sp.total_events
+                } else if sp.total_events > 0 {
+                    sp.run_start_seq
+                        .max(sp.total_events.saturating_sub(sp.events.len() as u64))
+                } else {
+                    let done = api::format_event("done", "{}");
+                    let _ = writer.write_all(done.as_bytes());
+                    let _ = writer.flush();
+                    return;
+                }
+            };
+            loop {
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                let stale = state.snapshot.lock().map(|s| s.stale).unwrap_or(false);
+                let (active, total_events, tail_chunk) = match state.scan_progress.lock() {
+                    Ok(sp) => {
+                        let chunk = if sp.total_events > sent {
+                            let pending = (sp.total_events - sent) as usize;
+                            let start = sp.events.len().saturating_sub(pending);
+                            let mut buf = String::new();
+                            for ev in sp.events.iter().skip(start) {
+                                buf.push_str(ev);
+                            }
+                            Some(buf)
+                        } else {
+                            None
+                        };
+                        (sp.active, sp.total_events, chunk)
+                    }
+                    Err(_) => return,
+                };
+                if let Some(chunk) = tail_chunk {
+                    if writer.write_all(chunk.as_bytes()).is_err() {
+                        return;
+                    }
+                    if writer.flush().is_err() {
+                        return;
+                    }
+                    sent = total_events;
+                }
+                if !active && !stale && sent >= total_events {
+                    return;
+                }
+                std::thread::sleep(SSE_POLL_INTERVAL);
+            }
+        }
+    }
+}
+
+fn spawn_async_post_worker(state: &Arc<AppState>, route_path: &str, body: &[u8]) {
+    if let Some(id) = api::job_id_from(route_path, "/confirm") {
+        let worker_state = Arc::clone(state);
+        std::thread::spawn(move || api::run_job(&worker_state, id));
+        return;
+    }
+    if route_path == "/api/jobs/preview" {
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) {
+            if let Some(id) = v.get("job_id").and_then(|x| x.as_u64()) {
+                let worker_state = Arc::clone(state);
+                std::thread::spawn(move || api::run_preview_job(&worker_state, id));
+            }
+        }
+        return;
+    }
+    if route_path == "/api/batches" {
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) {
+            if let Some(id) = v.get("batch_id").and_then(|x| x.as_u64()) {
+                let worker_state = Arc::clone(state);
+                std::thread::spawn(move || api::run_batch(&worker_state, id));
+            }
         }
     }
 }
@@ -150,11 +298,9 @@ fn handle_connection(
         }
     }
     let head_only = matches!(method, HttpMethod::Head);
-    let wants_events = matches!(method, HttpMethod::Get)
-        && path.starts_with("/api/jobs/")
-        && path.ends_with("/events");
+    let sse_kind = sse_kind_for(&method, &path);
     let mut slot: Option<SseSlot> = None;
-    if wants_events {
+    if sse_kind.is_some() {
         match sse_slots.lock() {
             Ok(mut count) => {
                 if *count >= MAX_SSE_STREAMS {
@@ -184,24 +330,21 @@ fn handle_connection(
     };
     let route_path = raw.path.clone();
     let resp = super::handle_request_at(raw, state, now_secs());
-    match slot {
-        Some(guard) if resp.status == 200 => {
+    match (slot, sse_kind) {
+        (Some(guard), Some(kind)) if resp.status == 200 => {
             let worker_state = Arc::clone(state);
             let worker_stop = Arc::clone(stop);
             std::thread::spawn(move || {
-                stream_events(req, &worker_state, &resp, &route_path, guard, &worker_stop);
+                stream_events(req, &worker_state, &resp, kind, guard, &worker_stop);
             });
         }
         _ => {
             write_response(req, &resp);
-            // WHY spawn here: confirm only marks the job Running; the
-            // server owns AppState for the process lifetime, so the
-            // worker thread borrows it with no address round-trip.
+            // WHY spawn here: confirm / preview / batch only mark state; the
+            // server owns AppState for the process lifetime, so the worker
+            // thread borrows it with no address round-trip.
             if is_post && resp.status == 202 {
-                if let Some(id) = api::job_id_from(&route_path, "/confirm") {
-                    let worker_state = Arc::clone(state);
-                    std::thread::spawn(move || api::run_job(&worker_state, id));
-                }
+                spawn_async_post_worker(state, &route_path, &resp.body);
             }
         }
     }
@@ -213,8 +356,16 @@ pub fn serve(state: Arc<AppState>) -> anyhow::Result<()> {
     // prompt (colima's Proceed?, a selection picker) would hang the job on
     // the launching terminal. See prompt::set_prompts_disabled.
     crate::prompt::set_prompts_disabled(true);
+    serve_inner(state, true, None)
+}
+
+fn serve_inner(
+    state: Arc<AppState>,
+    install_ctrlc: bool,
+    port_tx: Option<std::sync::mpsc::Sender<u16>>,
+) -> anyhow::Result<()> {
     let stop = Arc::clone(&state.stop);
-    {
+    if install_ctrlc {
         let stop = Arc::clone(&stop);
         ctrlc::set_handler(move || {
             stop.store(true, Ordering::SeqCst);
@@ -228,7 +379,7 @@ pub fn serve(state: Arc<AppState>) -> anyhow::Result<()> {
         let mut first = true;
         loop {
             if !first {
-                std::thread::sleep(Duration::from_secs(1));
+                std::thread::sleep(Duration::from_millis(200));
                 if scan_stop.load(Ordering::SeqCst) {
                     break;
                 }
@@ -236,10 +387,7 @@ pub fn serve(state: Arc<AppState>) -> anyhow::Result<()> {
             first = false;
             let stale = scan_state.snapshot.lock().map(|s| s.stale).unwrap_or(false);
             if stale && !scan_refresh.swap(true, Ordering::SeqCst) {
-                let fresh = api::refresh_snapshot(&scan_state.deps, now_secs());
-                if let Ok(mut guard) = scan_state.snapshot.lock() {
-                    *guard = fresh;
-                }
+                api::refresh_snapshot_with_progress(&scan_state, now_secs());
                 scan_refresh.store(false, Ordering::SeqCst);
             }
             if scan_stop.load(Ordering::SeqCst) {
@@ -255,6 +403,9 @@ pub fn serve(state: Arc<AppState>) -> anyhow::Result<()> {
         .to_ip()
         .map(|a| a.port())
         .unwrap_or(requested);
+    if let Some(tx) = port_tx {
+        let _ = tx.send(bound_port);
+    }
     let code = match state.exchange.lock() {
         Ok(mut store) => store.mint(now_secs()),
         Err(_) => anyhow::bail!("exchange store poisoned"),
@@ -312,6 +463,91 @@ pub fn serve(state: Arc<AppState>) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read};
+    use std::net::TcpStream;
+    use std::time::Instant;
+
+    type CleanFn = Arc<
+        dyn Fn(
+                &str,
+                Option<&str>,
+                bool,
+                &dyn crate::progress::ProgressReporter,
+            ) -> anyhow::Result<crate::cleaner::CleanResult>
+            + Send
+            + Sync,
+    >;
+
+    fn test_state_with_clean(dir: &tempfile::TempDir, clean_fn: CleanFn) -> Arc<AppState> {
+        let deps = crate::web::WebDeps {
+            home: dir.path().to_path_buf(),
+            config: crate::config::Config::default(),
+            trash_mode: crate::trash::TrashMode::Trash,
+            frozen: false,
+            dev_dir: None,
+            port: 0,
+            open_browser: false,
+            target_count: 1,
+            list_cleaners: Arc::new(Vec::new),
+            clean_by_name: clean_fn,
+            target_list: vec![
+                ("uv".to_string(), "Uv cache".to_string()),
+                ("brew".to_string(), "Brew cache".to_string()),
+            ],
+            hint_runner: Arc::new(crate::test_helpers::MockRunner::new()),
+            config_path: dir.path().join("config.toml"),
+        };
+        let token = crate::web::auth::generate_token();
+        Arc::new(AppState {
+            deps,
+            exchange: Mutex::new(crate::web::auth::ExchangeStore::new(token.clone())),
+            snapshot: Mutex::new(crate::web::ScanSnapshot {
+                targets_json: "[]".to_string(),
+                advisories_json: "[]".to_string(),
+                notes_json: "[]".to_string(),
+                hints_apps_json: "[]".to_string(),
+                total_reclaimable_bytes: 0,
+                computed_at_secs: 0,
+                stale: false,
+            }),
+            jobs: Mutex::new(crate::web::jobs::JobRegistry::default()),
+            scan_progress: Mutex::new(crate::web::jobs::ScanStreamState::default()),
+            batches: Mutex::new(crate::web::jobs::BatchRegistry::default()),
+            config_lock: Mutex::new(()),
+            token,
+            resume_secret: crate::web::auth::generate_resume_secret(),
+            stop: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    fn http_post(port: u16, path: &str, token: &str, body: &[u8]) -> (u16, Vec<u8>) {
+        let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nX-Sasurahime-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(body).unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).unwrap();
+        let sep = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let (h, b) = raw.split_at(sep + 4);
+        let status: u16 = String::from_utf8_lossy(h)
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (status, b.to_vec())
+    }
+
     #[test]
     fn serve_disables_terminal_prompts_at_boot() {
         // The fix's load-bearing line: a web job thread inherits the
@@ -339,5 +575,184 @@ mod tests {
              web job thread must never block on a terminal prompt the web \
              user cannot see"
         );
+    }
+
+    #[test]
+    fn sse_delivers_heartbeat_digests_within_2s_when_cleaner_blocks() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_state_with_clean(
+            &tmp,
+            Arc::new(|_, _, dry, _| {
+                if !dry {
+                    // Simulate a cleaner blocked in an external tool (no progress_tick calls)
+                    std::thread::sleep(Duration::from_millis(2600));
+                }
+                Ok(crate::cleaner::CleanResult::freed("uv", 123, false))
+            }),
+        );
+        let token = state.token.test_hex();
+        let (port_tx, port_rx) = std::sync::mpsc::channel();
+        let server_state = Arc::clone(&state);
+        let server_handle =
+            std::thread::spawn(move || serve_inner(server_state, false, Some(port_tx)).unwrap());
+        let port = port_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let (status, body) = http_post(
+            port,
+            "/api/jobs",
+            &token,
+            br#"{"target":"uv","dry_run":true}"#,
+        );
+        assert_eq!(status, 202);
+        let job_id = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["job_id"]
+            .as_u64()
+            .unwrap();
+
+        let (status, _) = http_post(port, &format!("/api/jobs/{job_id}/confirm"), &token, &[]);
+        assert_eq!(status, 202);
+
+        let stream_start = Instant::now();
+        let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let req = format!(
+            "GET /api/jobs/{job_id}/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Sasurahime-Token: {token}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap();
+            assert!(n > 0, "unexpected EOF in headers");
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+        }
+
+        let mut digest_times = Vec::new();
+        let mut done_time = None;
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap();
+            if n == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            if trimmed == "event: digest" {
+                digest_times.push(Instant::now());
+            } else if trimmed == "event: done" {
+                done_time = Some(Instant::now());
+            }
+        }
+
+        assert!(
+            digest_times.len() >= 2,
+            "expected >= 2 digest frames during 2.6s block, got {}",
+            digest_times.len()
+        );
+        let done_at = done_time.expect("done event arrived");
+        assert!(digest_times[0] <= done_at);
+        assert!(
+            digest_times[0].duration_since(stream_start) < Duration::from_millis(1900),
+            "first digest took too long: {:?}",
+            digest_times[0].duration_since(stream_start)
+        );
+        for w in digest_times.windows(2) {
+            let gap = w[1].duration_since(w[0]);
+            assert!(
+                gap < Duration::from_millis(1900),
+                "inter-digest heartbeat gap exceeded 1.9s: {gap:?}"
+            );
+        }
+
+        state.stop.store(true, Ordering::SeqCst);
+        server_handle.join().unwrap();
+    }
+
+    #[test]
+    fn sse_max_streams_applies_across_job_scan_and_batch_routes() {
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let gate_worker = Arc::clone(&gate);
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_state_with_clean(
+            &tmp,
+            Arc::new(move |_, _, dry, _| {
+                if !dry {
+                    let (lock, cvar) = &*gate_worker;
+                    let mut release = lock.lock().unwrap();
+                    while !*release {
+                        release = cvar.wait(release).unwrap();
+                    }
+                }
+                Ok(crate::cleaner::CleanResult::freed("uv", 10, false))
+            }),
+        );
+        let token = state.token.test_hex();
+        let (port_tx, port_rx) = std::sync::mpsc::channel();
+        let server_state = Arc::clone(&state);
+        let server_handle =
+            std::thread::spawn(move || serve_inner(server_state, false, Some(port_tx)).unwrap());
+        let port = port_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let (status, body) = http_post(
+            port,
+            "/api/jobs",
+            &token,
+            br#"{"target":"uv","dry_run":true}"#,
+        );
+        assert_eq!(status, 202);
+        let job_id = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["job_id"]
+            .as_u64()
+            .unwrap();
+        let (status, _) = http_post(port, &format!("/api/jobs/{job_id}/confirm"), &token, &[]);
+        assert_eq!(status, 202);
+
+        let mut open_streams = Vec::new();
+        for _ in 0..MAX_SSE_STREAMS {
+            let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let req = format!(
+                "GET /api/jobs/{job_id}/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Sasurahime-Token: {token}\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut status_line = String::new();
+            reader.read_line(&mut status_line).unwrap();
+            assert!(status_line.contains("200 OK"), "{status_line}");
+            open_streams.push(reader);
+        }
+
+        // 5th SSE stream on /api/views/scan/events must get 429 too_many_streams
+        let mut extra = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+        extra
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let req = format!(
+            "GET /api/views/scan/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Sasurahime-Token: {token}\r\nConnection: close\r\n\r\n"
+        );
+        extra.write_all(req.as_bytes()).unwrap();
+        let mut extra_buf = Vec::new();
+        extra.read_to_end(&mut extra_buf).unwrap();
+        let text = String::from_utf8_lossy(&extra_buf);
+        assert!(text.contains("429"), "expected 429, got: {text}");
+        assert!(
+            text.contains("too_many_streams"),
+            "expected too_many_streams: {text}"
+        );
+
+        // Release blocked cleaner and drop streams
+        {
+            let (lock, cvar) = &*gate;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        drop(open_streams);
+        state.stop.store(true, Ordering::SeqCst);
+        server_handle.join().unwrap();
     }
 }
