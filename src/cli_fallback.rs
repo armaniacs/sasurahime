@@ -291,6 +291,7 @@ mod tests {
         let dir = tmp.path().join("cache");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("data.bin"), vec![0u8; 1024]).unwrap();
+        let before = dir_size(&dir);
         let cleaner = CliFallbackCleaner::with_parts(
             "test-interactive",
             CliFallbackConfig {
@@ -307,7 +308,10 @@ mod tests {
                 &crate::cleaner::CleanOptions::default(),
             )
             .unwrap();
-        assert!(result.bytes_freed > 0, "the direct delete freed bytes");
+        assert_eq!(
+            result.bytes_freed, before,
+            "freed must equal the pre-delete dir_size (spec §4: freed = 事前サイズ)"
+        );
         assert!(dir.exists(), "recreate=true must recreate the cache dir");
         assert!(!dir.join("data.bin").exists(), "the contents must be gone");
     }

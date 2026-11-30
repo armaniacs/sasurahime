@@ -237,13 +237,17 @@ mod tests {
         let hub = tmp.path().join(".cache/huggingface/hub");
         fs::create_dir_all(&hub).unwrap();
         fs::write(hub.join("model.bin"), b"dummy").unwrap();
+        let before = crate::format::dir_size(&hub);
 
         let cleaner =
             HuggingFaceCleaner::with_cache_dir(hub.clone(), Box::new(ToolPresentNeverRunRunner));
         let result = cleaner
             .clean(false, &reporter, &crate::cleaner::CleanOptions::default())
             .unwrap();
-        assert!(result.bytes_freed > 0);
+        assert_eq!(
+            result.bytes_freed, before,
+            "freed must equal the pre-delete dir_size (spec §4: freed = 事前サイズ)"
+        );
         assert!(hub.exists(), "hub/ should be recreated");
         assert!(
             !hub.join("model.bin").exists(),
