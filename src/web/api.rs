@@ -352,7 +352,7 @@ impl crate::progress::ProgressReporter for BatchProgressReporter<'_> {
             .collector
             .lock()
             .ok()
-            .and_then(|mut c| c.record_tick(&name, 0, size_bytes, self.start.elapsed()));
+            .and_then(|mut c| c.record_sub_tick(&name, size_bytes, self.start.elapsed()));
         if let Some(d) = maybe_digest {
             if let Ok(mut batches) = self.state.batches.lock() {
                 batches.push_digest(self.batch_id, d);
@@ -371,24 +371,26 @@ pub fn refresh_snapshot(deps: &WebDeps, now_secs: u64) -> ScanSnapshot {
 
 pub fn refresh_snapshot_with_progress(state: &AppState, now_secs: u64) {
     let cleaners = (state.deps.list_cleaners)();
+    let available = crate::scanner::available_cleaners(&cleaners);
     let start = Instant::now();
     let collector = Mutex::new(DigestCollector::new("scan", "scan"));
     if let Ok(mut sp) = state.scan_progress.lock() {
         sp.start_run();
         if let Ok(mut c) = collector.lock() {
-            let init = c.record_init("scan", cleaners.len(), Duration::ZERO);
+            let init = c.record_init("scan", available.len(), Duration::ZERO);
             sp.push_digest(init);
         }
     }
     let signal = HeartbeatSignal::new();
-    let (results, available) = std::thread::scope(|scope| {
+    let results = std::thread::scope(|scope| {
         let hb = spawn_scoped_heartbeat(scope, &signal, &collector, &state.stop, start, |digest| {
             if let Ok(mut sp) = state.scan_progress.lock() {
                 sp.push_digest(digest);
             }
         });
-        let outcome = crate::scanner::detect_all_with_progress(
+        let outcome = crate::scanner::detect_selected_with_progress(
             &cleaners,
+            &available,
             |name, completed, total, total_bytes| {
                 let maybe_digest = collector.lock().ok().and_then(|mut c| {
                     c.record_snapshot_tick(name, completed, total, total_bytes, start.elapsed())
@@ -910,26 +912,18 @@ fn handle_jobs_create(req: &RawRequest, state: &AppState) -> RawResponse {
         Ok(t) => t.to_string(),
         Err(e) => return e,
     };
-    if !crate::web::is_web_job_supported_target(&target) {
-        return bad_request("unsupported_target", "unsupported target");
-    }
-    match req_bool(&value, "dry_run") {
-        Ok(true) => {}
-        _ => return bad_request("invalid_body", "invalid body"),
-    };
     let sub: Option<&str> = match value.get("sub") {
         None | Some(serde_json::Value::Null) => None,
         Some(serde_json::Value::String(s)) => Some(s.as_str()),
         Some(_) => return bad_request("invalid_body", "invalid body"),
     };
-    if !state.deps.target_list.iter().any(|(n, _)| n == &target) {
-        return not_found("unknown_target", "unknown target");
+    if let Err(resp) = validate_target_and_sub(&target, sub, &state.deps) {
+        return resp;
     }
-    if let Some(s) = sub {
-        if !sub_is_valid(&target, s, &state.deps) {
-            return bad_request("unsupported_sub", "unsupported sub-target");
-        }
-    }
+    match req_bool(&value, "dry_run") {
+        Ok(true) => {}
+        _ => return bad_request("invalid_body", "invalid body"),
+    };
     let id = match lock_or_500(state.jobs.lock()) {
         Ok(mut jobs) => match jobs.submit(&target, sub) {
             Ok(id) => id,
@@ -1103,8 +1097,9 @@ pub fn run_preview_job(state: &AppState, id: u64) {
             }
             Err(e) => {
                 eprintln!("[web] job {id} preview failed: {e:#}");
-                jobs.push_event(id, format_event("error", "preview failed"));
-                jobs.fail_preview(id);
+                if jobs.fail_preview(id) {
+                    jobs.push_event(id, format_event("error", "preview failed"));
+                }
             }
         }
     }
@@ -3027,5 +3022,94 @@ mod tests {
         let bv: serde_json::Value = serde_json::from_slice(&get_resp.body).unwrap();
         assert_eq!(bv["batch"]["state"], "ready");
         assert_eq!(bv["batch"]["results"][0]["preview"]["freed_bytes"], 256);
+    }
+
+    #[test]
+    fn batch_progress_reporter_preserves_completed_and_monotonic_bytes() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut deps = test_deps_in(&tmp);
+        deps.target_list
+            .push(("brew".to_string(), "Brew".to_string()));
+        deps.clean_by_name = Arc::new(|target, _, _, rep| {
+            rep.progress_init(target, 1);
+            std::thread::sleep(Duration::from_millis(270));
+            rep.progress_tick(Path::new("/tmp/secret/item.cache"), 1, 100);
+            let name = if target == "uv" { "uv" } else { "brew" };
+            Ok(crate::cleaner::CleanResult::freed(name, 200, false))
+        });
+        let state = test_state_with_deps(deps);
+        let token = state.token.hex();
+        let resp = handle_api(
+            &post(
+                "/api/batches",
+                br#"{"items":[{"target":"uv"},{"target":"brew"}]}"#.to_vec(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(resp.status, 202);
+        let id = serde_json::from_slice::<serde_json::Value>(&resp.body).unwrap()["batch_id"]
+            .as_u64()
+            .unwrap();
+
+        run_batch(&state, id);
+
+        let view = state.batches.lock().unwrap().get(id).unwrap();
+        let digests: Vec<ProgressDigest> = view
+            .events_tail
+            .iter()
+            .filter_map(|frame| {
+                let data = frame
+                    .strip_prefix("event: digest\ndata: ")?
+                    .trim_end_matches("\n\n");
+                serde_json::from_str::<ProgressDigest>(data).ok()
+            })
+            .collect();
+        assert!(digests.len() >= 3, "expected >= 3 digests, got {digests:?}");
+        for w in digests.windows(2) {
+            assert!(
+                w[1].completed >= w[0].completed,
+                "completed regressed from {} to {}: {digests:?}",
+                w[0].completed,
+                w[1].completed
+            );
+            assert!(
+                w[1].bytes_so_far >= w[0].bytes_so_far,
+                "bytes_so_far regressed from {} to {}: {digests:?}",
+                w[0].bytes_so_far,
+                w[1].bytes_so_far
+            );
+            assert!(w[1].seq > w[0].seq);
+        }
+        assert_eq!(digests.last().unwrap().completed, 2);
+    }
+
+    #[test]
+    fn run_preview_job_does_not_emit_error_when_cancelled() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut deps = test_deps_in(&tmp);
+        deps.clean_by_name = Arc::new(|_, _, _, _| Err(anyhow::anyhow!("cancelled upstream")));
+        let state = test_state_with_deps(deps);
+        let id = state
+            .jobs
+            .lock()
+            .unwrap()
+            .submit_preview("uv", None)
+            .unwrap();
+        state.jobs.lock().unwrap().cancel(id).unwrap();
+
+        run_preview_job(&state, id);
+        let view = state.jobs.lock().unwrap().get(id).unwrap();
+        assert_eq!(view.state, "cancelled");
+        assert!(
+            !view
+                .events_tail
+                .iter()
+                .any(|e| e.starts_with("event: error")),
+            "cancelled job should not get spurious error event: {:?}",
+            view.events_tail
+        );
     }
 }

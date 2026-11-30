@@ -178,10 +178,22 @@ pub fn detect_all(cleaners: &[Box<dyn Cleaner>]) -> (Vec<ScanResult>, Vec<usize>
 /// Shares the exact single `is_available` pass, `rayon` parallel iteration,
 /// `counts_toward_total` exclusion (`hints`), and per-cleaner panic isolation
 /// with [`detect_all`].
-pub fn detect_all_with_progress<F>(
+/// Performs the single `is_available` pass over `cleaners` and returns the
+/// indices of available cleaners in registration order.
+pub fn available_cleaners(cleaners: &[Box<dyn Cleaner>]) -> Vec<usize> {
+    (0..cleaners.len())
+        .filter(|&i| cleaners[i].is_available())
+        .collect()
+}
+
+/// Runs detect on the pre-selected `available` cleaner indices while invoking
+/// `on_progress` after each cleaner finishes with
+/// `(cleaner_name, completed_count, total_available, measured_total_bytes)`.
+pub fn detect_selected_with_progress<F>(
     cleaners: &[Box<dyn Cleaner>],
+    available: &[usize],
     on_progress: F,
-) -> (Vec<ScanResult>, Vec<usize>)
+) -> Vec<ScanResult>
 where
     F: Fn(&str, usize, usize, u64) + Sync,
 {
@@ -191,10 +203,6 @@ where
     let mut results: Vec<ScanResult> = (0..total)
         .map(|i| ScanResult::new(cleaners[i].name(), ScanStatus::NotFound))
         .collect();
-
-    // The one `is_available` pass per call: detect_all owns it and returns the
-    // indices, so no caller ever re-filters.
-    let available: Vec<usize> = (0..total).filter(|&i| cleaners[i].is_available()).collect();
 
     if !available.is_empty() {
         let total_available = available.len();
@@ -240,6 +248,25 @@ where
         }
     }
 
+    results
+}
+
+/// Runs detect on every available cleaner while invoking `on_progress` after
+/// each cleaner finishes with `(cleaner_name, completed_count, total_available, measured_total_bytes)`.
+/// Shares the exact single `is_available` pass, `rayon` parallel iteration,
+/// `counts_toward_total` exclusion (`hints`), and per-cleaner panic isolation
+/// with [`detect_all`].
+pub fn detect_all_with_progress<F>(
+    cleaners: &[Box<dyn Cleaner>],
+    on_progress: F,
+) -> (Vec<ScanResult>, Vec<usize>)
+where
+    F: Fn(&str, usize, usize, u64) + Sync,
+{
+    // The one `is_available` pass per call: detect_all owns it and returns the
+    // indices, so no caller ever re-filters.
+    let available = available_cleaners(cleaners);
+    let results = detect_selected_with_progress(cleaners, &available, on_progress);
     (results, available)
 }
 

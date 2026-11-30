@@ -109,9 +109,9 @@ impl DigestCollector {
     }
 
     pub fn set_progress(&mut self, completed: usize, total: usize, bytes_so_far: u64) {
-        self.completed = completed;
+        self.completed = self.completed.max(completed);
         self.total = total;
-        self.bytes_so_far = bytes_so_far;
+        self.bytes_so_far = self.bytes_so_far.max(bytes_so_far);
     }
 
     fn push_recent(&mut self, item: &str) {
@@ -250,6 +250,27 @@ impl DigestCollector {
         }
     }
 
+    pub fn record_sub_tick(
+        &mut self,
+        display_name: &str,
+        bytes_delta: u64,
+        elapsed: Duration,
+    ) -> Option<ProgressDigest> {
+        let safe_name = sanitize_label(display_name);
+        self.bytes_so_far = self.bytes_so_far.saturating_add(bytes_delta);
+        self.last_display_name = Some(safe_name.clone());
+        self.push_recent(&safe_name);
+        let should_emit = match self.last_emit_elapsed {
+            None => true,
+            Some(last) => elapsed.saturating_sub(last) >= Duration::from_millis(TICK_THROTTLE_MS),
+        };
+        if should_emit {
+            Some(self.emit(elapsed))
+        } else {
+            None
+        }
+    }
+
     pub fn record_snapshot_tick(
         &mut self,
         display_name: &str,
@@ -260,11 +281,12 @@ impl DigestCollector {
     ) -> Option<ProgressDigest> {
         let safe_name = sanitize_label(display_name);
         self.target = safe_name.clone();
-        self.completed = completed;
+        let monotonic_completed = self.completed.max(completed);
+        self.completed = monotonic_completed;
         self.total = total;
-        self.bytes_so_far = total_bytes;
+        self.bytes_so_far = self.bytes_so_far.max(total_bytes);
         self.push_recent(&safe_name);
-        if self.should_emit_tick(completed, elapsed) {
+        if self.should_emit_tick(monotonic_completed, elapsed) {
             Some(self.emit(elapsed))
         } else {
             None
@@ -476,12 +498,14 @@ impl JobRegistry {
         false
     }
 
-    pub fn fail_preview(&mut self, id: u64) {
+    pub fn fail_preview(&mut self, id: u64) -> bool {
         if let Some(job) = self.find_mut(id) {
             if matches!(job.state, JobState::Previewing) {
                 job.state = JobState::Cancelled;
+                return true;
             }
         }
+        false
     }
 
     pub fn confirm(&mut self, id: u64) -> Result<(), WebError> {
@@ -1078,5 +1102,66 @@ mod tests {
             .last()
             .unwrap()
             .starts_with("event: done\n"));
+    }
+
+    #[test]
+    fn digest_collector_record_sub_tick_preserves_completed_and_monotonic_seq() {
+        let mut c = DigestCollector::new("preview", "uv");
+        let d0 = c.record_init("uv", 3, Duration::ZERO);
+        c.set_target("brew", 3);
+        c.set_progress(1, 3, 1000);
+        let d1 = c.force_digest(Duration::from_millis(10));
+        assert_eq!(d1.completed, 1);
+
+        // Fast sub-tick (<250ms) throttled, slow sub-tick (>=250ms) emits without resetting completed
+        assert!(c
+            .record_sub_tick("fast.tar.gz", 100, Duration::from_millis(50))
+            .is_none());
+        let d2 = c
+            .record_sub_tick("/tmp/secret/slow.tar.gz", 250, Duration::from_millis(300))
+            .expect("250ms sub-tick emits");
+        assert_eq!(d2.completed, 1, "sub-tick must not reset completed to 0");
+        assert_eq!(d2.total, 3);
+        assert_eq!(d2.bytes_so_far, 1350);
+        assert!(d2.recent_items.contains(&"slow.tar.gz".to_string()));
+        assert!(d2.seq > d1.seq && d1.seq > d0.seq);
+
+        // Finishing the batch item with slightly lower clean-reported total keeps bytes monotonic
+        let d3 = c
+            .record_snapshot_tick("brew", 2, 3, 1200, Duration::from_millis(600))
+            .expect("snapshot tick emits");
+        assert_eq!(d3.completed, 2);
+        assert_eq!(d3.bytes_so_far, 1350);
+    }
+
+    #[test]
+    fn digest_collector_record_snapshot_tick_guards_against_out_of_order_regression() {
+        let mut c = DigestCollector::new("scan", "scan");
+        c.record_init("scan", 4, Duration::ZERO);
+        let d1 = c
+            .record_snapshot_tick("brew", 3, 4, 5000, Duration::from_millis(300))
+            .expect("emits");
+        assert_eq!(d1.completed, 3);
+        assert_eq!(d1.bytes_so_far, 5000);
+
+        // Out-of-order completion from rayon with smaller completed / total_bytes
+        let d2 = c
+            .record_snapshot_tick("uv", 2, 4, 2000, Duration::from_millis(600))
+            .expect("emits");
+        assert_eq!(d2.completed, 3);
+        assert_eq!(d2.bytes_so_far, 5000);
+    }
+
+    #[test]
+    fn job_registry_fail_preview_returns_false_when_already_cancelled() {
+        let mut reg = JobRegistry::default();
+        let id1 = reg.submit_preview("uv", None).unwrap();
+        assert!(reg.fail_preview(id1));
+        assert_eq!(reg.get(id1).unwrap().state, "cancelled");
+        assert!(!reg.fail_preview(id1));
+
+        let id2 = reg.submit_preview("brew", None).unwrap();
+        reg.cancel(id2).unwrap();
+        assert!(!reg.fail_preview(id2));
     }
 }

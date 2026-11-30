@@ -179,18 +179,31 @@ fn stream_events(
             }
         }
         SseKind::Scan => {
-            let mut sent = {
+            let (first_active, first_run_start, first_total, first_len) = {
+                let Ok(sp) = state.scan_progress.lock() else {
+                    return;
+                };
+                (
+                    sp.active,
+                    sp.run_start_seq,
+                    sp.total_events,
+                    sp.events.len(),
+                )
+            };
+            let mut sent = if first_active {
+                first_run_start
+            } else {
                 let stale = state.snapshot.lock().map(|s| s.stale).unwrap_or(false);
                 let Ok(sp) = state.scan_progress.lock() else {
                     return;
                 };
-                if sp.active {
-                    sp.run_start_seq
-                } else if stale {
-                    sp.total_events
-                } else if sp.total_events > 0 {
+                if sp.active || sp.total_events != first_total {
                     sp.run_start_seq
                         .max(sp.total_events.saturating_sub(sp.events.len() as u64))
+                } else if !stale && first_total > 0 {
+                    first_run_start.max(first_total.saturating_sub(first_len as u64))
+                } else if stale {
+                    first_total
                 } else {
                     let done = api::format_event("done", "{}");
                     let _ = writer.write_all(done.as_bytes());
@@ -202,7 +215,6 @@ fn stream_events(
                 if stop.load(Ordering::SeqCst) {
                     return;
                 }
-                let stale = state.snapshot.lock().map(|s| s.stale).unwrap_or(false);
                 let (active, total_events, tail_chunk) = match state.scan_progress.lock() {
                     Ok(sp) => {
                         let chunk = if sp.total_events > sent {
@@ -220,6 +232,7 @@ fn stream_events(
                     }
                     Err(_) => return,
                 };
+                let stale = state.snapshot.lock().map(|s| s.stale).unwrap_or(false);
                 if let Some(chunk) = tail_chunk {
                     if writer.write_all(chunk.as_bytes()).is_err() {
                         return;
