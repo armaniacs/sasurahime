@@ -607,6 +607,21 @@ fn handle_policy_preview(req: &RawRequest, state: &AppState) -> RawResponse {
     )
 }
 
+/// The one sub-target validation. The source of valid names is the target's
+/// own resolution seam — NOT `sub_targets()`, which is top5-truncated for
+/// hints and would reject names the clean seam resolves statically (dig 項目 9).
+fn sub_is_valid(target: &str, sub: &str, deps: &WebDeps) -> bool {
+    if target == "hints" {
+        return crate::hint::is_known_hint_name(sub);
+    }
+    let cleaners = (deps.list_cleaners)();
+    cleaners
+        .iter()
+        .find(|c| c.name() == target)
+        .map(|c| c.sub_targets().iter().any(|(name, _)| *name == sub))
+        .unwrap_or(false)
+}
+
 fn handle_jobs_create(req: &RawRequest, state: &AppState) -> RawResponse {
     if state.deps.frozen {
         return conflict("frozen_mode");
@@ -626,11 +641,21 @@ fn handle_jobs_create(req: &RawRequest, state: &AppState) -> RawResponse {
         Ok(true) => {}
         _ => return bad_request("invalid_body", "invalid body"),
     };
+    let sub: Option<&str> = match value.get("sub") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s.as_str()),
+        Some(_) => return bad_request("invalid_body", "invalid body"),
+    };
     if !state.deps.target_list.iter().any(|(n, _)| n == &target) {
         return not_found("unknown_target", "unknown target");
     }
+    if let Some(s) = sub {
+        if !sub_is_valid(&target, s, &state.deps) {
+            return bad_request("unsupported_sub", "unsupported sub-target");
+        }
+    }
     let id = match lock_or_500(state.jobs.lock()) {
-        Ok(mut jobs) => match jobs.submit(&target, None) {
+        Ok(mut jobs) => match jobs.submit(&target, sub) {
             Ok(id) => id,
             Err(e) => return http::error_response(e, false),
         },
@@ -1781,6 +1806,95 @@ mod tests {
         assert_eq!(resp.status, 404);
         let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
         assert_eq!(v["error"]["code"], "unknown_target");
+    }
+
+    #[test]
+    fn jobs_create_with_valid_sub_previews() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut deps = test_deps_in(&tmp);
+        deps.target_list = vec![("hints".to_string(), "Known app hints".to_string())];
+        deps.clean_by_name = Arc::new(|_name, _sub, _dry, _rep| {
+            // WHY literal: CleanResult::empty requires &'static str.
+            Ok(crate::cleaner::CleanResult::empty("hints"))
+        });
+        let token = auth::generate_token();
+        let state = AppState {
+            deps,
+            exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
+            snapshot: Mutex::new(ScanSnapshot {
+                targets_json: "[]".to_string(),
+                advisories_json: "[]".to_string(),
+                notes_json: "[]".to_string(),
+                hints_apps_json: "[]".to_string(),
+                total_reclaimable_bytes: 0,
+                computed_at_secs: 0,
+                stale: true,
+            }),
+            jobs: Mutex::new(crate::web::jobs::JobRegistry::default()),
+            config_lock: Mutex::new(()),
+            token,
+        };
+        let token = state.token.hex();
+        let body = br#"{"target":"hints","sub":"Microsoft Edge","dry_run":true}"#.to_vec();
+        let resp = handle_api(&post("/api/jobs", body, 8471, &token), &state, 0);
+        assert_eq!(resp.status, 202);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert!(v["job_id"].as_u64().is_some());
+        assert_eq!(v["preview"]["freed_bytes"], 0);
+    }
+
+    #[test]
+    fn jobs_create_rejects_unknown_sub() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut deps = test_deps_in(&tmp);
+        deps.target_list = vec![("hints".to_string(), "Known app hints".to_string())];
+        let token = auth::generate_token();
+        let state = AppState {
+            deps,
+            exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
+            snapshot: Mutex::new(ScanSnapshot {
+                targets_json: "[]".to_string(),
+                advisories_json: "[]".to_string(),
+                notes_json: "[]".to_string(),
+                hints_apps_json: "[]".to_string(),
+                total_reclaimable_bytes: 0,
+                computed_at_secs: 0,
+                stale: true,
+            }),
+            jobs: Mutex::new(crate::web::jobs::JobRegistry::default()),
+            config_lock: Mutex::new(()),
+            token,
+        };
+        let token = state.token.hex();
+        let body = br#"{"target":"hints","sub":"Not A Real App","dry_run":true}"#.to_vec();
+        let resp = handle_api(&post("/api/jobs", body, 8471, &token), &state, 0);
+        assert_eq!(resp.status, 400);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["error"]["code"], "unsupported_sub");
+    }
+
+    #[test]
+    fn jobs_create_rejects_sub_on_plain_target() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_state_in(&tmp);
+        let token = state.token.hex();
+        let body = br#"{"target":"uv","sub":"Microsoft Edge","dry_run":true}"#.to_vec();
+        let resp = handle_api(&post("/api/jobs", body, 8471, &token), &state, 0);
+        assert_eq!(resp.status, 400);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["error"]["code"], "unsupported_sub");
+    }
+
+    #[test]
+    fn jobs_create_rejects_sub_on_unsupported_target() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_state_in(&tmp);
+        let token = state.token.hex();
+        let body = br#"{"target":"all","sub":"Microsoft Edge","dry_run":true}"#.to_vec();
+        let resp = handle_api(&post("/api/jobs", body, 8471, &token), &state, 0);
+        assert_eq!(resp.status, 400);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["error"]["code"], "unsupported_target");
     }
 
     #[test]
