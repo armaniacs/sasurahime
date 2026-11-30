@@ -12,8 +12,10 @@ pub struct PreCommitCleaner(crate::cli_fallback::CliFallbackCleaner);
 
 fn config() -> crate::cli_fallback::CliFallbackConfig<'static> {
     crate::cli_fallback::CliFallbackConfig {
-        tool: "pre-commit",
-        args: &["clean"],
+        tool: crate::cli_fallback::CliTool::Unattended {
+            tool: "pre-commit",
+            args: &["clean"],
+        },
         recreate: false,
     }
 }

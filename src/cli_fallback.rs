@@ -15,10 +15,23 @@ use anyhow::Result;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// The configured CLI tool and how the adapter may run it.
+pub enum CliTool<'a> {
+    /// Run the tool with these args; fall back to direct deletion when the
+    /// tool is missing. For tools with a real non-interactive invocation.
+    Unattended { tool: &'a str, args: &'a [&'a str] },
+    /// The tool is an interactive-only command (TUI / prompts): never run
+    /// it, even when installed. The cleaner always deletes the directory
+    /// directly. Precedent: `huggingface-cli delete-cache` is a TUI
+    /// multiselect with no non-interactive mode -- `--yes` never existed
+    /// and the run failed with exit 2 on every installed version, so
+    /// running it could only hang an unattended run on the TUI.
+    InteractiveOnly,
+}
+
 /// Configuration for [`clean_cli_or_fallback`].
 pub struct CliFallbackConfig<'a> {
-    pub tool: &'a str,
-    pub args: &'a [&'a str],
+    pub tool: CliTool<'a>,
     /// Whether to recreate the cache directory after fallback deletion.
     pub recreate: bool,
 }
@@ -107,8 +120,9 @@ impl Cleaner for CliFallbackCleaner {
     }
 }
 
-/// Run a CLI tool to clean a cache directory, falling back to direct deletion
-/// when the tool is not installed.
+/// Run the configured CLI tool when it may run unattended and is installed,
+/// falling back to direct deletion otherwise (the tool is missing, or the
+/// config is [`CliTool::InteractiveOnly`]).
 ///
 /// This eliminates the duplicated "CLI first → fallback" pattern between
 /// `huggingface.rs` and `pre_commit.rs`. The fallback delete rides the
@@ -129,43 +143,44 @@ pub fn clean_cli_or_fallback(
         return Ok(CleanResult::empty(name));
     }
 
-    // Prefer CLI if available
-    if runner.exists(config.tool) {
-        if dry_run {
-            println!(
-                "[dry-run] [{name}] would run: {} {}",
-                config.tool,
-                config.args.join(" ")
-            );
-            let size = dir_size(dir);
-            println!(
-                "[dry-run] [{name}] would free: {}",
-                crate::format::format_bytes(size)
-            );
-            return Ok(CleanResult::empty(name));
+    // Prefer the CLI when it may run unattended and is installed.
+    // InteractiveOnly tools are never spawned: running an interactive-only
+    // command (TUI / prompts) would hang an unattended run on an invisible
+    // prompt (web job threads, --yes scripts).
+    let unattended = match &config.tool {
+        CliTool::InteractiveOnly => None,
+        CliTool::Unattended { tool, args } => Some((*tool, *args)),
+    };
+    if let Some((tool, args)) = unattended {
+        if runner.exists(tool) {
+            if dry_run {
+                println!("[dry-run] [{name}] would run: {} {}", tool, args.join(" "));
+                let size = dir_size(dir);
+                println!(
+                    "[dry-run] [{name}] would free: {}",
+                    crate::format::format_bytes(size)
+                );
+                return Ok(CleanResult::empty(name));
+            }
+            let size_before = dir_size(dir);
+            let output = runner.run(tool, args)?;
+            if !output.status.success() {
+                // The warning wording rides the shared helper (PBI 81); the
+                // outcome stays here — a failure must bail, because continuing
+                // would report `freed` bytes that were never freed.
+                let _ = crate::command::warn_tool_failure(
+                    &mut std::io::stderr(),
+                    name,
+                    tool,
+                    args,
+                    &output,
+                    None,
+                );
+                anyhow::bail!("{} failed with exit code {:?}", tool, output.status.code());
+            }
+            println!("[{name}] ran {} {}", tool, args.join(" "));
+            return Ok(CleanResult::freed(name, size_before, false));
         }
-        let size_before = dir_size(dir);
-        let output = runner.run(config.tool, config.args)?;
-        if !output.status.success() {
-            // The warning wording rides the shared helper (PBI 81); the
-            // outcome stays here — a failure must bail, because continuing
-            // would report `freed` bytes that were never freed.
-            let _ = crate::command::warn_tool_failure(
-                &mut std::io::stderr(),
-                name,
-                config.tool,
-                config.args,
-                &output,
-                None,
-            );
-            anyhow::bail!(
-                "{} failed with exit code {:?}",
-                config.tool,
-                output.status.code()
-            );
-        }
-        println!("[{name}] ran {} {}", config.tool, config.args.join(" "));
-        return Ok(CleanResult::freed(name, size_before, false));
     }
 
     // Fallback: delete directly
@@ -249,6 +264,54 @@ mod tests {
         }
     }
 
+    /// A runner that reports the tool as installed but must never be asked
+    /// to run it: an InteractiveOnly config deletes directly even when the
+    /// tool exists.
+    struct ToolInstalledNeverRunRunner;
+    impl CommandRunner for ToolInstalledNeverRunRunner {
+        fn run(&self, program: &str, args: &[&str]) -> anyhow::Result<std::process::Output> {
+            assert_eq!(program, "chflags", "unexpected program {program}");
+            std::process::Command::new("chflags")
+                .args(args)
+                .output()
+                .map_err(|e| anyhow::anyhow!("chflags failed: {e}"))
+        }
+        fn exists(&self, program: &str) -> bool {
+            program == "interactive-tool" || program == "chflags"
+        }
+    }
+
+    #[test]
+    fn interactive_only_config_never_runs_the_tool() {
+        // delete-cache is an interactive-only command (TUI multiselect, no
+        // non-interactive mode): InteractiveOnly must take the direct-delete
+        // path even when the tool is installed, because running it would
+        // hang an unattended run on an invisible prompt.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("cache");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("data.bin"), vec![0u8; 1024]).unwrap();
+        let cleaner = CliFallbackCleaner::with_parts(
+            "test-interactive",
+            CliFallbackConfig {
+                tool: CliTool::InteractiveOnly,
+                recreate: true,
+            },
+            dir.clone(),
+            Box::new(ToolInstalledNeverRunRunner),
+        );
+        let result = cleaner
+            .clean(
+                false,
+                &crate::progress::DeepSuppressReporter,
+                &crate::cleaner::CleanOptions::default(),
+            )
+            .unwrap();
+        assert!(result.bytes_freed > 0, "the direct delete freed bytes");
+        assert!(dir.exists(), "recreate=true must recreate the cache dir");
+        assert!(!dir.join("data.bin").exists(), "the contents must be gone");
+    }
+
     #[test]
     fn clean_threads_the_reporter_into_the_ledger() {
         // The fallback delete rides the delete ledger: progress_init carries
@@ -262,8 +325,10 @@ mod tests {
         let cleaner = CliFallbackCleaner::with_parts(
             "test-fallback",
             CliFallbackConfig {
-                tool: "definitely-not-installed-tool",
-                args: &[],
+                tool: CliTool::Unattended {
+                    tool: "definitely-not-installed-tool",
+                    args: &[],
+                },
                 recreate: true,
             },
             dir.clone(),
@@ -306,8 +371,10 @@ mod tests {
         let tmp = tempfile::TempDir::new_in("/tmp").unwrap();
         std::fs::write(tmp.path().join("keep.txt"), b"data").unwrap();
         let config = CliFallbackConfig {
-            tool: "definitely-not-installed-tool",
-            args: &[],
+            tool: CliTool::Unattended {
+                tool: "definitely-not-installed-tool",
+                args: &[],
+            },
             recreate: false,
         };
         let result = clean_cli_or_fallback(
@@ -370,8 +437,10 @@ mod tests {
         let _guard = crate::test_helpers::EnvGuard::set("HOME", &home.to_string_lossy());
         std::fs::write(home.join("keep.txt"), b"data").unwrap();
         let config = CliFallbackConfig {
-            tool: "definitely-not-installed-tool",
-            args: &[],
+            tool: CliTool::Unattended {
+                tool: "definitely-not-installed-tool",
+                args: &[],
+            },
             recreate: false,
         };
         let result = clean_cli_or_fallback(
@@ -410,8 +479,10 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("data.bin"), vec![0u8; 1024]).unwrap();
         let config = CliFallbackConfig {
-            tool: "definitely-not-installed-tool",
-            args: &[],
+            tool: CliTool::Unattended {
+                tool: "definitely-not-installed-tool",
+                args: &[],
+            },
             recreate: false,
         };
         let result = clean_cli_or_fallback(
