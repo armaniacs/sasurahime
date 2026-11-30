@@ -100,11 +100,10 @@ export async function reqBlob(path) {
   return res;
 }
 
-// Open the SSE endpoint with the token header and dispatch frames.
+// Open an SSE stream with the token header and dispatch parsed frames.
 // Uses fetch streaming so the custom header can be sent.
-export function subscribeEvents(jobId, onFrame, onFailure, onEnd) {
+export function subscribeStream(path, onFrame, onFailure, onEnd) {
   const ctrl = new AbortController();
-  const path = "/api/jobs/" + encodeURIComponent(jobId) + "/events";
   const headers = { Accept: "text/event-stream" };
   if (token) {
     headers["X-Sasurahime-Token"] = token;
@@ -123,21 +122,34 @@ export function subscribeEvents(jobId, onFrame, onFailure, onEnd) {
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buf = "";
-      let kind = "";
       const emitFrame = (frame) => {
+        let kind = "";
+        const dataLines = [];
         parseFrame(frame, (k, d) => {
           if (k === "event") {
-            kind = d.trim();
+            kind = d;
           } else if (k === "data") {
-            onFrame(kind || "message", d);
-            kind = "";
+            dataLines.push(d);
           }
         });
+        if (dataLines.length > 0) {
+          onFrame(kind || "message", dataLines.join("\n"));
+        }
       };
       for (;;) {
         const part = await reader.read();
         if (part.done) {
           buf += decoder.decode();
+          buf = normalizeLineBreaks(buf);
+          let idx = buf.indexOf("\n\n");
+          while (idx >= 0) {
+            const frame = buf.slice(0, idx);
+            buf = buf.slice(idx + 2);
+            if (frame.trim().length > 0) {
+              emitFrame(frame);
+            }
+            idx = buf.indexOf("\n\n");
+          }
           if (buf.trim().length > 0) {
             emitFrame(buf);
           }
@@ -146,12 +158,14 @@ export function subscribeEvents(jobId, onFrame, onFailure, onEnd) {
           }
           break;
         }
-        buf += decoder.decode(part.value, { stream: true });
+        buf = normalizeLineBreaks(buf + decoder.decode(part.value, { stream: true }));
         let idx = buf.indexOf("\n\n");
         while (idx >= 0) {
           const frame = buf.slice(0, idx);
           buf = buf.slice(idx + 2);
-          emitFrame(frame);
+          if (frame.trim().length > 0) {
+            emitFrame(frame);
+          }
           idx = buf.indexOf("\n\n");
         }
       }
@@ -160,16 +174,45 @@ export function subscribeEvents(jobId, onFrame, onFailure, onEnd) {
       if (err && err.name === "AbortError") {
         return;
       }
-      onFailure(err);
+      if (typeof onFailure === "function") {
+        onFailure(err);
+      }
     });
   return ctrl;
 }
 
+export function subscribeEvents(jobId, onFrame, onFailure, onEnd) {
+  return subscribeStream(
+    "/api/jobs/" + encodeURIComponent(jobId) + "/events",
+    onFrame,
+    onFailure,
+    onEnd
+  );
+}
+
+export function subscribeScanEvents(onFrame, onFailure, onEnd) {
+  return subscribeStream("/api/views/scan/events", onFrame, onFailure, onEnd);
+}
+
+export function subscribeBatchEvents(batchId, onFrame, onFailure, onEnd) {
+  return subscribeStream(
+    "/api/batches/" + encodeURIComponent(batchId) + "/events",
+    onFrame,
+    onFailure,
+    onEnd
+  );
+}
+
+function normalizeLineBreaks(text) {
+  return text.replaceAll("\r\n", "\n");
+}
+
 function parseFrame(frame, emit) {
   const lines = frame.split("\n");
-  for (const line of lines) {
+  for (const rawLine of lines) {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
     if (line.startsWith("event:")) {
-      emit("event", line.slice(6));
+      emit("event", line.slice(6).trim());
     } else if (line.startsWith("data:")) {
       emit("data", line.slice(5).trim());
     }

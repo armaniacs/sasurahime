@@ -1,4 +1,4 @@
-// Guided 3-step scan flow helpers: status/risk badges, filtering, wizard bar.
+// Guided 3-step scan flow helpers: status/risk badges, filtering, wizard bar, digest parsing.
 import { T } from "./i18n.js";
 
 const SCAN_STATUS_MAP = {
@@ -73,6 +73,77 @@ export function riskClass(risk) {
     return RISK_MAP[key].cls;
   }
   return "risk-badge";
+}
+
+export function activityPhaseLabel(phase) {
+  switch (String(phase || "")) {
+    case "scan":
+      return T.activityPhaseScan;
+    case "preview":
+      return T.activityPhasePreview;
+    case "clean":
+      return T.activityPhaseClean;
+    case "explore":
+      return T.activityPhaseExplore;
+    default:
+      return T.activityIdle;
+  }
+}
+
+export function parseDigest(raw) {
+  let obj = raw;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      return null;
+    }
+    try {
+      obj = JSON.parse(trimmed);
+    } catch (_e) {
+      return null;
+    }
+  }
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+    return null;
+  }
+  if (
+    typeof obj.summary !== "string" &&
+    typeof obj.phase !== "string" &&
+    typeof obj.completed !== "number"
+  ) {
+    return null;
+  }
+  const recentRaw = Array.isArray(obj.recent_items) ? obj.recent_items : [];
+  const recent_items = recentRaw
+    .map((item) => String(item || "").trim())
+    .filter((item) => item.length > 0)
+    .slice(0, 5);
+  return {
+    phase: typeof obj.phase === "string" ? obj.phase : "",
+    current_target: typeof obj.current_target === "string" ? obj.current_target : "",
+    completed:
+      typeof obj.completed === "number" && Number.isFinite(obj.completed)
+        ? Math.max(0, obj.completed)
+        : 0,
+    total:
+      typeof obj.total === "number" && Number.isFinite(obj.total)
+        ? Math.max(0, obj.total)
+        : 0,
+    bytes_so_far:
+      typeof obj.bytes_so_far === "number" && Number.isFinite(obj.bytes_so_far)
+        ? Math.max(0, obj.bytes_so_far)
+        : 0,
+    elapsed_secs:
+      typeof obj.elapsed_secs === "number" && Number.isFinite(obj.elapsed_secs)
+        ? Math.max(0, obj.elapsed_secs)
+        : 0,
+    summary: typeof obj.summary === "string" ? obj.summary : "",
+    recent_items,
+    seq:
+      typeof obj.seq === "number" && Number.isFinite(obj.seq)
+        ? obj.seq
+        : 0,
+  };
 }
 
 export function filterScanTargets(targets, filterState) {

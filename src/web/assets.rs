@@ -270,4 +270,33 @@ mod tests {
             "views.js must integrate renderPolicyPreview into #panel-config"
         );
     }
+
+    #[test]
+    fn assets_include_wave2_live_activity_and_digest_streaming() {
+        let api_js = embedded_body("/api.js").expect("/api.js");
+        assert!(api_js.contains("/api/views/scan/events"));
+        assert!(api_js.contains("/api/batches/"));
+        assert!(api_js.contains("subscribeScanEvents"));
+        assert!(api_js.contains("subscribeBatchEvents"));
+
+        let views_js = embedded_body("/views.js").expect("/views.js");
+        assert!(views_js.contains("/api/views/scan/status"));
+        assert!(views_js.contains("/api/batches"));
+        assert!(views_js.contains("latest_digest"));
+        assert!(views_js.contains("1000"));
+        assert!(!views_js.contains("renderJobs("));
+        assert!(views_js.contains("renderPolicyPreview(root, data)"));
+
+        let all_bodies: String = asset_bodies()
+            .into_iter()
+            .map(|(_, body)| body)
+            .collect::<Vec<_>>()
+            .join("\n");
+        for marker in ["activity-bar", "最終更新:", "待機中", "直近"] {
+            assert!(
+                all_bodies.contains(marker),
+                "bundle missing Wave 2 live activity marker {marker:?}"
+            );
+        }
+    }
 }

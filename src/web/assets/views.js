@@ -1,5 +1,13 @@
-// Tab views, 3-step guided scan flow, config+policy, and shutdown UI. DOM APIs only.
-import { req, reqBlob, subscribeEvents, clearNode, formatBytes } from "./api.js";
+// Tab views, live activity bar, 3-step guided scan flow, config+policy, and shutdown UI. DOM APIs only.
+import {
+  req,
+  reqBlob,
+  subscribeEvents,
+  subscribeScanEvents,
+  subscribeBatchEvents,
+  clearNode,
+  formatBytes,
+} from "./api.js";
 import { renderTimeseries } from "./charts.js";
 import { T } from "./i18n.js";
 import {
@@ -8,16 +16,41 @@ import {
   jobStatusLabel,
   riskLabel,
   riskClass,
+  activityPhaseLabel,
+  parseDigest,
   filterScanTargets,
   buildWizardBar,
   focusStepCard,
 } from "./flow.js";
 
 let scanPollTimer = null;
+let scanEventCtrl = null;
+let latestScanDigest = null;
+let scanWatchToken = 0;
+
+let previewPollTimer = null;
+let previewEventCtrl = null;
+let activePreviewSettle = null;
+let previewDigest = null;
+let previewWatchToken = 0;
+
 let jobPollTimer = null;
 let eventCtrl = null;
 let activeJobSettle = null;
 let frozenMode = false;
+
+let activityAgeTimer = null;
+let activityState = {
+  mode: "idle",
+  phase: "scan",
+  summary: "",
+  completed: 0,
+  total: 0,
+  bytesSoFar: 0,
+  elapsedSecs: 0,
+  recentItems: [],
+  updatedAtMs: null,
+};
 
 let lastScanData = null;
 let lastDoctorData = null;
@@ -88,8 +121,14 @@ export function bindShutdown(handler) {
 }
 
 export function showGate(message) {
-  stopScanPoll();
+  stopActivityAgeTicker();
+  stopScanWatch();
+  stopPreviewWatch();
   stopJobWatch();
+  previewBusy = false;
+  batchRunning = false;
+  scanRefreshPending = false;
+  setActivityIdle(null);
   document.getElementById("gate-view").hidden = false;
   document.getElementById("app-view").hidden = true;
   document.getElementById("shutdown-view").hidden = true;
@@ -106,11 +145,18 @@ export function showApp() {
   document.getElementById("shutdown-view").hidden = true;
   document.getElementById("shutdown-btn").hidden = false;
   document.getElementById("shutdown-confirm").classList.add("banner-hidden");
+  renderActivityBar();
+  startActivityAgeTicker();
 }
 
 export function showShutdownDone() {
-  stopScanPoll();
+  stopActivityAgeTicker();
+  stopScanWatch();
+  stopPreviewWatch();
   stopJobWatch();
+  previewBusy = false;
+  batchRunning = false;
+  scanRefreshPending = false;
   document.getElementById("gate-view").hidden = true;
   document.getElementById("app-view").hidden = true;
   document.getElementById("shutdown-btn").hidden = true;
@@ -172,6 +218,183 @@ export async function loadAll() {
   await renderHistory();
   await renderExplore();
   await renderConfig();
+}
+
+// ---------- live activity bar ----------
+
+function formatActivityAge() {
+  if (typeof activityState.updatedAtMs !== "number") {
+    return "";
+  }
+  const secs = Math.max(0, Math.floor((Date.now() - activityState.updatedAtMs) / 1000));
+  return T.activityUpdatedAgoPrefix + String(secs) + T.activityUpdatedAgoSuffix;
+}
+
+function updateActivityAgeText() {
+  const ageEl = document.getElementById("activity-age");
+  if (!ageEl) {
+    return;
+  }
+  ageEl.textContent = formatActivityAge();
+}
+
+function startActivityAgeTicker() {
+  if (activityAgeTimer) {
+    return;
+  }
+  activityAgeTimer = window.setInterval(updateActivityAgeText, 1000);
+}
+
+function stopActivityAgeTicker() {
+  if (activityAgeTimer) {
+    window.clearInterval(activityAgeTimer);
+    activityAgeTimer = null;
+  }
+}
+
+function buildIdleActivitySummary() {
+  if (!lastScanData) {
+    return T.activityIdleWaiting;
+  }
+  const targets = Array.isArray(lastScanData.targets) ? lastScanData.targets : [];
+  const countText =
+    T.activityIdleSummaryPrefix + String(targets.length) + T.activityIdleSummaryCountSuffix;
+  const totalText =
+    T.totalReclaimable + ": " + formatBytes(lastScanData.total_reclaimable_bytes || 0);
+  if (typeof lastScanData.computed_at_secs === "number" && lastScanData.computed_at_secs > 0) {
+    const at = new Date(lastScanData.computed_at_secs * 1000).toLocaleString();
+    return countText + " ・ " + totalText + " ・ " + T.activityIdleLastScan + ": " + at;
+  }
+  return countText + " ・ " + totalText;
+}
+
+function setActivityIdle(updatedAtMs) {
+  let nextUpdatedAt = null;
+  if (updatedAtMs === null) {
+    nextUpdatedAt = null;
+  } else if (typeof updatedAtMs === "number") {
+    nextUpdatedAt = updatedAtMs;
+  } else if (typeof activityState.updatedAtMs === "number") {
+    nextUpdatedAt = activityState.updatedAtMs;
+  } else if (lastScanData) {
+    nextUpdatedAt = Date.now();
+  }
+  activityState = {
+    mode: "idle",
+    phase: "scan",
+    summary: buildIdleActivitySummary(),
+    completed: 0,
+    total: 0,
+    bytesSoFar: 0,
+    elapsedSecs: 0,
+    recentItems: [],
+    updatedAtMs: nextUpdatedAt,
+  };
+  renderActivityBar();
+}
+
+function setActivityDigest(phase, digestOrRaw, fallbackSummary) {
+  const parsed = parseDigest(digestOrRaw);
+  const resolvedPhase = (parsed && parsed.phase) || phase || "scan";
+  activityState = {
+    mode: "active",
+    phase: resolvedPhase,
+    summary:
+      (parsed && parsed.summary) || fallbackSummary || activityPhaseLabel(resolvedPhase),
+    completed: parsed ? parsed.completed : 0,
+    total: parsed ? parsed.total : 0,
+    bytesSoFar: parsed ? parsed.bytes_so_far : 0,
+    elapsedSecs: parsed ? parsed.elapsed_secs : 0,
+    recentItems: parsed ? parsed.recent_items : [],
+    updatedAtMs: Date.now(),
+  };
+  renderActivityBar();
+}
+
+function renderActivityBar() {
+  const bar = document.getElementById("activity-bar");
+  if (!bar) {
+    return;
+  }
+  clearNode(bar);
+
+  const isActive = activityState.mode === "active";
+  if (isActive) {
+    bar.classList.add("activity-active");
+  } else {
+    bar.classList.remove("activity-active");
+  }
+
+  const head = el("div", null, "activity-head");
+  const left = el("div", null, "row");
+  const badgeCls = isActive ? "badge" : "badge badge-ok";
+  const badgeLabel = isActive ? activityPhaseLabel(activityState.phase) : T.activityIdle;
+  left.appendChild(el("span", badgeLabel, badgeCls));
+  left.appendChild(
+    el(
+      "span",
+      activityState.summary ||
+        (isActive ? activityPhaseLabel(activityState.phase) : buildIdleActivitySummary()),
+      "activity-summary"
+    )
+  );
+  head.appendChild(left);
+
+  const age = el("span", formatActivityAge(), "activity-age");
+  age.setAttribute("id", "activity-age");
+  head.appendChild(age);
+  bar.appendChild(head);
+
+  if (isActive) {
+    if (activityState.total > 0) {
+      const clamped = Math.min(activityState.completed, activityState.total);
+      const prog = document.createElement("progress");
+      prog.setAttribute("class", "activity-progress");
+      prog.setAttribute("max", String(activityState.total));
+      prog.setAttribute("value", String(clamped));
+      bar.appendChild(prog);
+    }
+
+    const meta = el("div", null, "activity-meta");
+    if (activityState.total > 0) {
+      const pct = Math.min(
+        100,
+        Math.round((activityState.completed / activityState.total) * 100)
+      );
+      meta.appendChild(
+        el(
+          "span",
+          String(activityState.completed) +
+            "/" +
+            String(activityState.total) +
+            " (" +
+            String(pct) +
+            "%)"
+        )
+      );
+    }
+    if (activityState.bytesSoFar > 0) {
+      meta.appendChild(el("span", formatBytes(activityState.bytesSoFar)));
+    }
+    meta.appendChild(
+      el(
+        "span",
+        T.activityElapsedPrefix +
+          String(activityState.elapsedSecs) +
+          T.activityElapsedSuffix
+      )
+    );
+    bar.appendChild(meta);
+
+    if (activityState.recentItems.length > 0) {
+      const chips = el("div", null, "activity-chips");
+      chips.appendChild(el("span", T.activityRecentItems + ":", "muted"));
+      for (const item of activityState.recentItems.slice(0, 5)) {
+        chips.appendChild(el("span", item, "activity-chip"));
+      }
+      bar.appendChild(chips);
+    }
+  }
 }
 
 // ---------- shared helpers ----------
@@ -250,11 +473,14 @@ export async function loadScan() {
     lastScanData = data;
     scanRefreshPending = Boolean(data.stale);
     renderStaleBadge(Boolean(data.stale));
-    renderScanView();
     if (data.stale) {
-      ensureScanPolling();
+      renderScanView();
+      ensureScanWatch();
     } else {
-      stopScanPoll();
+      stopScanWatch();
+      latestScanDigest = null;
+      setActivityIdle(Date.now());
+      renderScanView();
     }
   } catch (e) {
     clearNode(root);
@@ -262,41 +488,165 @@ export async function loadScan() {
   }
 }
 
-function stopScanPoll() {
+function stopScanWatch() {
+  scanWatchToken += 1;
   if (scanPollTimer) {
     window.clearTimeout(scanPollTimer);
     scanPollTimer = null;
   }
+  if (scanEventCtrl) {
+    try {
+      scanEventCtrl.abort();
+    } catch (_e) {
+      // Ignore abort failures.
+    }
+    scanEventCtrl = null;
+  }
 }
 
-function ensureScanPolling() {
-  if (scanPollTimer) {
+function updateScanNoticeText(text) {
+  if (!text) {
     return;
   }
-  const attempt = async () => {
-    scanPollTimer = null;
+  const notice = document.getElementById("scan-live-notice");
+  if (notice) {
+    notice.textContent = text;
+  } else {
+    renderScanSummaryAndStatus();
+  }
+}
+
+async function finishScanRefresh() {
+  stopScanWatch();
+  const afterStopToken = scanWatchToken;
+  try {
+    const data = await req("GET", "/api/views/scan");
+    if (afterStopToken !== scanWatchToken || document.getElementById("app-view").hidden) {
+      return;
+    }
+    lastScanData = data;
+    scanRefreshPending = Boolean(data.stale);
+    renderStaleBadge(Boolean(data.stale));
+    if (!data.stale) {
+      latestScanDigest = null;
+      setActivityIdle(Date.now());
+      renderScanView();
+    } else {
+      renderScanView();
+      ensureScanWatch();
+    }
+  } catch (e) {
+    if (afterStopToken !== scanWatchToken || document.getElementById("app-view").hidden) {
+      return;
+    }
+    scanRefreshPending = false;
+    updateScanToolbarState();
+    renderScanSummaryAndStatus(errorText(e));
+    setActivityIdle();
+  }
+}
+
+function ensureScanWatch() {
+  stopScanWatch();
+  const myToken = scanWatchToken;
+  const targets =
+    lastScanData && Array.isArray(lastScanData.targets) ? lastScanData.targets : [];
+  const initialMsg =
+    lastScanData && lastScanData.stale && targets.length === 0
+      ? T.initialScanning
+      : T.refreshing;
+  setActivityDigest("scan", latestScanDigest, initialMsg);
+
+  let finished = false;
+  const scheduleScanPoll = () => {
+    if (finished || myToken !== scanWatchToken || scanPollTimer) {
+      return;
+    }
+    scanPollTimer = window.setTimeout(() => {
+      scanPollTimer = null;
+      void pollScanStatus();
+    }, 1000);
+  };
+
+  const pollScanStatus = async () => {
+    if (finished || myToken !== scanWatchToken) {
+      return;
+    }
     try {
-      const data = await req("GET", "/api/views/scan");
-      lastScanData = data;
-      scanRefreshPending = Boolean(data.stale);
-      renderStaleBadge(Boolean(data.stale));
-      if (!data.stale) {
-        renderScanView();
+      const st = await req("GET", "/api/views/scan/status");
+      if (finished || myToken !== scanWatchToken) {
         return;
       }
-      renderScanSummaryAndStatus();
-      updateScanToolbarState();
-      scanPollTimer = window.setTimeout(attempt, 1500);
+      if (st && st.digest) {
+        const parsed = parseDigest(st.digest);
+        if (parsed) {
+          latestScanDigest = parsed;
+          setActivityDigest("scan", parsed);
+          updateScanNoticeText(parsed.summary);
+        }
+      }
+      if (st && !st.scanning && !st.stale) {
+        finished = true;
+        await finishScanRefresh();
+        return;
+      }
+      scheduleScanPoll();
     } catch (e) {
-      scanRefreshPending = false;
-      updateScanToolbarState();
-      renderScanSummaryAndStatus(errorText(e));
+      if (finished || myToken !== scanWatchToken) {
+        return;
+      }
+      updateScanNoticeText(errorText(e));
       if (!e || (e.code !== "unauthorized" && e.code !== "invalid_code")) {
-        scanPollTimer = window.setTimeout(attempt, 3000);
+        scheduleScanPoll();
+      } else {
+        stopScanWatch();
       }
     }
   };
-  scanPollTimer = window.setTimeout(attempt, 1500);
+
+  const fallbackToPoll = () => {
+    if (finished || myToken !== scanWatchToken) {
+      return;
+    }
+    if (scanEventCtrl) {
+      try {
+        scanEventCtrl.abort();
+      } catch (_e) {
+        // Ignore abort failures.
+      }
+      scanEventCtrl = null;
+    }
+    void pollScanStatus();
+  };
+
+  try {
+    scanEventCtrl = subscribeScanEvents(
+      (kind, rawData) => {
+        if (finished || myToken !== scanWatchToken) {
+          return;
+        }
+        if (kind === "digest") {
+          const parsed = parseDigest(rawData);
+          if (parsed) {
+            latestScanDigest = parsed;
+            setActivityDigest("scan", parsed);
+            updateScanNoticeText(parsed.summary);
+          }
+        } else if (kind === "done") {
+          finished = true;
+          void finishScanRefresh();
+        }
+      },
+      () => {
+        fallbackToPoll();
+      },
+      () => {
+        fallbackToPoll();
+      }
+    );
+  } catch (_e) {
+    fallbackToPoll();
+  }
 }
 
 function ensureScanShell(root) {
@@ -337,17 +687,20 @@ function buildScanToolbar() {
   refreshBtn.setAttribute("type", "button");
   refreshBtn.setAttribute("id", "scan-refresh-btn");
   refreshBtn.addEventListener("click", async () => {
-    stopScanPoll();
+    stopScanWatch();
+    latestScanDigest = null;
     scanRefreshPending = true;
     updateScanToolbarState();
     renderScanSummaryAndStatus();
+    setActivityDigest("scan", null, T.refreshing);
     try {
       await req("POST", "/api/views/scan/refresh");
-      ensureScanPolling();
+      ensureScanWatch();
     } catch (e) {
       scanRefreshPending = false;
       updateScanToolbarState();
       renderScanSummaryAndStatus(errorText(e));
+      setActivityIdle();
     }
   });
   left.appendChild(refreshBtn);
@@ -500,12 +853,16 @@ function renderScanSummaryAndStatus(errMsg) {
     host.appendChild(el("p", T.computedAt + ": " + at.toLocaleString(), "muted"));
   }
 
+  const liveSummary =
+    latestScanDigest && latestScanDigest.summary ? latestScanDigest.summary : "";
   if (data.stale && targets.length === 0) {
-    const notice = el("div", T.initialScanning, "scan-notice");
+    const notice = el("div", liveSummary || T.initialScanning, "scan-notice");
+    notice.setAttribute("id", "scan-live-notice");
     notice.setAttribute("role", "status");
     host.appendChild(notice);
   } else if (scanRefreshPending) {
-    const notice = el("div", T.refreshing, "scan-notice");
+    const notice = el("div", liveSummary || T.refreshing, "scan-notice");
+    notice.setAttribute("id", "scan-live-notice");
     notice.setAttribute("role", "status");
     host.appendChild(notice);
   }
@@ -522,7 +879,7 @@ function renderWizardBar() {
   }
   clearNode(host);
   const bar = buildWizardBar(currentStep, {
-    hasCandidates: lastCandidates.length > 0 || previewErrors.length > 0,
+    hasCandidates: lastCandidates.length > 0 || previewErrors.length > 0 || previewBusy,
     hasOutcome: batchOutcome.length > 0 || batchRunning,
     onSelectStep: (step) => {
       if (batchRunning || previewBusy) {
@@ -741,7 +1098,7 @@ function renderSelectionBar() {
   host.appendChild(bar);
 }
 
-// ---------- step 2 (preview) & step 3 (execute + outcome) ----------
+// ---------- step 2 (async batch preview) & step 3 (execute + outcome) ----------
 
 async function cancelPendingCandidates(candidates) {
   for (const c of candidates) {
@@ -753,29 +1110,328 @@ async function cancelPendingCandidates(candidates) {
   }
 }
 
+function stopPreviewWatch() {
+  previewWatchToken += 1;
+  if (previewPollTimer) {
+    window.clearTimeout(previewPollTimer);
+    previewPollTimer = null;
+  }
+  if (previewEventCtrl) {
+    try {
+      previewEventCtrl.abort();
+    } catch (_e) {
+      // Ignore abort failures.
+    }
+    previewEventCtrl = null;
+  }
+  if (activePreviewSettle) {
+    const settle = activePreviewSettle;
+    activePreviewSettle = null;
+    settle();
+  }
+}
+
+function updateStep2PreviewProgress(digest) {
+  const box = document.getElementById("preview-progress-box");
+  if (!box || !digest) {
+    return;
+  }
+  const sumEl = document.getElementById("preview-progress-summary");
+  const metaEl = document.getElementById("preview-progress-meta");
+  const progEl = document.getElementById("preview-progress-bar");
+  if (sumEl && digest.summary) {
+    sumEl.textContent = digest.summary;
+  }
+  if (metaEl) {
+    const parts = [];
+    if (digest.total > 0) {
+      parts.push(String(digest.completed) + "/" + String(digest.total));
+    }
+    parts.push(
+      T.activityElapsedPrefix + String(digest.elapsed_secs) + T.activityElapsedSuffix
+    );
+    metaEl.textContent = parts.join(" ・ ");
+  }
+  if (progEl) {
+    if (digest.total > 0) {
+      progEl.hidden = false;
+      progEl.setAttribute("max", String(digest.total));
+      progEl.setAttribute("value", String(Math.min(digest.completed, digest.total)));
+    } else {
+      progEl.hidden = true;
+    }
+  }
+}
+
+function watchBatchUntilDone(batchId) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const myToken = previewWatchToken;
+    const finish = (batch, err) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      activePreviewSettle = null;
+      if (previewPollTimer) {
+        window.clearTimeout(previewPollTimer);
+        previewPollTimer = null;
+      }
+      if (previewEventCtrl) {
+        try {
+          previewEventCtrl.abort();
+        } catch (_e) {
+          // Ignore abort failures.
+        }
+        previewEventCtrl = null;
+      }
+      if (err) {
+        reject(err);
+      } else {
+        resolve(batch);
+      }
+    };
+    activePreviewSettle = () => finish(null, null);
+
+    const applyPreviewDigest = (rawDigest) => {
+      const parsed = parseDigest(rawDigest);
+      if (!parsed) {
+        return;
+      }
+      previewDigest = parsed;
+      setActivityDigest("preview", parsed);
+      updateStep2PreviewProgress(parsed);
+    };
+
+    const schedulePoll = () => {
+      if (settled || previewPollTimer || myToken !== previewWatchToken) {
+        return;
+      }
+      previewPollTimer = window.setTimeout(() => {
+        previewPollTimer = null;
+        void pollBatchStatus();
+      }, 1000);
+    };
+
+    const pollBatchStatus = async () => {
+      if (settled || myToken !== previewWatchToken) {
+        return;
+      }
+      try {
+        const resp = await req("GET", "/api/batches/" + encodeURIComponent(batchId));
+        if (settled || myToken !== previewWatchToken) {
+          return;
+        }
+        const batch = resp && resp.batch ? resp.batch : null;
+        if (!batch) {
+          finish(null, new Error(T.previewBatchFailed));
+          return;
+        }
+        if (batch.latest_digest) {
+          applyPreviewDigest(batch.latest_digest);
+        }
+        if (batch.state === "ready" || batch.state === "error") {
+          finish(batch, null);
+          return;
+        }
+        schedulePoll();
+      } catch (e) {
+        if (settled || myToken !== previewWatchToken) {
+          return;
+        }
+        if (e && (e.code === "unauthorized" || e.code === "invalid_code")) {
+          finish(null, e);
+          return;
+        }
+        schedulePoll();
+      }
+    };
+
+    const fallbackToPoll = () => {
+      if (settled || myToken !== previewWatchToken) {
+        return;
+      }
+      if (previewEventCtrl) {
+        try {
+          previewEventCtrl.abort();
+        } catch (_e) {
+          // Ignore abort failures.
+        }
+        previewEventCtrl = null;
+      }
+      void pollBatchStatus();
+    };
+
+    try {
+      previewEventCtrl = subscribeBatchEvents(
+        batchId,
+        (kind, rawData) => {
+          if (settled || myToken !== previewWatchToken) {
+            return;
+          }
+          if (kind === "digest") {
+            applyPreviewDigest(rawData);
+          } else if (kind === "done") {
+            void pollBatchStatus();
+          }
+        },
+        () => {
+          fallbackToPoll();
+        },
+        () => {
+          fallbackToPoll();
+        }
+      );
+    } catch (_e) {
+      fallbackToPoll();
+    }
+  });
+}
+
 async function startPreviewFlow() {
   if (previewBusy || batchRunning) {
     return;
   }
+  if (selectionState.targets.size === 0 && selectionState.apps.size === 0) {
+    return;
+  }
+  stopPreviewWatch();
+  const prevCandidates = lastCandidates.slice();
   previewBusy = true;
-  renderSelectionBar();
-  renderScanTable();
+  currentStep = 2;
+  lastCandidates = [];
+  previewErrors = [];
+  previewFetchedAt = null;
+  previewDigest = null;
+  setActivityDigest("preview", null, T.previewRunning);
+  renderScanView({ focusStep: true });
+
   try {
-    if (lastCandidates.length > 0) {
-      await cancelPendingCandidates(lastCandidates);
+    if (prevCandidates.length > 0) {
+      await cancelPendingCandidates(prevCandidates);
     }
-    lastCandidates = await createSelectionPreviews();
-    currentStep = 2;
+    if (document.getElementById("app-view").hidden) {
+      return;
+    }
+    const result = await createSelectionPreviews();
+    if (!result || document.getElementById("app-view").hidden) {
+      return;
+    }
+    lastCandidates = result.candidates;
+    previewErrors = result.errors;
+    previewFetchedAt = new Date().toLocaleString();
+    setActivityIdle(Date.now());
+  } catch (e) {
+    if (document.getElementById("app-view").hidden) {
+      return;
+    }
+    previewErrors = [{ label: T.step2, error: errorText(e) }];
+    setActivityIdle(Date.now());
   } finally {
     previewBusy = false;
   }
-  renderScanView({ focusStep: currentStep === 2 });
+  if (!document.getElementById("app-view").hidden) {
+    renderScanView({ focusStep: currentStep === 2 });
+  }
+}
+
+async function createSelectionPreviews() {
+  batchOutcome = [];
+  const items = [];
+  for (const name of selectionState.targets) {
+    items.push({ target: name });
+  }
+  for (const app of selectionState.apps) {
+    items.push({ target: "hints", sub: app });
+  }
+  if (items.length === 0) {
+    return { candidates: [], errors: [] };
+  }
+  const created = await req("POST", "/api/batches", { items });
+  if (document.getElementById("app-view").hidden) {
+    return null;
+  }
+  const batchId = created && created.batch_id;
+  const batch = await watchBatchUntilDone(batchId);
+  if (!batch) {
+    return null;
+  }
+  const candidates = [];
+  const errors = [];
+  const results = Array.isArray(batch.results) ? batch.results : [];
+  for (const r of results) {
+    const label = r.sub || r.target || "";
+    if (r.job_id !== null && r.job_id !== undefined && r.preview) {
+      candidates.push({
+        jobId: r.job_id,
+        target: r.target,
+        sub: r.sub || null,
+        label,
+        preview: r.preview,
+      });
+    } else if (r.error) {
+      errors.push({ label, error: String(r.error) });
+    }
+  }
+  if (batch.state === "error" && candidates.length === 0 && errors.length === 0) {
+    errors.push({ label: T.step2, error: T.previewBatchFailed });
+  }
+  return { candidates, errors };
+}
+
+function extractFreedBytes(data) {
+  if (data && typeof data === "object" && typeof data.freed_bytes === "number") {
+    return data.freed_bytes;
+  }
+  const raw = String(data || "").trim();
+  if (!raw) {
+    return null;
+  }
+  if (raw.startsWith("{")) {
+    try {
+      const obj = JSON.parse(raw);
+      if (obj && typeof obj.freed_bytes === "number") {
+        return obj.freed_bytes;
+      }
+    } catch (_e) {
+      // Fall through to text check.
+    }
+  }
+  const parts = raw.split(/\s+/);
+  const idx = parts.indexOf("freed_bytes");
+  if (idx >= 0 && idx + 1 < parts.length) {
+    const num = Number(parts[idx + 1]);
+    if (Number.isFinite(num)) {
+      return num;
+    }
+  }
+  return null;
 }
 
 function formatJobLiveText(kind, data) {
+  if (kind === "digest") {
+    const parsed = parseDigest(data);
+    if (parsed && parsed.summary) {
+      return parsed.summary;
+    }
+    return jobStatusLabel("running");
+  }
+  if (kind === "started") {
+    return jobStatusLabel("running");
+  }
   const label = jobStatusLabel(kind);
-  const detail = String(data || "").trim().slice(0, 500);
-  return detail ? label + ": " + detail : label;
+  if (kind === "done" || kind === "preview") {
+    const freed = extractFreedBytes(data);
+    if (freed !== null) {
+      return label + " (" + formatBytes(freed) + ")";
+    }
+    return label;
+  }
+  const detail = String(data || "").trim().slice(0, 200);
+  if (detail && !detail.startsWith("{")) {
+    return label + ": " + detail;
+  }
+  return label;
 }
 
 function watchJobUntilDone(jobId, onFrame) {
@@ -791,6 +1447,16 @@ function watchJobUntilDone(jobId, onFrame) {
       resolve(outcome);
     };
     activeJobSettle = () => finish("error");
+
+    const schedulePoll = () => {
+      if (settled || jobPollTimer) {
+        return;
+      }
+      jobPollTimer = window.setTimeout(() => {
+        jobPollTimer = null;
+        void checkJobStatus();
+      }, 1000);
+    };
 
     const checkJobStatus = async () => {
       if (settled) {
@@ -817,7 +1483,15 @@ function watchJobUntilDone(jobId, onFrame) {
           finish("error");
           return;
         }
-        if (st) {
+        if (st === "running" && job.latest_digest) {
+          const parsed = parseDigest(job.latest_digest);
+          if (parsed) {
+            setActivityDigest("clean", parsed);
+            onFrame(parsed.summary || jobStatusLabel(st));
+          } else {
+            onFrame(jobStatusLabel(st));
+          }
+        } else if (st) {
           onFrame(jobStatusLabel(st));
         }
         schedulePoll();
@@ -830,14 +1504,19 @@ function watchJobUntilDone(jobId, onFrame) {
       }
     };
 
-    const schedulePoll = () => {
-      if (settled || jobPollTimer) {
+    const fallbackToPoll = () => {
+      if (settled) {
         return;
       }
-      jobPollTimer = window.setTimeout(() => {
-        jobPollTimer = null;
-        void checkJobStatus();
-      }, 1500);
+      if (eventCtrl) {
+        try {
+          eventCtrl.abort();
+        } catch (_e) {
+          // Ignore abort failures.
+        }
+        eventCtrl = null;
+      }
+      void checkJobStatus();
     };
 
     try {
@@ -845,6 +1524,16 @@ function watchJobUntilDone(jobId, onFrame) {
         jobId,
         (kind, data) => {
           if (settled) {
+            return;
+          }
+          if (kind === "digest") {
+            const parsed = parseDigest(data);
+            if (parsed) {
+              setActivityDigest("clean", parsed);
+              onFrame(parsed.summary || jobStatusLabel("running"));
+            } else {
+              onFrame(jobStatusLabel("running"));
+            }
             return;
           }
           onFrame(formatJobLiveText(kind, data));
@@ -855,63 +1544,16 @@ function watchJobUntilDone(jobId, onFrame) {
           }
         },
         () => {
-          if (!settled) {
-            void checkJobStatus();
-          }
+          fallbackToPoll();
         },
         () => {
-          if (!settled) {
-            void checkJobStatus();
-          }
+          fallbackToPoll();
         }
       );
     } catch (_e) {
-      void checkJobStatus();
-      return;
+      fallbackToPoll();
     }
-
-    schedulePoll();
   });
-}
-
-async function createSelectionPreviews() {
-  const created = [];
-  previewErrors = [];
-  batchOutcome = [];
-  for (const name of selectionState.targets) {
-    try {
-      const r = await req("POST", "/api/jobs", { target: name, dry_run: true });
-      created.push({
-        jobId: r.job_id,
-        target: name,
-        sub: null,
-        label: name,
-        preview: r.preview || {},
-      });
-    } catch (e) {
-      previewErrors.push({ label: name, error: errorText(e) });
-    }
-  }
-  for (const app of selectionState.apps) {
-    try {
-      const r = await req("POST", "/api/jobs", {
-        target: "hints",
-        sub: app,
-        dry_run: true,
-      });
-      created.push({
-        jobId: r.job_id,
-        target: "hints",
-        sub: app,
-        label: app,
-        preview: r.preview || {},
-      });
-    } catch (e) {
-      previewErrors.push({ label: app, error: errorText(e) });
-    }
-  }
-  previewFetchedAt = new Date().toLocaleString();
-  return created;
 }
 
 function batchSummaryLines(candidates) {
@@ -945,12 +1587,64 @@ function renderStep2Card() {
   headerRow.appendChild(el("h3", T.candidatesTitle));
   const backBtn = el("button", T.backToStep1);
   backBtn.setAttribute("type", "button");
+  backBtn.disabled = previewBusy || batchRunning;
   backBtn.addEventListener("click", () => {
+    if (previewBusy || batchRunning) {
+      return;
+    }
     currentStep = 1;
     renderScanView();
   });
   headerRow.appendChild(backBtn);
   card.appendChild(headerRow);
+
+  if (previewBusy) {
+    const box = el("div", null, "step-progress");
+    box.setAttribute("id", "preview-progress-box");
+    box.setAttribute("role", "status");
+    box.appendChild(el("p", T.previewRunning));
+
+    const summaryText =
+      previewDigest && previewDigest.summary ? previewDigest.summary : T.previewRunning;
+    const sumEl = el("p", summaryText, "muted");
+    sumEl.setAttribute("id", "preview-progress-summary");
+    box.appendChild(sumEl);
+
+    const progEl = document.createElement("progress");
+    progEl.setAttribute("class", "activity-progress");
+    progEl.setAttribute("id", "preview-progress-bar");
+    if (previewDigest && previewDigest.total > 0) {
+      progEl.hidden = false;
+      progEl.setAttribute("max", String(previewDigest.total));
+      progEl.setAttribute(
+        "value",
+        String(Math.min(previewDigest.completed, previewDigest.total))
+      );
+    } else {
+      progEl.hidden = true;
+    }
+    box.appendChild(progEl);
+
+    const metaParts = [];
+    if (previewDigest) {
+      if (previewDigest.total > 0) {
+        metaParts.push(
+          String(previewDigest.completed) + "/" + String(previewDigest.total)
+        );
+      }
+      metaParts.push(
+        T.activityElapsedPrefix +
+          String(previewDigest.elapsed_secs) +
+          T.activityElapsedSuffix
+      );
+    }
+    const metaEl = el("p", metaParts.join(" ・ "), "muted");
+    metaEl.setAttribute("id", "preview-progress-meta");
+    box.appendChild(metaEl);
+
+    card.appendChild(box);
+    return;
+  }
 
   if (previewFetchedAt) {
     card.appendChild(el("p", T.previewAt + ": " + previewFetchedAt, "muted"));
@@ -1049,6 +1743,7 @@ async function startBatchExecution() {
   batchRunning = true;
   batchOutcome = [];
   currentStep = 3;
+  setActivityDigest("clean", null, T.jobRunning);
 
   const step3 = document.getElementById("scan-step-3");
   clearNode(step3);
@@ -1089,9 +1784,10 @@ async function startBatchExecution() {
   try {
     await req("POST", "/api/views/scan/refresh");
     scanRefreshPending = true;
-    ensureScanPolling();
+    latestScanDigest = null;
+    ensureScanWatch();
   } catch (_e) {
-    // Best effort scan refresh.
+    setActivityIdle(Date.now());
   }
   renderScanView({ focusStep: true });
   renderHistory();
@@ -1130,6 +1826,7 @@ async function runBatchConfirm(candidates, statusBox) {
   for (const cand of candidates) {
     const line = el("p", cand.label + " ...");
     statusBox.appendChild(line);
+    setActivityDigest("clean", null, cand.label + " — " + T.jobRunning);
     try {
       await req("POST", "/api/jobs/" + encodeURIComponent(cand.jobId) + "/confirm");
       const kind = await watchJobUntilDone(cand.jobId, (frame) => {

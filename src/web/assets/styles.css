@@ -128,6 +128,102 @@ body {
   font-size: 0.85rem;
 }
 
+.activity-bar {
+  margin: 12px 16px 0;
+  padding: 10px 14px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.activity-bar.activity-active {
+  border-color: var(--accent);
+}
+
+.activity-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.activity-summary {
+  font-size: 0.92rem;
+  font-weight: 500;
+}
+
+.activity-age {
+  color: var(--muted);
+  font-size: 0.82rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.activity-progress {
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: #10141a;
+  appearance: none;
+  overflow: hidden;
+}
+
+.activity-progress::-webkit-progress-bar {
+  background: #10141a;
+  border-radius: 999px;
+}
+
+.activity-progress::-webkit-progress-value {
+  background: var(--accent);
+  border-radius: 999px;
+}
+
+.activity-progress::-moz-progress-bar {
+  background: var(--accent);
+  border-radius: 999px;
+}
+
+.activity-progress-fill {
+  height: 100%;
+  background: var(--accent);
+  border-radius: 999px;
+}
+
+.activity-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  color: var(--muted);
+  font-size: 0.82rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.activity-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.activity-chip {
+  display: inline-block;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: #171c23;
+  border: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 0.78rem;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .tabs {
   display: flex;
   flex-wrap: wrap;
@@ -250,13 +346,24 @@ main {
   max-width: 360px;
 }
 
-.scan-notice {
+.scan-notice,
+.step-progress {
   padding: 12px 14px;
   border: 1px solid var(--info);
   border-radius: var(--radius);
   background: #132234;
   color: var(--info);
   margin: 12px 0;
+}
+
+.step-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.step-progress p {
+  margin: 0;
 }
 
 table {
