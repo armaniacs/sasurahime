@@ -251,6 +251,7 @@ async function renderScan() {
     renderAnalysis(root, data);
     renderSelectionBar(root);
     renderCandidatesCard(root);
+    renderBatchOutcome(root);
     renderExports(root);
     renderJobs(root);
     renderPolicyPreview(root);
@@ -397,6 +398,11 @@ function renderSelectionBar(root) {
 let lastCandidates = [];
 // プレビュー作成に失敗した候補のエラー行。候補カードの中に表示する (設計 §58)。
 let previewErrors = [];
+// プレビュー取得時刻。プレビュー実行ごとに 1 度だけ刻印する (設計 §37:
+// 再描画のたびに時刻が進むと鮮度の目安にならないため)。
+let previewFetchedAt = null;
+// 前回バッチ確認の結果行。renderScan の再描画でも消えないようモジュールに持つ (設計 §57)。
+let batchOutcome = [];
 
 function watchJobUntilDone(jobId, onFrame) {
   return new Promise((resolve) => {
@@ -432,6 +438,7 @@ async function createSelectionPreviews(_root) {
   // 失敗行は root に直接出さず previewErrors に積み、候補カードの中に表示する
   // (設計 §58: renderScan の再描画で消えないようにするため)。
   previewErrors = [];
+  batchOutcome = [];
   for (const name of selectionState.targets) {
     try {
       const r = await req("POST", "/api/jobs", { target: name, dry_run: true });
@@ -448,6 +455,7 @@ async function createSelectionPreviews(_root) {
       previewErrors.push({ label: app, error: errorText(e) });
     }
   }
+  previewFetchedAt = new Date().toLocaleString();
   return created;
 }
 
@@ -472,14 +480,21 @@ function batchSummaryLines(candidates) {
 }
 
 function renderCandidatesCard(root) {
-  if (lastCandidates.length === 0) {
+  if (lastCandidates.length === 0 && previewErrors.length === 0) {
     return;
   }
   const card = el("div", null, "card");
   card.appendChild(el("h3", T.candidatesTitle));
-  card.appendChild(el("p", T.previewAt + ": " + new Date().toLocaleString(), "muted"));
+  if (previewFetchedAt) {
+    card.appendChild(el("p", T.previewAt + ": " + previewFetchedAt, "muted"));
+  }
   for (const err of previewErrors) {
     card.appendChild(el("p", err.label + " — " + err.error, "error"));
+  }
+  if (lastCandidates.length === 0) {
+    // すべてのプレビュー取得に失敗: エラー行だけを候補カードに見せる (設計 §58)。
+    root.appendChild(card);
+    return;
   }
   const total = lastCandidates.reduce(
     (sum, c) => sum + (typeof c.preview.freed_bytes === "number" ? c.preview.freed_bytes : 0),
@@ -491,9 +506,15 @@ function renderCandidatesCard(root) {
   }
   const ul = document.createElement("ul");
   for (const c of lastCandidates) {
-    const freed = typeof c.preview.freed_bytes === "number" ? formatBytes(c.preview.freed_bytes) : "-";
+    const parts = [];
+    if (typeof c.preview.freed_bytes === "number") {
+      parts.push(T.freed + ": " + formatBytes(c.preview.freed_bytes));
+    }
+    if (typeof c.preview.skipped === "number") {
+      parts.push(T.jobSkipped + ": " + String(c.preview.skipped));
+    }
     const label = c.sub ? c.target + " / " + c.label : c.target;
-    ul.appendChild(el("li", label + " — " + T.freed + ": " + freed));
+    ul.appendChild(el("li", parts.length > 0 ? label + " — " + parts.join(" / ") : label));
   }
   card.appendChild(ul);
   const confirmBtn = el("button", T.batchConfirm, "primary");
@@ -508,7 +529,22 @@ function renderCandidatesCard(root) {
     for (const c of rest) {
       statusBox.appendChild(el("p", c.label + " — " + T.batchNotRun, "muted"));
     }
+    // 結果行はこの後の renderScan で壊れるため batchOutcome に写し、
+    // 再描画後も「成功 / 失敗 / 未実行」の一覧を表示し続ける (設計 §57)。
+    const outcome = [];
+    for (const c of result.ran) {
+      outcome.push(c.label + " — " + T.batchDone);
+    }
+    if (result.stoppedAt) {
+      outcome.push(result.stoppedAt.label + " — " + T.batchFailed);
+    }
+    for (const c of rest) {
+      outcome.push(c.label + " — " + T.batchNotRun);
+    }
+    batchOutcome = outcome;
     lastCandidates = [];
+    previewFetchedAt = null;
+    previewErrors = [];
     try {
       await req("POST", "/api/views/scan/refresh");
     } catch (_e) {
@@ -518,6 +554,22 @@ function renderCandidatesCard(root) {
   });
   card.appendChild(confirmBtn);
   card.appendChild(statusBox);
+  root.appendChild(card);
+}
+
+// バッチ確認の結果 (成功 / 失敗 / 未実行)。refresh 後の再描画でも消えないよう
+// モジュール状態から描く (設計 §57)。次のプレビュー作成でクリアされる。
+function renderBatchOutcome(root) {
+  if (batchOutcome.length === 0) {
+    return;
+  }
+  const card = el("div", null, "card");
+  card.appendChild(el("h3", T.jobResult));
+  const ul = document.createElement("ul");
+  for (const line of batchOutcome) {
+    ul.appendChild(el("li", line));
+  }
+  card.appendChild(ul);
   root.appendChild(card);
 }
 
