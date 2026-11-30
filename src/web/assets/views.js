@@ -219,7 +219,7 @@ async function renderScan() {
         const cbTd = tdCheckbox(
           selectionState.targets.has(t.name),
           !selectable,
-          selectable ? null : T.notSelectable + statusLabel(t.status) + ")",
+          selectable ? null : frozenMode ? T.frozen : T.notSelectable + statusLabel(t.status) + ")",
           (checked) => onTargetChecked(t.name, checked)
         );
         return [
@@ -383,7 +383,7 @@ function renderSelectionBar(root) {
     const targets = Array.isArray(data.targets) ? data.targets : [];
     selectionState = { targets: new Set(), apps: new Set() };
     for (const t of targets) {
-      if (targetSelectable(t)) {
+      if (targetSelectable(t) && !frozenMode) {
         selectionState.targets.add(t.name);
       }
     }
