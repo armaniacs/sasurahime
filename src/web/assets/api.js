@@ -102,7 +102,7 @@ export async function reqBlob(path) {
 
 // Open the SSE endpoint with the token header and dispatch frames.
 // Uses fetch streaming so the custom header can be sent.
-export function subscribeEvents(jobId, onFrame, onFailure) {
+export function subscribeEvents(jobId, onFrame, onFailure, onEnd) {
   const ctrl = new AbortController();
   const path = "/api/jobs/" + encodeURIComponent(jobId) + "/events";
   const headers = { Accept: "text/event-stream" };
@@ -124,16 +124,26 @@ export function subscribeEvents(jobId, onFrame, onFailure) {
       const decoder = new TextDecoder();
       let buf = "";
       let kind = "";
-      const dispatch = () => {
-        if (kind) {
-          onFrame(kind, buf);
-        }
-        kind = "";
-        buf = "";
+      const emitFrame = (frame) => {
+        parseFrame(frame, (k, d) => {
+          if (k === "event") {
+            kind = d.trim();
+          } else if (k === "data") {
+            onFrame(kind || "message", d);
+            kind = "";
+          }
+        });
       };
       for (;;) {
         const part = await reader.read();
         if (part.done) {
+          buf += decoder.decode();
+          if (buf.trim().length > 0) {
+            emitFrame(buf);
+          }
+          if (typeof onEnd === "function") {
+            onEnd();
+          }
           break;
         }
         buf += decoder.decode(part.value, { stream: true });
@@ -141,15 +151,7 @@ export function subscribeEvents(jobId, onFrame, onFailure) {
         while (idx >= 0) {
           const frame = buf.slice(0, idx);
           buf = buf.slice(idx + 2);
-          parseFrame(frame, (k, d) => {
-            if (k === "event") {
-              kind = d.trim();
-            } else if (k === "data") {
-              onFrame(kind || "message", d);
-              kind = "";
-            }
-          });
-          void dispatch;
+          emitFrame(frame);
           idx = buf.indexOf("\n\n");
         }
       }

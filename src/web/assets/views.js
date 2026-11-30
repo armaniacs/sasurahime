@@ -16,6 +16,7 @@ import {
 let scanPollTimer = null;
 let jobPollTimer = null;
 let eventCtrl = null;
+let activeJobSettle = null;
 let frozenMode = false;
 
 let lastScanData = null;
@@ -29,6 +30,7 @@ let expandedHints = false;
 let lastCandidates = [];
 let previewErrors = [];
 let previewFetchedAt = null;
+let previewBusy = false;
 let batchOutcome = [];
 let batchRunning = false;
 
@@ -286,7 +288,12 @@ function ensureScanPolling() {
       updateScanToolbarState();
       scanPollTimer = window.setTimeout(attempt, 1500);
     } catch (e) {
+      scanRefreshPending = false;
+      updateScanToolbarState();
       renderScanSummaryAndStatus(errorText(e));
+      if (!e || (e.code !== "unauthorized" && e.code !== "invalid_code")) {
+        scanPollTimer = window.setTimeout(attempt, 3000);
+      }
     }
   };
   scanPollTimer = window.setTimeout(attempt, 1500);
@@ -330,6 +337,7 @@ function buildScanToolbar() {
   refreshBtn.setAttribute("type", "button");
   refreshBtn.setAttribute("id", "scan-refresh-btn");
   refreshBtn.addEventListener("click", async () => {
+    stopScanPoll();
     scanRefreshPending = true;
     updateScanToolbarState();
     renderScanSummaryAndStatus();
@@ -392,8 +400,7 @@ function updateScanToolbarState() {
   const allBtn = document.getElementById("scan-filter-all");
   const pruneBtn = document.getElementById("scan-filter-pruneable");
   if (refreshBtn) {
-    const busy = scanRefreshPending || Boolean(lastScanData && lastScanData.stale);
-    refreshBtn.disabled = busy;
+    refreshBtn.disabled = scanRefreshPending;
   }
   if (allBtn && pruneBtn) {
     if (scanFilter.onlyPruneable) {
@@ -497,7 +504,7 @@ function renderScanSummaryAndStatus(errMsg) {
     const notice = el("div", T.initialScanning, "scan-notice");
     notice.setAttribute("role", "status");
     host.appendChild(notice);
-  } else if (data.stale || scanRefreshPending) {
+  } else if (scanRefreshPending) {
     const notice = el("div", T.refreshing, "scan-notice");
     notice.setAttribute("role", "status");
     host.appendChild(notice);
@@ -518,7 +525,7 @@ function renderWizardBar() {
     hasCandidates: lastCandidates.length > 0 || previewErrors.length > 0,
     hasOutcome: batchOutcome.length > 0 || batchRunning,
     onSelectStep: (step) => {
-      if (batchRunning) {
+      if (batchRunning || previewBusy) {
         return;
       }
       currentStep = step;
@@ -563,7 +570,7 @@ function renderScanTable() {
       : T.notSelectable + scanStatusLabel(t.status) + ")";
     const cbTd = tdCheckbox(
       selectionState.targets.has(t.name),
-      !selectable,
+      !selectable || previewBusy || batchRunning,
       selectable ? null : disabledReason,
       (checked) => onTargetChecked(t.name, checked)
     );
@@ -571,12 +578,14 @@ function renderScanTable() {
     const actionTd = document.createElement("td");
     const quickBtn = el("button", T.quickPreview, "btn-sm");
     quickBtn.setAttribute("type", "button");
-    quickBtn.disabled = !selectable;
+    quickBtn.disabled = !selectable || previewBusy || batchRunning;
     if (!selectable) {
       quickBtn.setAttribute("title", disabledReason);
     }
     quickBtn.addEventListener("click", async () => {
-      quickBtn.disabled = true;
+      if (previewBusy || batchRunning) {
+        return;
+      }
       selectionState = { targets: new Set([t.name]), apps: new Set() };
       await startPreviewFlow();
     });
@@ -692,8 +701,8 @@ function renderSelectionBar() {
   if (count > 0 && !frozenMode) {
     const previewBtn = el("button", T.previewSelected, "primary");
     previewBtn.setAttribute("type", "button");
+    previewBtn.disabled = previewBusy || batchRunning;
     previewBtn.addEventListener("click", async () => {
-      previewBtn.disabled = true;
       await startPreviewFlow();
     });
     row.appendChild(previewBtn);
@@ -701,7 +710,7 @@ function renderSelectionBar() {
 
   const allBtn = el("button", T.selectAll);
   allBtn.setAttribute("type", "button");
-  allBtn.disabled = frozenMode;
+  allBtn.disabled = frozenMode || previewBusy || batchRunning;
   allBtn.addEventListener("click", () => {
     const data = lastScanData || {};
     const targets = Array.isArray(data.targets) ? data.targets : [];
@@ -718,7 +727,7 @@ function renderSelectionBar() {
 
   const clearBtn = el("button", T.clearAll);
   clearBtn.setAttribute("type", "button");
-  clearBtn.disabled = count === 0;
+  clearBtn.disabled = count === 0 || previewBusy || batchRunning;
   clearBtn.addEventListener("click", () => {
     selectionState = { targets: new Set(), apps: new Set() };
     renderSelectionBar();
@@ -745,39 +754,123 @@ async function cancelPendingCandidates(candidates) {
 }
 
 async function startPreviewFlow() {
-  if (lastCandidates.length > 0) {
-    await cancelPendingCandidates(lastCandidates);
+  if (previewBusy || batchRunning) {
+    return;
   }
-  lastCandidates = await createSelectionPreviews();
-  currentStep = 2;
-  renderScanView({ focusStep: true });
+  previewBusy = true;
+  renderSelectionBar();
+  renderScanTable();
+  try {
+    if (lastCandidates.length > 0) {
+      await cancelPendingCandidates(lastCandidates);
+    }
+    lastCandidates = await createSelectionPreviews();
+    currentStep = 2;
+  } finally {
+    previewBusy = false;
+  }
+  renderScanView({ focusStep: currentStep === 2 });
+}
+
+function formatJobLiveText(kind, data) {
+  const label = jobStatusLabel(kind);
+  const detail = String(data || "").trim().slice(0, 500);
+  return detail ? label + ": " + detail : label;
 }
 
 function watchJobUntilDone(jobId, onFrame) {
   return new Promise((resolve) => {
-    let ctrl;
+    let settled = false;
+    const finish = (outcome) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      activeJobSettle = null;
+      stopJobWatch();
+      resolve(outcome);
+    };
+    activeJobSettle = () => finish("error");
+
+    const checkJobStatus = async () => {
+      if (settled) {
+        return;
+      }
+      try {
+        const resp = await req("GET", "/api/jobs/" + encodeURIComponent(jobId));
+        if (settled) {
+          return;
+        }
+        const job = resp && resp.job ? resp.job : {};
+        const st = String(job.state || "");
+        if (st === "done") {
+          const freedText =
+            typeof job.freed_bytes === "number"
+              ? " (" + formatBytes(job.freed_bytes) + ")"
+              : "";
+          onFrame(jobStatusLabel("done") + freedText);
+          finish("done");
+          return;
+        }
+        if (st === "cancelled" || st === "failed" || st === "error") {
+          onFrame(jobStatusLabel(st));
+          finish("error");
+          return;
+        }
+        if (st) {
+          onFrame(jobStatusLabel(st));
+        }
+        schedulePoll();
+      } catch (_e) {
+        if (settled) {
+          return;
+        }
+        onFrame(T.requestFailed);
+        finish("error");
+      }
+    };
+
+    const schedulePoll = () => {
+      if (settled || jobPollTimer) {
+        return;
+      }
+      jobPollTimer = window.setTimeout(() => {
+        jobPollTimer = null;
+        void checkJobStatus();
+      }, 1500);
+    };
+
     try {
-      ctrl = subscribeEvents(
+      eventCtrl = subscribeEvents(
         jobId,
         (kind, data) => {
-          onFrame(String(kind) + ": " + String(data).slice(0, 500));
-          if (kind === "done" || kind === "error") {
-            try {
-              ctrl.abort();
-            } catch (_e) {
-              // Ignore abort failures.
-            }
-            resolve(kind);
+          if (settled) {
+            return;
+          }
+          onFrame(formatJobLiveText(kind, data));
+          if (kind === "done") {
+            finish("done");
+          } else if (kind === "error") {
+            finish("error");
           }
         },
         () => {
-          onFrame(T.requestFailed);
-          resolve("error");
+          if (!settled) {
+            void checkJobStatus();
+          }
+        },
+        () => {
+          if (!settled) {
+            void checkJobStatus();
+          }
         }
       );
     } catch (_e) {
-      resolve("error");
+      void checkJobStatus();
+      return;
     }
+
+    schedulePoll();
   });
 }
 
@@ -950,7 +1043,7 @@ function renderStep2Card() {
 
 async function startBatchExecution() {
   const candidates = lastCandidates.slice();
-  if (candidates.length === 0) {
+  if (candidates.length === 0 || batchRunning) {
     return;
   }
   batchRunning = true;
@@ -958,34 +1051,40 @@ async function startBatchExecution() {
   currentStep = 3;
 
   const step3 = document.getElementById("scan-step-3");
-  renderScanView({ focusStep: true });
   clearNode(step3);
   step3.appendChild(el("h3", T.jobResult));
   step3.appendChild(el("p", T.jobRunning, "muted"));
   const statusBox = el("div", null);
   step3.appendChild(statusBox);
-  focusStepCard(step3);
+  renderScanView({ focusStep: true });
 
-  const result = await runBatchConfirm(candidates, statusBox);
-  const rest = candidates.filter(
-    (c) => !result.ran.includes(c) && c !== result.stoppedAt
-  );
-  const outcome = [];
-  for (const c of result.ran) {
-    outcome.push(c.label + " — " + T.batchDone);
+  try {
+    const result = await runBatchConfirm(candidates, statusBox);
+    const rest = candidates.filter(
+      (c) => !result.ran.includes(c) && c !== result.stoppedAt
+    );
+    const outcome = [];
+    for (const c of result.ran) {
+      outcome.push(c.label + " — " + T.batchDone);
+    }
+    if (result.stoppedAt) {
+      outcome.push(result.stoppedAt.label + " — " + T.batchFailed);
+    }
+    for (const c of rest) {
+      outcome.push(c.label + " — " + T.batchNotRun);
+    }
+    batchOutcome = outcome;
+    lastCandidates = [];
+    previewFetchedAt = null;
+    previewErrors = [];
+    selectionState = { targets: new Set(), apps: new Set() };
+  } finally {
+    batchRunning = false;
   }
-  if (result.stoppedAt) {
-    outcome.push(result.stoppedAt.label + " — " + T.batchFailed);
+
+  if (document.getElementById("app-view").hidden) {
+    return;
   }
-  for (const c of rest) {
-    outcome.push(c.label + " — " + T.batchNotRun);
-  }
-  batchOutcome = outcome;
-  lastCandidates = [];
-  previewFetchedAt = null;
-  previewErrors = [];
-  selectionState = { targets: new Set(), apps: new Set() };
-  batchRunning = false;
 
   try {
     await req("POST", "/api/views/scan/refresh");
@@ -1062,6 +1161,11 @@ function stopJobWatch() {
       // Ignore abort failures.
     }
     eventCtrl = null;
+  }
+  if (activeJobSettle) {
+    const settle = activeJobSettle;
+    activeJobSettle = null;
+    settle();
   }
 }
 
@@ -1553,5 +1657,3 @@ function renderConfigForm(root, data) {
     }
   });
 }
-
-void jobStatusLabel;
