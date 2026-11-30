@@ -1,14 +1,38 @@
-// Tab views and job/policy/config forms. DOM APIs only.
+// Tab views, 3-step guided scan flow, config+policy, and shutdown UI. DOM APIs only.
 import { req, reqBlob, subscribeEvents, clearNode, formatBytes } from "./api.js";
 import { renderTimeseries } from "./charts.js";
 import { T } from "./i18n.js";
+import {
+  scanStatusLabel,
+  scanStatusClass,
+  jobStatusLabel,
+  riskLabel,
+  riskClass,
+  filterScanTargets,
+  buildWizardBar,
+  focusStepCard,
+} from "./flow.js";
 
-let gateSubmitHandler = null;
-let pollTimer = null;
+let scanPollTimer = null;
+let jobPollTimer = null;
 let eventCtrl = null;
+let frozenMode = false;
+
+let lastScanData = null;
+let lastDoctorData = null;
+let scanRefreshPending = false;
+let currentStep = 1;
+let scanFilter = { onlyPruneable: false, query: "" };
+let selectionState = { targets: new Set(), apps: new Set() };
+let expandedHints = false;
+
+let lastCandidates = [];
+let previewErrors = [];
+let previewFetchedAt = null;
+let batchOutcome = [];
+let batchRunning = false;
 
 export function bindGate(handler) {
-  gateSubmitHandler = handler;
   const btn = document.getElementById("gate-submit");
   const input = document.getElementById("gate-code");
   btn.addEventListener("click", async () => {
@@ -28,11 +52,47 @@ export function bindGate(handler) {
   });
 }
 
+export function bindShutdown(handler) {
+  const btn = document.getElementById("shutdown-btn");
+  const bar = document.getElementById("shutdown-confirm");
+  const confirmBtn = document.getElementById("shutdown-confirm-btn");
+  const cancelBtn = document.getElementById("shutdown-cancel-btn");
+  const errBox = document.getElementById("shutdown-error");
+
+  btn.addEventListener("click", () => {
+    clearNode(errBox);
+    bar.classList.remove("banner-hidden");
+    cancelBtn.focus();
+  });
+
+  cancelBtn.addEventListener("click", () => {
+    clearNode(errBox);
+    bar.classList.add("banner-hidden");
+    btn.focus();
+  });
+
+  confirmBtn.addEventListener("click", async () => {
+    clearNode(errBox);
+    confirmBtn.disabled = true;
+    cancelBtn.disabled = true;
+    try {
+      await handler();
+    } catch (e) {
+      errBox.textContent = errorText(e);
+      confirmBtn.disabled = false;
+      cancelBtn.disabled = false;
+    }
+  });
+}
+
 export function showGate(message) {
-  const gate = document.getElementById("gate-view");
-  const app = document.getElementById("app-view");
-  gate.hidden = false;
-  app.hidden = true;
+  stopScanPoll();
+  stopJobWatch();
+  document.getElementById("gate-view").hidden = false;
+  document.getElementById("app-view").hidden = true;
+  document.getElementById("shutdown-view").hidden = true;
+  document.getElementById("shutdown-btn").hidden = true;
+  document.getElementById("shutdown-confirm").classList.add("banner-hidden");
   if (message) {
     document.getElementById("gate-message").textContent = message;
   }
@@ -41,11 +101,23 @@ export function showGate(message) {
 export function showApp() {
   document.getElementById("gate-view").hidden = true;
   document.getElementById("app-view").hidden = false;
+  document.getElementById("shutdown-view").hidden = true;
+  document.getElementById("shutdown-btn").hidden = false;
+  document.getElementById("shutdown-confirm").classList.add("banner-hidden");
+}
+
+export function showShutdownDone() {
+  stopScanPoll();
+  stopJobWatch();
+  document.getElementById("gate-view").hidden = true;
+  document.getElementById("app-view").hidden = true;
+  document.getElementById("shutdown-btn").hidden = true;
+  document.getElementById("shutdown-confirm").classList.add("banner-hidden");
+  document.getElementById("frozen-banner").classList.add("banner-hidden");
+  document.getElementById("shutdown-view").hidden = false;
 }
 
 export function setFrozen(frozen) {
-  // Also feeds the selection section's frozenMode (below): frozen rows must
-  // not offer checkboxes, matching the server-side 409 guard (二重ガード).
   frozenMode = Boolean(frozen);
   const banner = document.getElementById("frozen-banner");
   clearNode(banner);
@@ -81,7 +153,7 @@ export function initTabs() {
   selectTab("scan");
 }
 
-function selectTab(name) {
+export function selectTab(name) {
   const buttons = document.querySelectorAll(".tab-button");
   buttons.forEach((btn) => {
     btn.setAttribute("aria-selected", String(btn.getAttribute("data-tab") === name));
@@ -93,10 +165,9 @@ function selectTab(name) {
 }
 
 export async function loadAll() {
-  await renderScan();
+  await Promise.all([loadScan(), renderDoctor()]);
   await renderTargets();
   await renderHistory();
-  await renderDoctor();
   await renderExplore();
   await renderConfig();
 }
@@ -127,40 +198,16 @@ function errorText(err) {
   if (err.code === "unauthorized" || err.code === "invalid_code") {
     return T.unauthorized;
   }
-  if (err.code === "frozen") {
+  if (err.code === "frozen" || err.code === "frozen_mode") {
     return T.frozen;
   }
-  if (err.code === "version_conflict" || err.code === "conflict") {
+  if (err.code === "version_conflict" || err.code === "conflict" || err.code === "config_conflict") {
     return T.configConflict;
   }
   if (err.message) {
     return String(err.message);
   }
   return T.requestFailed;
-}
-
-function statusLabel(status) {
-  const map = T.statusLabels || {};
-  if (status === "ok") {
-    return map.ok || "ok";
-  }
-  if (status === "skipped") {
-    return map.skipped || "skipped";
-  }
-  if (status === "error") {
-    return map.error || "error";
-  }
-  return String(status);
-}
-
-function statusClass(status) {
-  if (status === "ok") {
-    return "status status-ok";
-  }
-  if (status === "error") {
-    return "status status-err";
-  }
-  return "status status-skip";
 }
 
 function buildTable(headers, rows) {
@@ -188,77 +235,369 @@ function tdText(text, cls) {
   return el("td", text, cls);
 }
 
-// ---------- scan tab ----------
+// ---------- scan tab (3-step guided flow) ----------
 
-async function renderScan() {
+export async function loadScan() {
   const root = document.getElementById("scan-root");
-  clearNode(root);
-  const loading = el("p", T.loading, "muted");
-  root.appendChild(loading);
+  if (!lastScanData) {
+    clearNode(root);
+    root.appendChild(el("p", T.loading, "muted"));
+  }
   try {
     const data = await req("GET", "/api/views/scan");
-    clearNode(root);
+    lastScanData = data;
+    scanRefreshPending = Boolean(data.stale);
     renderStaleBadge(Boolean(data.stale));
-    const targets = Array.isArray(data.targets) ? data.targets : [];
-    const total = el("p", null);
-    const strong = el("strong", T.totalReclaimable + ": " + formatBytes(data.total_reclaimable_bytes || 0));
-    total.appendChild(strong);
-    root.appendChild(total);
-    if (typeof data.computed_at_secs === "number" && data.computed_at_secs > 0) {
-      const at = new Date(data.computed_at_secs * 1000);
-      root.appendChild(el("p", T.computedAt + ": " + at.toLocaleString(), "muted"));
-    }
-    if (targets.length === 0) {
-      root.appendChild(el("p", T.scanEmpty, "muted"));
+    renderScanView();
+    if (data.stale) {
+      ensureScanPolling();
     } else {
-      const rows = targets.map((t) => {
-        const badge = el("span", statusLabel(t.status), statusClass(t.status));
-        const sc = document.createElement("td");
-        sc.appendChild(badge);
-        const selectable = targetSelectable(t) && !frozenMode;
-        const cbTd = tdCheckbox(
-          selectionState.targets.has(t.name),
-          !selectable,
-          selectable ? null : frozenMode ? T.frozen : T.notSelectable + statusLabel(t.status) + ")",
-          (checked) => onTargetChecked(t.name, checked)
-        );
-        return [
-          cbTd,
-          tdText(t.name),
-          tdText(formatBytes(t.size_bytes), "num"),
-          sc,
-          tdText(t.risk),
-        ];
-      });
-      root.appendChild(
-        buildTable([T.selectHeader, T.name, T.size, T.status, T.risk], rows)
-      );
+      stopScanPoll();
     }
-    const btn = el("button", T.refresh);
-    btn.setAttribute("type", "button");
-    btn.addEventListener("click", async () => {
-      btn.disabled = true;
-      try {
-        await req("POST", "/api/views/scan/refresh");
-        root.appendChild(el("p", T.refreshing, "muted"));
-        pollScanUntilFresh(root);
-      } catch (e) {
-        root.appendChild(el("p", errorText(e), "error"));
-        btn.disabled = false;
-      }
-    });
-    root.appendChild(btn);
-    renderAnalysis(root, data);
-    renderSelectionBar(root);
-    renderCandidatesCard(root);
-    renderBatchOutcome(root);
-    renderExports(root);
-    renderJobs(root);
-    renderPolicyPreview(root);
   } catch (e) {
     clearNode(root);
     showError(root, e);
   }
+}
+
+function stopScanPoll() {
+  if (scanPollTimer) {
+    window.clearTimeout(scanPollTimer);
+    scanPollTimer = null;
+  }
+}
+
+function ensureScanPolling() {
+  if (scanPollTimer) {
+    return;
+  }
+  const attempt = async () => {
+    scanPollTimer = null;
+    try {
+      const data = await req("GET", "/api/views/scan");
+      lastScanData = data;
+      scanRefreshPending = Boolean(data.stale);
+      renderStaleBadge(Boolean(data.stale));
+      if (!data.stale) {
+        renderScanView();
+        return;
+      }
+      renderScanSummaryAndStatus();
+      updateScanToolbarState();
+      scanPollTimer = window.setTimeout(attempt, 1500);
+    } catch (e) {
+      renderScanSummaryAndStatus(errorText(e));
+    }
+  };
+  scanPollTimer = window.setTimeout(attempt, 1500);
+}
+
+function ensureScanShell(root) {
+  if (document.getElementById("scan-step-1")) {
+    return;
+  }
+  clearNode(root);
+  root.appendChild(el("div", null)).setAttribute("id", "scan-doctor-banner");
+  root.appendChild(el("div", null)).setAttribute("id", "scan-summary");
+  root.appendChild(el("div", null)).setAttribute("id", "scan-wizard-host");
+
+  const step1 = el("div", null);
+  step1.setAttribute("id", "scan-step-1");
+  step1.appendChild(el("div", null)).setAttribute("id", "scan-selection-bar");
+  const toolbar = buildScanToolbar();
+  step1.appendChild(toolbar);
+  step1.appendChild(el("div", null)).setAttribute("id", "scan-table-wrap");
+  step1.appendChild(el("div", null)).setAttribute("id", "scan-analysis-wrap");
+  root.appendChild(step1);
+
+  const step2 = el("div", null, "card step-card");
+  step2.setAttribute("id", "scan-step-2");
+  step2.hidden = true;
+  root.appendChild(step2);
+
+  const step3 = el("div", null, "card step-card");
+  step3.setAttribute("id", "scan-step-3");
+  step3.hidden = true;
+  root.appendChild(step3);
+}
+
+function buildScanToolbar() {
+  const bar = el("div", null, "toolbar");
+  bar.setAttribute("id", "scan-toolbar");
+
+  const left = el("div", null, "row");
+  const refreshBtn = el("button", T.refresh);
+  refreshBtn.setAttribute("type", "button");
+  refreshBtn.setAttribute("id", "scan-refresh-btn");
+  refreshBtn.addEventListener("click", async () => {
+    scanRefreshPending = true;
+    updateScanToolbarState();
+    renderScanSummaryAndStatus();
+    try {
+      await req("POST", "/api/views/scan/refresh");
+      ensureScanPolling();
+    } catch (e) {
+      scanRefreshPending = false;
+      updateScanToolbarState();
+      renderScanSummaryAndStatus(errorText(e));
+    }
+  });
+  left.appendChild(refreshBtn);
+
+  const filterGroup = el("div", null, "filter-group");
+  filterGroup.setAttribute("role", "group");
+  filterGroup.setAttribute("aria-label", T.status);
+
+  const allBtn = el("button", T.filterAll);
+  allBtn.setAttribute("type", "button");
+  allBtn.setAttribute("id", "scan-filter-all");
+  allBtn.addEventListener("click", () => {
+    scanFilter.onlyPruneable = false;
+    updateScanToolbarState();
+    renderScanTable();
+  });
+
+  const pruneBtn = el("button", T.filterPruneableOnly);
+  pruneBtn.setAttribute("type", "button");
+  pruneBtn.setAttribute("id", "scan-filter-pruneable");
+  pruneBtn.addEventListener("click", () => {
+    scanFilter.onlyPruneable = true;
+    updateScanToolbarState();
+    renderScanTable();
+  });
+
+  filterGroup.appendChild(allBtn);
+  filterGroup.appendChild(pruneBtn);
+  left.appendChild(filterGroup);
+
+  const search = document.createElement("input");
+  search.setAttribute("type", "search");
+  search.setAttribute("id", "scan-keyword-input");
+  search.setAttribute("class", "search-input");
+  search.setAttribute("placeholder", T.filterSearchPlaceholder);
+  search.setAttribute("aria-label", T.filterSearchPlaceholder);
+  search.value = scanFilter.query;
+  search.addEventListener("input", () => {
+    scanFilter.query = search.value;
+    renderScanTable();
+  });
+
+  bar.appendChild(left);
+  bar.appendChild(search);
+  return bar;
+}
+
+function updateScanToolbarState() {
+  const refreshBtn = document.getElementById("scan-refresh-btn");
+  const allBtn = document.getElementById("scan-filter-all");
+  const pruneBtn = document.getElementById("scan-filter-pruneable");
+  if (refreshBtn) {
+    const busy = scanRefreshPending || Boolean(lastScanData && lastScanData.stale);
+    refreshBtn.disabled = busy;
+  }
+  if (allBtn && pruneBtn) {
+    if (scanFilter.onlyPruneable) {
+      allBtn.classList.remove("primary");
+      allBtn.setAttribute("aria-pressed", "false");
+      pruneBtn.classList.add("primary");
+      pruneBtn.setAttribute("aria-pressed", "true");
+    } else {
+      allBtn.classList.add("primary");
+      allBtn.setAttribute("aria-pressed", "true");
+      pruneBtn.classList.remove("primary");
+      pruneBtn.setAttribute("aria-pressed", "false");
+    }
+  }
+}
+
+function renderScanView(opts) {
+  const root = document.getElementById("scan-root");
+  if (!lastScanData) {
+    return;
+  }
+  ensureScanShell(root);
+  renderScanDoctorBanner();
+  renderScanSummaryAndStatus();
+  renderWizardBar();
+
+  document.getElementById("scan-step-1").hidden = currentStep !== 1;
+  const step2 = document.getElementById("scan-step-2");
+  const step3 = document.getElementById("scan-step-3");
+  step2.hidden = currentStep !== 2;
+  step3.hidden = currentStep !== 3;
+
+  updateScanToolbarState();
+  renderSelectionBar();
+  renderScanTable();
+  renderAnalysis();
+  renderStep2Card();
+  if (!batchRunning) {
+    renderStep3Card();
+  }
+
+  if (opts && opts.focusStep) {
+    if (currentStep === 2) {
+      focusStepCard(step2);
+    } else if (currentStep === 3) {
+      focusStepCard(step3);
+    }
+  }
+}
+
+function renderScanDoctorBanner() {
+  const host = document.getElementById("scan-doctor-banner");
+  if (!host) {
+    return;
+  }
+  clearNode(host);
+  const denied =
+    lastDoctorData && Array.isArray(lastDoctorData.denied_paths)
+      ? lastDoctorData.denied_paths
+      : [];
+  if (denied.length === 0) {
+    return;
+  }
+  const box = el("div", null, "banner banner-warn");
+  box.setAttribute("role", "status");
+  const row = el("div", null, "banner-row");
+  row.appendChild(
+    el("span", T.doctorWarningPrefix + String(denied.length) + T.doctorWarningSuffix)
+  );
+  const btn = el("button", T.doctorWarningAction);
+  btn.setAttribute("type", "button");
+  btn.addEventListener("click", () => selectTab("doctor"));
+  row.appendChild(btn);
+  box.appendChild(row);
+  host.appendChild(box);
+}
+
+function renderScanSummaryAndStatus(errMsg) {
+  const host = document.getElementById("scan-summary");
+  if (!host || !lastScanData) {
+    return;
+  }
+  clearNode(host);
+  const data = lastScanData;
+  const targets = Array.isArray(data.targets) ? data.targets : [];
+  const total = el("p", null);
+  total.appendChild(
+    el(
+      "strong",
+      T.totalReclaimable + ": " + formatBytes(data.total_reclaimable_bytes || 0)
+    )
+  );
+  host.appendChild(total);
+
+  if (typeof data.computed_at_secs === "number" && data.computed_at_secs > 0) {
+    const at = new Date(data.computed_at_secs * 1000);
+    host.appendChild(el("p", T.computedAt + ": " + at.toLocaleString(), "muted"));
+  }
+
+  if (data.stale && targets.length === 0) {
+    const notice = el("div", T.initialScanning, "scan-notice");
+    notice.setAttribute("role", "status");
+    host.appendChild(notice);
+  } else if (data.stale || scanRefreshPending) {
+    const notice = el("div", T.refreshing, "scan-notice");
+    notice.setAttribute("role", "status");
+    host.appendChild(notice);
+  }
+
+  if (errMsg) {
+    host.appendChild(el("p", errMsg, "error"));
+  }
+}
+
+function renderWizardBar() {
+  const host = document.getElementById("scan-wizard-host");
+  if (!host) {
+    return;
+  }
+  clearNode(host);
+  const bar = buildWizardBar(currentStep, {
+    hasCandidates: lastCandidates.length > 0 || previewErrors.length > 0,
+    hasOutcome: batchOutcome.length > 0 || batchRunning,
+    onSelectStep: (step) => {
+      if (batchRunning) {
+        return;
+      }
+      currentStep = step;
+      renderScanView({ focusStep: step > 1 });
+    },
+  });
+  host.appendChild(bar);
+}
+
+function renderScanTable() {
+  const wrap = document.getElementById("scan-table-wrap");
+  if (!wrap || !lastScanData) {
+    return;
+  }
+  clearNode(wrap);
+  const targets = Array.isArray(lastScanData.targets) ? lastScanData.targets : [];
+  if (targets.length === 0) {
+    if (!lastScanData.stale) {
+      wrap.appendChild(el("p", T.scanEmpty, "muted"));
+    }
+    return;
+  }
+
+  const filtered = filterScanTargets(targets, scanFilter);
+  if (filtered.length === 0) {
+    wrap.appendChild(el("p", T.filterEmpty, "muted"));
+    return;
+  }
+
+  const rows = filtered.map((t) => {
+    const statusBadge = el("span", scanStatusLabel(t.status), scanStatusClass(t.status));
+    const sc = document.createElement("td");
+    sc.appendChild(statusBadge);
+
+    const riskBadge = el("span", riskLabel(t.risk), riskClass(t.risk));
+    const rc = document.createElement("td");
+    rc.appendChild(riskBadge);
+
+    const selectable = targetSelectable(t) && !frozenMode;
+    const disabledReason = frozenMode
+      ? T.frozen
+      : T.notSelectable + scanStatusLabel(t.status) + ")";
+    const cbTd = tdCheckbox(
+      selectionState.targets.has(t.name),
+      !selectable,
+      selectable ? null : disabledReason,
+      (checked) => onTargetChecked(t.name, checked)
+    );
+
+    const actionTd = document.createElement("td");
+    const quickBtn = el("button", T.quickPreview, "btn-sm");
+    quickBtn.setAttribute("type", "button");
+    quickBtn.disabled = !selectable;
+    if (!selectable) {
+      quickBtn.setAttribute("title", disabledReason);
+    }
+    quickBtn.addEventListener("click", async () => {
+      quickBtn.disabled = true;
+      selectionState = { targets: new Set([t.name]), apps: new Set() };
+      await startPreviewFlow();
+    });
+    actionTd.appendChild(quickBtn);
+
+    return [
+      cbTd,
+      tdText(t.name),
+      tdText(formatBytes(t.size_bytes), "num"),
+      sc,
+      rc,
+      actionTd,
+    ];
+  });
+
+  wrap.appendChild(
+    buildTable(
+      [T.selectHeader, T.name, T.size, T.status, T.risk, T.quickActionHeader],
+      rows
+    )
+  );
 }
 
 function renderStaleBadge(stale) {
@@ -275,34 +614,7 @@ function renderStaleBadge(stale) {
   }
 }
 
-function pollScanUntilFresh(root) {
-  const attempt = async () => {
-    try {
-      const data = await req("GET", "/api/views/scan");
-      if (!data.stale) {
-        await renderScan();
-        return;
-      }
-      renderStaleBadge(true);
-      pollTimer = window.setTimeout(attempt, 2000);
-    } catch (e) {
-      root.appendChild(el("p", errorText(e), "error"));
-    }
-  };
-  if (pollTimer) {
-    window.clearTimeout(pollTimer);
-  }
-  pollTimer = window.setTimeout(attempt, 2000);
-}
-
 // ---------- selection (checkboxes + bar) ----------
-// Selection lives in module state: renderScan's clearNode would otherwise
-// drop it on every refresh (dig 項目 17).
-
-let selectionState = { targets: new Set(), apps: new Set() };
-// app.js / gate 側から frozen を伝える入口。frozen ではサーバが 409 を返す
-// 既存ガードと合わせて UI も無効化する (二重ガード)。
-let frozenMode = false;
 
 function tdCheckbox(checked, disabled, title, onChange) {
   const td = document.createElement("td");
@@ -330,7 +642,9 @@ function onTargetChecked(name, checked) {
   } else {
     selectionState.targets.delete(name);
   }
-  renderScan();
+  renderSelectionBar();
+  renderScanTable();
+  renderAnalysis();
 }
 
 function onAppChecked(name, checked) {
@@ -341,7 +655,9 @@ function onAppChecked(name, checked) {
   } else {
     selectionState.apps.delete(name);
   }
-  renderScan();
+  renderSelectionBar();
+  renderScanTable();
+  renderAnalysis();
 }
 
 function selectionSize() {
@@ -360,27 +676,32 @@ function selectionSize() {
   return total;
 }
 
-function renderSelectionBar(root) {
+function renderSelectionBar() {
+  const host = document.getElementById("scan-selection-bar");
+  if (!host) {
+    return;
+  }
+  clearNode(host);
   const count = selectionState.targets.size + selectionState.apps.size;
   const bar = el("div", null, "card");
   bar.appendChild(
     el("p", T.selectedCount + ": " + count + " / " + formatBytes(selectionSize()))
   );
-  if (count > 0) {
-    const row = el("div", null, "row");
+
+  const row = el("div", null, "row");
+  if (count > 0 && !frozenMode) {
     const previewBtn = el("button", T.previewSelected, "primary");
     previewBtn.setAttribute("type", "button");
     previewBtn.addEventListener("click", async () => {
       previewBtn.disabled = true;
-      lastCandidates = await createSelectionPreviews(root);
-      renderScan();
+      await startPreviewFlow();
     });
     row.appendChild(previewBtn);
-    bar.appendChild(row);
   }
-  const allRow = el("div", null, "row");
+
   const allBtn = el("button", T.selectAll);
   allBtn.setAttribute("type", "button");
+  allBtn.disabled = frozenMode;
   allBtn.addEventListener("click", () => {
     const data = lastScanData || {};
     const targets = Array.isArray(data.targets) ? data.targets : [];
@@ -390,30 +711,47 @@ function renderSelectionBar(root) {
         selectionState.targets.add(t.name);
       }
     }
-    renderScan();
+    renderSelectionBar();
+    renderScanTable();
+    renderAnalysis();
   });
+
   const clearBtn = el("button", T.clearAll);
   clearBtn.setAttribute("type", "button");
+  clearBtn.disabled = count === 0;
   clearBtn.addEventListener("click", () => {
     selectionState = { targets: new Set(), apps: new Set() };
-    renderScan();
+    renderSelectionBar();
+    renderScanTable();
+    renderAnalysis();
   });
-  allRow.appendChild(allBtn);
-  allRow.appendChild(clearBtn);
-  bar.appendChild(allRow);
-  root.insertBefore(bar, root.firstChild);
+
+  row.appendChild(allBtn);
+  row.appendChild(clearBtn);
+  bar.appendChild(row);
+  host.appendChild(bar);
 }
 
-// ---------- candidates (preview -> batch confirm) ----------
+// ---------- step 2 (preview) & step 3 (execute + outcome) ----------
 
-let lastCandidates = [];
-// プレビュー作成に失敗した候補のエラー行。候補カードの中に表示する (設計 §58)。
-let previewErrors = [];
-// プレビュー取得時刻。プレビュー実行ごとに 1 度だけ刻印する (設計 §37:
-// 再描画のたびに時刻が進むと鮮度の目安にならないため)。
-let previewFetchedAt = null;
-// 前回バッチ確認の結果行。renderScan の再描画でも消えないようモジュールに持つ (設計 §57)。
-let batchOutcome = [];
+async function cancelPendingCandidates(candidates) {
+  for (const c of candidates) {
+    try {
+      await req("POST", "/api/jobs/" + encodeURIComponent(c.jobId) + "/cancel");
+    } catch (_e) {
+      // Best-effort cleanup of unconfirmed previews.
+    }
+  }
+}
+
+async function startPreviewFlow() {
+  if (lastCandidates.length > 0) {
+    await cancelPendingCandidates(lastCandidates);
+  }
+  lastCandidates = await createSelectionPreviews();
+  currentStep = 2;
+  renderScanView({ focusStep: true });
+}
 
 function watchJobUntilDone(jobId, onFrame) {
   return new Promise((resolve) => {
@@ -443,25 +781,38 @@ function watchJobUntilDone(jobId, onFrame) {
   });
 }
 
-async function createSelectionPreviews(_root) {
+async function createSelectionPreviews() {
   const created = [];
-  // プレビュー失敗は候補ごとに独立: 1 つ失敗しても残りを作り続ける (設計 §5)。
-  // 失敗行は root に直接出さず previewErrors に積み、候補カードの中に表示する
-  // (設計 §58: renderScan の再描画で消えないようにするため)。
   previewErrors = [];
   batchOutcome = [];
   for (const name of selectionState.targets) {
     try {
       const r = await req("POST", "/api/jobs", { target: name, dry_run: true });
-      created.push({ jobId: r.job_id, target: name, sub: null, label: name, preview: r.preview || {} });
+      created.push({
+        jobId: r.job_id,
+        target: name,
+        sub: null,
+        label: name,
+        preview: r.preview || {},
+      });
     } catch (e) {
       previewErrors.push({ label: name, error: errorText(e) });
     }
   }
   for (const app of selectionState.apps) {
     try {
-      const r = await req("POST", "/api/jobs", { target: "hints", sub: app, dry_run: true });
-      created.push({ jobId: r.job_id, target: "hints", sub: app, label: app, preview: r.preview || {} });
+      const r = await req("POST", "/api/jobs", {
+        target: "hints",
+        sub: app,
+        dry_run: true,
+      });
+      created.push({
+        jobId: r.job_id,
+        target: "hints",
+        sub: app,
+        label: app,
+        preview: r.preview || {},
+      });
     } catch (e) {
       previewErrors.push({ label: app, error: errorText(e) });
     }
@@ -490,12 +841,24 @@ function batchSummaryLines(candidates) {
   return lines;
 }
 
-function renderCandidatesCard(root) {
-  if (lastCandidates.length === 0 && previewErrors.length === 0) {
+function renderStep2Card() {
+  const card = document.getElementById("scan-step-2");
+  if (!card) {
     return;
   }
-  const card = el("div", null, "card");
-  card.appendChild(el("h3", T.candidatesTitle));
+  clearNode(card);
+
+  const headerRow = el("div", null, "banner-row");
+  headerRow.appendChild(el("h3", T.candidatesTitle));
+  const backBtn = el("button", T.backToStep1);
+  backBtn.setAttribute("type", "button");
+  backBtn.addEventListener("click", () => {
+    currentStep = 1;
+    renderScanView();
+  });
+  headerRow.appendChild(backBtn);
+  card.appendChild(headerRow);
+
   if (previewFetchedAt) {
     card.appendChild(el("p", T.previewAt + ": " + previewFetchedAt, "muted"));
   }
@@ -503,16 +866,16 @@ function renderCandidatesCard(root) {
     card.appendChild(el("p", err.label + " — " + err.error, "error"));
   }
   if (lastCandidates.length === 0) {
-    // すべてのプレビュー取得に失敗: エラー行だけを候補カードに見せる (設計 §58)。
-    root.appendChild(card);
+    if (previewErrors.length === 0) {
+      card.appendChild(el("p", T.policyEmpty, "muted"));
+    }
     return;
   }
+
   const total = lastCandidates.reduce(
     (sum, c) => sum + (typeof c.preview.freed_bytes === "number" ? c.preview.freed_bytes : 0),
     0
   );
-  // KnownAppHintsCleaner は dry-run で常に freed_bytes = 0 を返す (CLI と同じ契約)。
-  // サブ候補を含むバッチでは合計 0 B が誤解を招くため、注記を添える。
   const hasSub = lastCandidates.some((c) => c.sub);
   card.appendChild(
     el(
@@ -527,6 +890,7 @@ function renderCandidatesCard(root) {
   for (const line of batchSummaryLines(lastCandidates)) {
     card.appendChild(el("p", line, "muted"));
   }
+
   const apps =
     lastScanData && Array.isArray(lastScanData.hints_apps) ? lastScanData.hints_apps : [];
   const ul = document.createElement("ul");
@@ -535,7 +899,6 @@ function renderCandidatesCard(root) {
     const app = c.sub ? apps.find((a) => a.name === c.sub) : null;
     let line;
     if (app && typeof app.size_bytes === "number") {
-      // サブ候補のプレビュー値は常に 0 B なので、誤解を避けてスキャン値を出す。
       line =
         label +
         " — " +
@@ -558,60 +921,109 @@ function renderCandidatesCard(root) {
     ul.appendChild(el("li", line));
   }
   card.appendChild(ul);
+
+  const actions = el("div", null, "row");
   const confirmBtn = el("button", T.batchConfirm, "primary");
   confirmBtn.setAttribute("type", "button");
-  const statusBox = el("div", null);
+  confirmBtn.disabled = frozenMode || batchRunning;
   confirmBtn.addEventListener("click", async () => {
-    confirmBtn.disabled = true;
-    const result = await runBatchConfirm(lastCandidates, statusBox);
-    const rest = lastCandidates.filter(
-      (c) => !result.ran.includes(c) && c !== result.stoppedAt
-    );
-    for (const c of rest) {
-      statusBox.appendChild(el("p", c.label + " — " + T.batchNotRun, "muted"));
-    }
-    // 結果行はこの後の renderScan で壊れるため batchOutcome に写し、
-    // 再描画後も「成功 / 失敗 / 未実行」の一覧を表示し続ける (設計 §57)。
-    const outcome = [];
-    for (const c of result.ran) {
-      outcome.push(c.label + " — " + T.batchDone);
-    }
-    if (result.stoppedAt) {
-      outcome.push(result.stoppedAt.label + " — " + T.batchFailed);
-    }
-    for (const c of rest) {
-      outcome.push(c.label + " — " + T.batchNotRun);
-    }
-    batchOutcome = outcome;
+    await startBatchExecution();
+  });
+
+  const cancelPreviewBtn = el("button", T.batchCancelPreview, "danger");
+  cancelPreviewBtn.setAttribute("type", "button");
+  cancelPreviewBtn.disabled = batchRunning;
+  cancelPreviewBtn.addEventListener("click", async () => {
+    cancelPreviewBtn.disabled = true;
+    await cancelPendingCandidates(lastCandidates);
     lastCandidates = [];
     previewFetchedAt = null;
     previewErrors = [];
-    try {
-      await req("POST", "/api/views/scan/refresh");
-    } catch (_e) {
-      // refresh は最善努力。失敗しても候補の結果表示は済んでいる。
-    }
-    renderScan();
+    currentStep = 1;
+    renderScanView();
   });
-  card.appendChild(confirmBtn);
-  card.appendChild(statusBox);
-  root.appendChild(card);
+
+  actions.appendChild(confirmBtn);
+  actions.appendChild(cancelPreviewBtn);
+  card.appendChild(actions);
 }
 
-// バッチ確認の結果 (成功 / 失敗 / 未実行)。refresh 後の再描画でも消えないよう
-// モジュール状態から描く (設計 §57)。次のプレビュー作成でクリアされる。
-function renderBatchOutcome(root) {
-  if (batchOutcome.length === 0) {
+async function startBatchExecution() {
+  const candidates = lastCandidates.slice();
+  if (candidates.length === 0) {
     return;
   }
-  const card = el("div", null, "card");
-  card.appendChild(el("h3", T.jobResult));
+  batchRunning = true;
+  batchOutcome = [];
+  currentStep = 3;
+
+  const step3 = document.getElementById("scan-step-3");
+  renderScanView({ focusStep: true });
+  clearNode(step3);
+  step3.appendChild(el("h3", T.jobResult));
+  step3.appendChild(el("p", T.jobRunning, "muted"));
+  const statusBox = el("div", null);
+  step3.appendChild(statusBox);
+  focusStepCard(step3);
+
+  const result = await runBatchConfirm(candidates, statusBox);
+  const rest = candidates.filter(
+    (c) => !result.ran.includes(c) && c !== result.stoppedAt
+  );
+  const outcome = [];
+  for (const c of result.ran) {
+    outcome.push(c.label + " — " + T.batchDone);
+  }
+  if (result.stoppedAt) {
+    outcome.push(result.stoppedAt.label + " — " + T.batchFailed);
+  }
+  for (const c of rest) {
+    outcome.push(c.label + " — " + T.batchNotRun);
+  }
+  batchOutcome = outcome;
+  lastCandidates = [];
+  previewFetchedAt = null;
+  previewErrors = [];
+  selectionState = { targets: new Set(), apps: new Set() };
+  batchRunning = false;
+
+  try {
+    await req("POST", "/api/views/scan/refresh");
+    scanRefreshPending = true;
+    ensureScanPolling();
+  } catch (_e) {
+    // Best effort scan refresh.
+  }
+  renderScanView({ focusStep: true });
+  renderHistory();
+}
+
+function renderStep3Card() {
+  const card = document.getElementById("scan-step-3");
+  if (!card) {
+    return;
+  }
+  clearNode(card);
+  const headerRow = el("div", null, "banner-row");
+  headerRow.appendChild(el("h3", T.jobResult));
+  const backBtn = el("button", T.backToStep1);
+  backBtn.setAttribute("type", "button");
+  backBtn.addEventListener("click", () => {
+    currentStep = 1;
+    renderScanView();
+  });
+  headerRow.appendChild(backBtn);
+  card.appendChild(headerRow);
+
+  if (batchOutcome.length === 0) {
+    card.appendChild(el("p", T.policyEmpty, "muted"));
+    return;
+  }
   const ul = document.createElement("ul");
   for (const line of batchOutcome) {
     ul.appendChild(el("li", line));
   }
   card.appendChild(ul);
-  root.appendChild(card);
 }
 
 async function runBatchConfirm(candidates, statusBox) {
@@ -638,13 +1050,30 @@ async function runBatchConfirm(candidates, statusBox) {
   return { stoppedAt: null, ran };
 }
 
+function stopJobWatch() {
+  if (jobPollTimer) {
+    window.clearTimeout(jobPollTimer);
+    jobPollTimer = null;
+  }
+  if (eventCtrl) {
+    try {
+      eventCtrl.abort();
+    } catch (_e) {
+      // Ignore abort failures.
+    }
+    eventCtrl = null;
+  }
+}
+
 // ---------- analysis (notes + hint apps) ----------
 
-let expandedHints = false;
-let lastScanData = null;
-
-function renderAnalysis(root, data) {
-  lastScanData = data;
+function renderAnalysis() {
+  const wrap = document.getElementById("scan-analysis-wrap");
+  if (!wrap || !lastScanData) {
+    return;
+  }
+  clearNode(wrap);
+  const data = lastScanData;
   const advisories = Array.isArray(data.advisories) ? data.advisories : [];
   const notes = Array.isArray(data.notes) ? data.notes : [];
   if (advisories.length > 0 || notes.length > 0) {
@@ -658,12 +1087,12 @@ function renderAnalysis(root, data) {
       ul.appendChild(el("li", n, "muted"));
     }
     card.appendChild(ul);
-    root.appendChild(card);
+    wrap.appendChild(card);
   }
-  renderHintAppsCard(root, data);
+  renderHintAppsCard(wrap, data);
 }
 
-function renderHintAppsCard(root, data) {
+function renderHintAppsCard(wrap, data) {
   const apps = Array.isArray(data.hints_apps) ? data.hints_apps : [];
   if (apps.length === 0) {
     return;
@@ -674,7 +1103,7 @@ function renderHintAppsCard(root, data) {
   toggle.setAttribute("type", "button");
   toggle.addEventListener("click", () => {
     expandedHints = !expandedHints;
-    renderScan();
+    renderAnalysis();
   });
   head.appendChild(toggle);
   card.appendChild(head);
@@ -703,7 +1132,7 @@ function renderHintAppsCard(root, data) {
       buildTable([T.selectHeader, T.name, T.size, T.runningHeader, T.commandsHeader], rows)
     );
   }
-  root.appendChild(card);
+  wrap.appendChild(card);
 }
 
 function commandCell(app) {
@@ -732,7 +1161,6 @@ function commandCell(app) {
   return td;
 }
 
-// Clipboard write with a text-selection fallback for denied permission.
 async function copyText(text) {
   try {
     await navigator.clipboard.writeText(text);
@@ -750,7 +1178,7 @@ function selectNodeText(node) {
   sel.addRange(range);
 }
 
-// ---------- exports ----------
+// ---------- exports (in history tab) ----------
 
 function renderExports(root) {
   const card = el("div", null, "card");
@@ -789,208 +1217,14 @@ function renderExports(root) {
   root.appendChild(card);
 }
 
-// ---------- jobs ----------
+// ---------- policy preview (in config tab) ----------
 
-function renderJobs(root) {
-  const card = el("div", null, "card");
-  card.appendChild(el("h3", T.jobsTitle));
-  const form = document.createElement("form");
-  const row = el("div", null, "row");
-  const field = el("div", null, "field");
-  field.appendChild(el("label", T.jobTarget));
-  const select = document.createElement("select");
-  form.appendChild(row);
-  row.appendChild(field);
-  field.appendChild(select);
-  const startBtn = el("button", T.jobStart, "primary");
-  startBtn.setAttribute("type", "submit");
-  row.appendChild(startBtn);
-  const previewBox = el("div", null);
-  const liveBox = el("div", null);
-  card.appendChild(form);
-  card.appendChild(previewBox);
-  card.appendChild(liveBox);
-  root.appendChild(card);
-
-  req("GET", "/api/views/targets")
-    .then((data) => {
-      const list = Array.isArray(data.targets) ? data.targets : [];
-      clearNode(select);
-      for (const t of list) {
-        const opt = document.createElement("option");
-        opt.setAttribute("value", t.name);
-        opt.textContent = t.name;
-        select.appendChild(opt);
-      }
-      if (list.length === 0) {
-        startBtn.disabled = true;
-      }
-    })
-    .catch((e) => {
-      previewBox.appendChild(el("p", errorText(e), "error"));
-    });
-
-  form.addEventListener("submit", async (ev) => {
-    ev.preventDefault();
-    clearNode(previewBox);
-    clearNode(liveBox);
-    stopJobWatch();
-    const target = select.value;
-    if (!target) {
-      return;
-    }
-    startBtn.disabled = true;
-    try {
-      const created = await req("POST", "/api/jobs", { target, dry_run: true });
-      renderJobPreview(previewBox, liveBox, created);
-    } catch (e) {
-      previewBox.appendChild(el("p", errorText(e), "error"));
-    } finally {
-      startBtn.disabled = false;
-    }
-  });
-}
-
-function renderJobPreview(box, liveBox, created) {
-  const jobId = created.job_id;
-  const preview = created.preview || {};
-  box.appendChild(el("h4", T.jobPreview));
-  const lines = [];
-  if (typeof preview.freed_bytes === "number") {
-    lines.push(T.freed + ": " + formatBytes(preview.freed_bytes));
-  }
-  if (typeof preview.skipped === "number") {
-    lines.push(T.jobSkipped + ": " + String(preview.skipped));
-  }
-  if (lines.length === 0) {
-    box.appendChild(el("p", T.policyEmpty, "muted"));
-  } else {
-    const ul = document.createElement("ul");
-    for (const line of lines) {
-      ul.appendChild(el("li", line));
-    }
-    box.appendChild(ul);
-  }
-  const row = el("div", null, "row");
-  const confirmBtn = el("button", T.jobConfirm, "primary");
-  confirmBtn.setAttribute("type", "button");
-  const cancelBtn = el("button", T.jobCancel, "danger");
-  cancelBtn.setAttribute("type", "button");
-  row.appendChild(confirmBtn);
-  row.appendChild(cancelBtn);
-  box.appendChild(row);
-
-  confirmBtn.addEventListener("click", async () => {
-    confirmBtn.disabled = true;
-    try {
-      await req("POST", "/api/jobs/" + encodeURIComponent(jobId) + "/confirm");
-      watchJob(liveBox, jobId);
-    } catch (e) {
-      liveBox.appendChild(el("p", errorText(e), "error"));
-      confirmBtn.disabled = false;
-    }
-  });
-  cancelBtn.addEventListener("click", async () => {
-    try {
-      await req("POST", "/api/jobs/" + encodeURIComponent(jobId) + "/cancel");
-      stopJobWatch();
-      liveBox.appendChild(el("p", T.jobCancel, "muted"));
-    } catch (e) {
-      liveBox.appendChild(el("p", errorText(e), "error"));
-    }
-  });
-}
-
-function stopJobWatch() {
-  if (pollTimer) {
-    window.clearTimeout(pollTimer);
-    pollTimer = null;
-  }
-  if (eventCtrl) {
-    try {
-      eventCtrl.abort();
-    } catch (_e) {
-      // Ignore abort failures.
-    }
-    eventCtrl = null;
-  }
-}
-
-function watchJob(box, jobId) {
-  clearNode(box);
-  box.appendChild(el("h4", T.jobLive));
-  const list = document.createElement("ul");
-  box.appendChild(list);
-  const push = (text) => {
-    list.appendChild(el("li", text));
-  };
-  try {
-    eventCtrl = subscribeEvents(
-      jobId,
-      (kind, data) => {
-        push(String(kind) + ": " + String(data).slice(0, 500));
-        if (kind === "done" || kind === "error") {
-          stopJobWatch();
-          fetchJobOnce(box, jobId);
-        }
-      },
-      () => {
-        push(T.requestFailed);
-      }
-    );
-  } catch (_e) {
-    // Event stream is best effort; polling still runs.
-  }
-  const poll = async () => {
-    try {
-      const data = await req("GET", "/api/jobs/" + encodeURIComponent(jobId));
-      const job = data.job || {};
-      if (job.state === "done" || job.state === "failed" || job.finished) {
-        stopJobWatch();
-        renderJobResult(box, job);
-        return;
-      }
-      pollTimer = window.setTimeout(poll, 2000);
-    } catch (e) {
-      box.appendChild(el("p", errorText(e), "error"));
-    }
-  };
-  pollTimer = window.setTimeout(poll, 2000);
-}
-
-async function fetchJobOnce(box, jobId) {
-  try {
-    const data = await req("GET", "/api/jobs/" + encodeURIComponent(jobId));
-    renderJobResult(box, data.job || {});
-  } catch (e) {
-    box.appendChild(el("p", errorText(e), "error"));
-  }
-}
-
-function renderJobResult(box, job) {
-  box.appendChild(el("h4", T.jobResult));
-  if (job.error) {
-    box.appendChild(el("p", T.jobFailed + " " + String(job.error), "error"));
-    return;
-  }
-  const ul = document.createElement("ul");
-  if (typeof job.freed_bytes === "number") {
-    ul.appendChild(el("li", T.freed + ": " + formatBytes(job.freed_bytes)));
-  }
-  if (job.state) {
-    ul.appendChild(el("li", T.status + ": " + statusLabel(job.state)));
-  }
-  if (ul.childNodes.length === 0) {
-    ul.appendChild(el("li", T.fresh));
-  }
-  box.appendChild(ul);
-}
-
-// ---------- policy preview ----------
-
-function renderPolicyPreview(root) {
+function renderPolicyPreview(root, configData) {
   const card = el("div", null, "card");
   card.appendChild(el("h3", T.policyTitle));
+  card.appendChild(el("p", T.policyNote, "muted"));
+  const policy = (configData && configData.policy) || {};
+
   const form = document.createElement("form");
   const row = el("div", null, "row");
   const f1 = el("div", null, "field");
@@ -999,19 +1233,29 @@ function renderPolicyPreview(root) {
   older.setAttribute("type", "number");
   older.setAttribute("min", "0");
   older.setAttribute("placeholder", "30");
+  if (policy.older_than_days !== null && policy.older_than_days !== undefined) {
+    older.value = String(policy.older_than_days);
+  }
   f1.appendChild(older);
+
   const f2 = el("div", null, "field");
   f2.appendChild(el("label", T.policyLargerThanMb));
   const larger = document.createElement("input");
   larger.setAttribute("type", "number");
   larger.setAttribute("min", "0");
   larger.setAttribute("placeholder", "100");
+  if (policy.larger_than_mb !== null && policy.larger_than_mb !== undefined) {
+    larger.value = String(policy.larger_than_mb);
+  }
   f2.appendChild(larger);
+
   const f3 = el("div", null, "field");
   f3.appendChild(el("label", T.policyIncludeManual));
   const manual = document.createElement("input");
   manual.setAttribute("type", "checkbox");
+  manual.checked = Boolean(policy.include_manual);
   f3.appendChild(manual);
+
   const go = el("button", T.policyRun, "primary");
   go.setAttribute("type", "submit");
   row.appendChild(f1);
@@ -1101,7 +1345,13 @@ async function renderHistory() {
     totals.appendChild(
       el(
         "strong",
-        T.totalFreed + ": " + formatBytes(data.total_freed || 0) + " / " + T.runCount + ": " + String(data.run_count || 0)
+        T.totalFreed +
+          ": " +
+          formatBytes(data.total_freed || 0) +
+          " / " +
+          T.runCount +
+          ": " +
+          String(data.run_count || 0)
       )
     );
     root.appendChild(totals);
@@ -1111,13 +1361,22 @@ async function renderHistory() {
     const entries = Array.isArray(data.entries) ? data.entries : [];
     if (entries.length === 0) {
       root.appendChild(el("p", T.historyEmpty, "muted"));
-      return;
+    } else {
+      const rows = entries.map((en) => {
+        const when = en.timestamp
+          ? String(en.timestamp)
+          : en.finished_at_secs
+          ? new Date(en.finished_at_secs * 1000).toLocaleString()
+          : "";
+        return [
+          tdText(en.cleaner || en.target || ""),
+          tdText(formatBytes(en.freed_bytes), "num"),
+          tdText(when),
+        ];
+      });
+      root.appendChild(buildTable([T.name, T.freed, T.day], rows));
     }
-    const rows = entries.map((en) => {
-      const when = en.finished_at_secs ? new Date(en.finished_at_secs * 1000).toLocaleString() : "";
-      return [tdText(en.target || ""), tdText(formatBytes(en.freed_bytes), "num"), tdText(when)];
-    });
-    root.appendChild(buildTable([T.name, T.freed, T.day], rows));
+    renderExports(root);
   } catch (e) {
     clearNode(root);
     showError(root, e);
@@ -1132,6 +1391,8 @@ async function renderDoctor() {
   root.appendChild(el("p", T.loading, "muted"));
   try {
     const data = await req("GET", "/api/views/doctor");
+    lastDoctorData = data;
+    renderScanDoctorBanner();
     clearNode(root);
     const list = Array.isArray(data.denied_paths) ? data.denied_paths : [];
     if (list.length === 0) {
@@ -1168,7 +1429,7 @@ async function renderExplore() {
   }
 }
 
-// ---------- config tab ----------
+// ---------- config + policy tab ----------
 
 async function renderConfig() {
   const root = document.getElementById("config-root");
@@ -1179,6 +1440,7 @@ async function renderConfig() {
     clearNode(root);
     renderConfigExcerpt(root, data);
     renderConfigForm(root, data);
+    renderPolicyPreview(root, data);
   } catch (e) {
     clearNode(root);
     showError(root, e);
@@ -1219,7 +1481,10 @@ function renderConfigForm(root, data) {
   const logs = document.createElement("input");
   logs.setAttribute("type", "number");
   logs.setAttribute("min", "0");
-  logs.value = data.logs_keep_days === null || data.logs_keep_days === undefined ? "" : String(data.logs_keep_days);
+  logs.value =
+    data.logs_keep_days === null || data.logs_keep_days === undefined
+      ? ""
+      : String(data.logs_keep_days);
   logsField.appendChild(logs);
 
   const olderField = el("div", null, "field");
@@ -1227,7 +1492,10 @@ function renderConfigForm(root, data) {
   const older = document.createElement("input");
   older.setAttribute("type", "number");
   older.setAttribute("min", "0");
-  older.value = policy.older_than_days === null || policy.older_than_days === undefined ? "" : String(policy.older_than_days);
+  older.value =
+    policy.older_than_days === null || policy.older_than_days === undefined
+      ? ""
+      : String(policy.older_than_days);
   olderField.appendChild(older);
 
   const largerField = el("div", null, "field");
@@ -1235,7 +1503,10 @@ function renderConfigForm(root, data) {
   const larger = document.createElement("input");
   larger.setAttribute("type", "number");
   larger.setAttribute("min", "0");
-  larger.value = policy.larger_than_mb === null || policy.larger_than_mb === undefined ? "" : String(policy.larger_than_mb);
+  larger.value =
+    policy.larger_than_mb === null || policy.larger_than_mb === undefined
+      ? ""
+      : String(policy.larger_than_mb);
   largerField.appendChild(larger);
 
   const manualField = el("div", null, "field");
@@ -1282,3 +1553,5 @@ function renderConfigForm(root, data) {
     }
   });
 }
+
+void jobStatusLabel;

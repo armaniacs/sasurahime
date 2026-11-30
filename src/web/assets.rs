@@ -6,6 +6,7 @@
 //! GET /styles.css
 //! GET /api.js
 //! GET /app.js
+//! GET /flow.js
 //! GET /views.js
 //! GET /charts.js
 //! GET /i18n.js
@@ -23,6 +24,7 @@ pub static ASSET_TABLE: &[(&str, &str, &str)] = &[
     ("/styles.css", MIME_CSS, "styles.css"),
     ("/api.js", MIME_JS, "api.js"),
     ("/app.js", MIME_JS, "app.js"),
+    ("/flow.js", MIME_JS, "flow.js"),
     ("/views.js", MIME_JS, "views.js"),
     ("/charts.js", MIME_JS, "charts.js"),
     ("/i18n.js", MIME_JS, "i18n.js"),
@@ -34,6 +36,7 @@ fn embedded_body(url_path: &str) -> Option<&'static str> {
         "/styles.css" => Some(include_str!("assets/styles.css")),
         "/api.js" => Some(include_str!("assets/api.js")),
         "/app.js" => Some(include_str!("assets/app.js")),
+        "/flow.js" => Some(include_str!("assets/flow.js")),
         "/views.js" => Some(include_str!("assets/views.js")),
         "/charts.js" => Some(include_str!("assets/charts.js")),
         "/i18n.js" => Some(include_str!("assets/i18n.js")),
@@ -164,5 +167,107 @@ mod tests {
     fn dev_dir_missing_file_is_not_found() {
         let tmp = tempfile::TempDir::new().unwrap();
         assert!(serve_asset("/app.js", Some(tmp.path())).is_err());
+    }
+
+    #[test]
+    fn assets_contain_no_forbidden_storage_dom_or_external_urls() {
+        let forbidden = [
+            "localStorage",
+            "sessionStorage",
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "eval(",
+            "new Function",
+            "http://",
+            "https://",
+        ];
+        for (path, body) in asset_bodies() {
+            for needle in forbidden {
+                assert!(
+                    !body.contains(needle),
+                    "asset {path} must not contain forbidden substring {needle:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn assets_include_wave2_auth_resume_and_shutdown() {
+        let api_js = embedded_body("/api.js").expect("/api.js");
+        assert!(api_js.contains("/api/auth/resume"));
+        assert!(api_js.contains("X-Sasurahime-Intent"));
+        assert!(api_js.contains("same-origin"));
+        assert!(api_js.contains("/api/server/shutdown"));
+
+        let app_js = embedded_body("/app.js").expect("/app.js");
+        assert!(app_js.contains("resume"));
+
+        let all_bodies: String = asset_bodies()
+            .into_iter()
+            .map(|(_, body)| body)
+            .collect::<Vec<_>>()
+            .join("\n");
+        for marker in ["終了する", "停止を確定する", "サーバーを終了しました"]
+        {
+            assert!(
+                all_bodies.contains(marker),
+                "bundle missing shutdown marker {marker:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn assets_include_wave2_guided_flow_and_japanese_badges() {
+        let all_bodies: String = asset_bodies()
+            .into_iter()
+            .map(|(_, body)| body)
+            .collect::<Vec<_>>()
+            .join("\n");
+        for marker in [
+            "対象を選ぶ",
+            "試算を確認",
+            "実行・結果",
+            "初回スキャンを実行中です",
+            "削除可能のみ",
+            "すべて",
+            "診断タブで確認する",
+            "設定・方針試算",
+            "スキャン・掃除",
+            "履歴・書き出し",
+            "この項目だけ試算",
+            "対象選択に戻る",
+            "削除可能",
+            "クリーン",
+            "未導入",
+            "権限不足",
+            "サイズ非計測",
+            "取得済み",
+            "除外",
+            "失敗",
+            "完了",
+            "実行中",
+            "試算済み",
+            "取り消し",
+            "安全",
+            "中程度",
+            "要注意",
+            "手動確認",
+        ] {
+            assert!(
+                all_bodies.contains(marker),
+                "bundle missing Wave 2 UI marker {marker:?}"
+            );
+        }
+
+        let views_js = embedded_body("/views.js").expect("/views.js");
+        assert!(
+            !views_js.contains("renderJobs("),
+            "views.js must remove the duplicate renderJobs form from #panel-scan"
+        );
+        assert!(
+            views_js.contains("renderPolicyPreview(root, data)"),
+            "views.js must integrate renderPolicyPreview into #panel-config"
+        );
     }
 }

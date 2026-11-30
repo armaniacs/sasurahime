@@ -6,10 +6,11 @@ export function setToken(t) {
   token = t;
 }
 
-// Exchange a one-time code for a session token.
+// Exchange a one-time code for a session token and store the resume cookie.
 export async function exchange(code) {
   const res = await fetch("/api/auth/exchange", {
     method: "POST",
+    credentials: "same-origin",
     headers: {
       Accept: "application/json",
       "Content-Type": "application/json",
@@ -30,6 +31,35 @@ export async function exchange(code) {
   return payload.token;
 }
 
+// Resume an existing browser session using the HttpOnly resume cookie.
+export async function resume() {
+  const res = await fetch("/api/auth/resume", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: {
+      Accept: "application/json",
+      "X-Sasurahime-Intent": "resume",
+    },
+  });
+  const payload = await parseJson(res);
+  if (!res.ok) {
+    throw toError(res.status, payload);
+  }
+  if (!payload || typeof payload.token !== "string") {
+    const err = new Error("invalid response");
+    err.code = "invalid_response";
+    err.status = res.status;
+    throw err;
+  }
+  token = payload.token;
+  return payload.token;
+}
+
+// Request a clean server shutdown (allowed even in frozen mode).
+export async function shutdown() {
+  return req("POST", "/api/server/shutdown");
+}
+
 // Authed JSON request. Throws an Error with code/status on non-2xx.
 export async function req(method, path, body) {
   const headers = { Accept: "application/json" };
@@ -41,6 +71,7 @@ export async function req(method, path, body) {
   }
   const res = await fetch(path, {
     method,
+    credentials: "same-origin",
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),
   });
@@ -57,7 +88,11 @@ export async function reqBlob(path) {
   if (token) {
     headers["X-Sasurahime-Token"] = token;
   }
-  const res = await fetch(path, { method: "GET", headers });
+  const res = await fetch(path, {
+    method: "GET",
+    credentials: "same-origin",
+    headers,
+  });
   if (!res.ok) {
     const payload = await parseJson(res);
     throw toError(res.status, payload);
@@ -74,7 +109,12 @@ export function subscribeEvents(jobId, onFrame, onFailure) {
   if (token) {
     headers["X-Sasurahime-Token"] = token;
   }
-  fetch(path, { method: "GET", headers, signal: ctrl.signal })
+  fetch(path, {
+    method: "GET",
+    credentials: "same-origin",
+    headers,
+    signal: ctrl.signal,
+  })
     .then(async (res) => {
       if (!res.ok || !res.body) {
         const payload = await parseJson(res);
