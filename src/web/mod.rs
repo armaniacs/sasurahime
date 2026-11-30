@@ -38,6 +38,26 @@ pub fn is_web_job_supported_target(name: &str) -> bool {
     !WEB_UNSUPPORTED_JOB_TARGETS.contains(&name)
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct WebCleanParams {
+    pub sub: Option<String>,
+    pub selected_items: Option<Vec<String>>,
+    pub approved_confirmations: Vec<String>,
+    pub apfs_thin: Option<(u64, u32)>,
+}
+
+#[allow(clippy::type_complexity)]
+pub type WebCleanWithOptionsFn = Arc<
+    dyn Fn(
+            &str,
+            &WebCleanParams,
+            bool,
+            &dyn crate::progress::ProgressReporter,
+        ) -> anyhow::Result<crate::cleaner::CleanResult>
+        + Send
+        + Sync,
+>;
+
 pub struct WebDeps {
     pub home: PathBuf,
     pub config: crate::config::Config,
@@ -59,11 +79,26 @@ pub struct WebDeps {
             + Send
             + Sync,
     >,
+    pub clean_with_options: Option<WebCleanWithOptionsFn>,
     pub target_list: Vec<(String, String)>,
     /// Runs the pgrep calls behind `collect_hints`. Injected so Web tests
     /// never spawn real processes.
     pub hint_runner: Arc<dyn crate::command::CommandRunner + Send + Sync>,
     pub config_path: PathBuf,
+}
+
+pub fn invoke_clean(
+    deps: &WebDeps,
+    target: &str,
+    params: &WebCleanParams,
+    dry_run: bool,
+    reporter: &dyn crate::progress::ProgressReporter,
+) -> anyhow::Result<crate::cleaner::CleanResult> {
+    if let Some(ref f) = deps.clean_with_options {
+        f(target, params, dry_run, reporter)
+    } else {
+        (deps.clean_by_name)(target, params.sub.as_deref(), dry_run, reporter)
+    }
 }
 
 pub struct ScanSnapshot {
@@ -168,6 +203,7 @@ mod tests {
             target_count: 42,
             list_cleaners: Arc::new(Vec::new),
             clean_by_name: Arc::new(|_, _, _, _| anyhow::bail!("not implemented in test")),
+            clean_with_options: None,
             target_list: vec![("uv".to_string(), "Uv cache".to_string())],
             hint_runner: Arc::new(crate::test_helpers::MockRunner::new()),
             config_path: dir.path().join("config.toml"),

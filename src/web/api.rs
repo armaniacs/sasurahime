@@ -13,7 +13,7 @@ const CONFIG_FIELDS: &[&str] = &[
     "exclude",
 ];
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Condvar, Mutex};
@@ -21,10 +21,11 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 pub use super::jobs::format_event;
 use super::jobs::{
-    safe_display_name, BatchItemResult, BatchItemSpec, DigestCollector, PreviewSummary,
-    ProgressDigest,
+    safe_display_name, BatchItemResult, BatchItemSpec, DigestCollector, ErrorSummary,
+    PreviewSummary, ProgressDigest, SkippedDetail,
 };
-use super::{AppState, ScanSnapshot, WebDeps};
+use super::{invoke_clean, AppState, ScanSnapshot, WebCleanParams, WebDeps};
+use crate::cleaner::{Cleaner, ConfirmationRequirement, DeleteError, SkipCause, SkippedEntry};
 use crate::web::http::{self, HttpMethod, RawRequest, RawResponse, WebError};
 
 fn err(status: u16, code: &str, message: &str) -> RawResponse {
@@ -152,6 +153,14 @@ pub(crate) fn batch_id_from(path: &str, suffix: &str) -> Option<u64> {
         return None;
     }
     id_part.parse::<u64>().ok()
+}
+
+pub(crate) fn target_items_name_from(path: &str) -> Option<&str> {
+    let name = path.strip_prefix("/api/targets/")?.strip_suffix("/items")?;
+    if name.is_empty() || name.contains('/') {
+        return None;
+    }
+    Some(name)
 }
 
 pub fn config_version(path: &Path) -> u64 {
@@ -901,6 +910,399 @@ fn sub_is_valid(target: &str, sub: &str, deps: &WebDeps) -> bool {
         .unwrap_or(false)
 }
 
+fn handle_targets_items(path: &str, state: &AppState) -> RawResponse {
+    let Some(name) = target_items_name_from(path) else {
+        return http::error_response(WebError::NotFound, false);
+    };
+    if !crate::web::is_web_job_supported_target(name) {
+        return bad_request("unsupported_target", "unsupported target");
+    }
+    if !state.deps.target_list.iter().any(|(n, _)| n == name) {
+        return not_found("unknown_target", "unknown target");
+    }
+    let cleaners = (state.deps.list_cleaners)();
+    let Some(cleaner) = cleaners.iter().find(|c| c.name() == name) else {
+        return not_found("unknown_target", "unknown target");
+    };
+    if !cleaner.supports_item_selection() {
+        return bad_request(
+            "items_not_supported",
+            "target does not support item selection",
+        );
+    }
+    match cleaner.selectable_items() {
+        Ok(items) => http::json(
+            200,
+            &serde_json::json!({
+                "target": name,
+                "supports_items": true,
+                "items": items,
+            }),
+        ),
+        Err(_) => http::error_response(WebError::Internal, false),
+    }
+}
+
+fn parse_items_field(value: &serde_json::Value) -> Result<Option<Vec<String>>, RawResponse> {
+    match value.get("items") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Array(arr)) => {
+            if arr.is_empty() || arr.len() > 500 {
+                return Err(bad_request("invalid_body", "invalid body"));
+            }
+            let mut seen = HashSet::with_capacity(arr.len());
+            let mut out = Vec::with_capacity(arr.len());
+            for entry in arr {
+                let Some(s) = entry.as_str() else {
+                    return Err(bad_request("invalid_body", "invalid body"));
+                };
+                if s.is_empty() {
+                    return Err(bad_request("invalid_body", "invalid body"));
+                }
+                if seen.insert(s.to_string()) {
+                    out.push(s.to_string());
+                }
+            }
+            Ok(Some(out))
+        }
+        Some(_) => Err(bad_request("invalid_body", "invalid body")),
+    }
+}
+
+fn parse_thin_field(
+    target: &str,
+    value: &serde_json::Value,
+) -> Result<Option<(u64, u32)>, RawResponse> {
+    let Some(thin_val) = value.get("thin") else {
+        return Ok(None);
+    };
+    if thin_val.is_null() {
+        return Ok(None);
+    }
+    if target != "apfs-snapshot" {
+        return Err(bad_request("invalid_body", "invalid body"));
+    }
+    let Some(obj) = thin_val.as_object() else {
+        return Err(bad_request("invalid_body", "invalid body"));
+    };
+    let Some(size_str) = obj.get("size").and_then(|v| v.as_str()) else {
+        return Err(bad_request("invalid_body", "invalid body"));
+    };
+    let Some(target_bytes) = crate::cleaners::apfs_snapshot::parse_size_decimal(size_str) else {
+        return Err(bad_request("invalid_body", "invalid body"));
+    };
+    let Some(urgency_u64) = obj.get("urgency").and_then(|v| v.as_u64()) else {
+        return Err(bad_request("invalid_body", "invalid body"));
+    };
+    let Ok(urgency) = u32::try_from(urgency_u64) else {
+        return Err(bad_request("invalid_body", "invalid body"));
+    };
+    if !crate::cleaners::apfs_snapshot::validate_urgency(urgency) {
+        return Err(bad_request("invalid_body", "invalid body"));
+    }
+    Ok(Some((target_bytes, urgency)))
+}
+
+fn ensure_mutually_exclusive_options(
+    sub: Option<&str>,
+    items: Option<&[String]>,
+    thin: Option<(u64, u32)>,
+) -> Result<(), RawResponse> {
+    let count =
+        usize::from(sub.is_some()) + usize::from(items.is_some()) + usize::from(thin.is_some());
+    if count > 1 {
+        return Err(bad_request(
+            "invalid_body",
+            "specify sub, items, or thin, not multiple",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_selected_items(
+    target: &str,
+    items: &[String],
+    deps: &WebDeps,
+) -> Result<(), RawResponse> {
+    for id in items {
+        if id.contains("..") || id.contains('\0') {
+            return Err(bad_request("invalid_item", "invalid or unlisted item"));
+        }
+    }
+    let cleaners = (deps.list_cleaners)();
+    let Some(cleaner) = cleaners.iter().find(|c| c.name() == target) else {
+        return Err(not_found("unknown_target", "unknown target"));
+    };
+    if !cleaner.supports_item_selection() {
+        return Err(bad_request(
+            "items_not_supported",
+            "target does not support item selection",
+        ));
+    }
+    let allowed_items = cleaner
+        .selectable_items()
+        .map_err(|_| http::error_response(WebError::Internal, false))?;
+    let allowed: HashSet<&str> = allowed_items.iter().map(|i| i.id.as_str()).collect();
+    for id in items {
+        if !allowed.contains(id.as_str()) {
+            return Err(bad_request("invalid_item", "invalid or unlisted item"));
+        }
+    }
+    Ok(())
+}
+
+fn resolve_confirmations(
+    target: &str,
+    sub: Option<&str>,
+    selected_items: Option<&[String]>,
+    apfs_thin: Option<(u64, u32)>,
+    deps: &WebDeps,
+) -> Vec<ConfirmationRequirement> {
+    let raw = if target == "apfs-snapshot" {
+        if let Some((target_bytes, urgency)) = apfs_thin {
+            let cleaner = crate::cleaners::apfs_snapshot::ApfsSnapshotCleaner::new(Box::new(
+                crate::command::SystemCommandRunner,
+            ))
+            .with_mode(crate::cleaners::apfs_snapshot::SnapshotMode::Thin {
+                target_bytes,
+                urgency,
+            });
+            cleaner.web_confirmations(selected_items, sub)
+        } else {
+            let cleaners = (deps.list_cleaners)();
+            cleaners
+                .iter()
+                .find(|c| c.name() == target)
+                .map(|c| c.web_confirmations(selected_items, sub))
+                .unwrap_or_default()
+        }
+    } else {
+        let cleaners = (deps.list_cleaners)();
+        cleaners
+            .iter()
+            .find(|c| c.name() == target)
+            .map(|c| c.web_confirmations(selected_items, sub))
+            .unwrap_or_default()
+    };
+    let mut seen = HashSet::with_capacity(raw.len());
+    let mut deduped = Vec::with_capacity(raw.len());
+    for req in raw {
+        if seen.insert(req.id.clone()) {
+            deduped.push(req);
+        }
+    }
+    deduped
+}
+
+fn sanitize_skipped_path(path: &Path, home: &Path) -> String {
+    if let Ok(rel) = path.strip_prefix(home) {
+        if rel.as_os_str().is_empty() {
+            return "~".to_string();
+        }
+        return format!("~/{}", rel.display());
+    }
+    if !home.as_os_str().is_empty() {
+        if let (Ok(pc), Ok(hc)) = (std::fs::canonicalize(path), std::fs::canonicalize(home)) {
+            if let Ok(rel) = pc.strip_prefix(&hc) {
+                if rel.as_os_str().is_empty() {
+                    return "~".to_string();
+                }
+                return format!("~/{}", rel.display());
+            }
+        }
+    }
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    if crate::cleaners::apfs_snapshot::is_valid_snapshot_date(trimmed) {
+        return trimmed.to_string();
+    }
+    safe_display_name(path)
+}
+
+fn sanitize_reason_text(reason: &str, home: &Path) -> String {
+    let mut text = reason.replace(['\n', '\r'], " ");
+    let home_str = home.to_string_lossy();
+    if !home_str.is_empty() {
+        text = text.replace(home_str.as_ref(), "~");
+        if let Ok(hc) = std::fs::canonicalize(home) {
+            let hc_str = hc.to_string_lossy();
+            if !hc_str.is_empty() {
+                text = text.replace(hc_str.as_ref(), "~");
+            }
+        }
+    }
+    let sensitive_prefixes = [
+        "/Users/",
+        "/var/folders/",
+        "/private/var/",
+        "/private/tmp/",
+        "/tmp/",
+    ];
+    let sanitized_words: Vec<String> = text
+        .split_whitespace()
+        .map(|word| {
+            let trimmed_start = word.trim_start_matches(['"', '\'', '(']);
+            let prefix_len = word.len() - trimmed_start.len();
+            let leading = &word[..prefix_len];
+            let trimmed_end = trimmed_start.trim_end_matches(['"', '\'', ')', ':', ',', '.']);
+            let suffix_start = trimmed_end.len();
+            let trailing = &trimmed_start[suffix_start..];
+            if sensitive_prefixes
+                .iter()
+                .any(|p| trimmed_end.starts_with(p))
+            {
+                let base = safe_display_name(Path::new(trimmed_end));
+                format!("{leading}{base}{trailing}")
+            } else {
+                word.to_string()
+            }
+        })
+        .collect();
+    sanitized_words.join(" ")
+}
+
+fn build_skipped_details(entries: &[SkippedEntry], home: &Path) -> Vec<SkippedDetail> {
+    entries
+        .iter()
+        .map(|entry| {
+            let path = sanitize_skipped_path(&entry.path, home);
+            let (category, reason) = match &entry.reason {
+                SkipCause::Delete(DeleteError::PermissionDenied(_)) => (
+                    "permission_denied",
+                    "アクセス権限が不足しています (SIP保護またはsudoが必要)".to_string(),
+                ),
+                SkipCause::Delete(DeleteError::Busy(_)) => (
+                    "busy",
+                    "ファイルまたはプロセスが使用中のためスキップしました".to_string(),
+                ),
+                SkipCause::Delete(DeleteError::TrashRefused(_)) => (
+                    "trash_refused",
+                    "ゴミ箱への移動が拒否されました".to_string(),
+                ),
+                SkipCause::Delete(DeleteError::Io(_)) => {
+                    ("reason", "削除に失敗しました".to_string())
+                }
+                SkipCause::Reason(r) => ("reason", sanitize_reason_text(r, home)),
+            };
+            SkippedDetail {
+                path,
+                category: category.to_string(),
+                reason,
+            }
+        })
+        .collect()
+}
+
+fn extract_apfs_sudo_commands(entries: &[SkippedEntry]) -> Vec<String> {
+    let dates: Vec<String> = entries
+        .iter()
+        .map(|entry| entry.path.to_string_lossy().into_owned())
+        .collect();
+    let raw = crate::cleaners::apfs_snapshot::sudo_commands(&dates);
+    let mut seen = HashSet::with_capacity(raw.len());
+    let mut out = Vec::with_capacity(raw.len());
+    for cmd in raw {
+        if seen.insert(cmd.clone()) {
+            out.push(cmd);
+        }
+    }
+    out
+}
+
+fn classify_error_summary(err: &anyhow::Error) -> ErrorSummary {
+    for cause in err.chain() {
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+            match io_err.kind() {
+                std::io::ErrorKind::PermissionDenied => {
+                    return ErrorSummary {
+                        category: "permission".to_string(),
+                        message: "アクセス権限が不足しています".to_string(),
+                        advice: Some(
+                            "フルディスクアクセス権限を確認するか、必要な場合は sudo で実行してください"
+                                .to_string(),
+                        ),
+                    };
+                }
+                std::io::ErrorKind::NotFound => {
+                    return ErrorSummary {
+                        category: "not_found".to_string(),
+                        message: "関連ツールまたは対象パスが見つかりませんでした".to_string(),
+                        advice: Some(
+                            "対象のインストール状態やパスを確認し、再スキャンしてください"
+                                .to_string(),
+                        ),
+                    };
+                }
+                _ => {}
+            }
+        }
+        if let Some(del_err) = cause.downcast_ref::<DeleteError>() {
+            match del_err {
+                DeleteError::PermissionDenied(_) => {
+                    return ErrorSummary {
+                        category: "permission".to_string(),
+                        message: "アクセス権限が不足しています".to_string(),
+                        advice: Some(
+                            "フルディスクアクセス権限を確認するか、必要な場合は sudo で実行してください"
+                                .to_string(),
+                        ),
+                    };
+                }
+                DeleteError::TrashRefused(_) => {
+                    return ErrorSummary {
+                        category: "permission".to_string(),
+                        message: "ゴミ箱への移動が拒否されました".to_string(),
+                        advice: Some(
+                            "アクセス権限や設定（永久削除モード）を確認してください".to_string(),
+                        ),
+                    };
+                }
+                DeleteError::Busy(_) | DeleteError::Io(_) => {}
+            }
+        }
+    }
+    let lower = err
+        .chain()
+        .map(|c| c.to_string())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    if lower.contains("permission denied")
+        || lower.contains("eacces")
+        || lower.contains("eperm")
+        || lower.contains("operation not permitted")
+        || lower.contains("must be root")
+    {
+        return ErrorSummary {
+            category: "permission".to_string(),
+            message: "アクセス権限が不足しています".to_string(),
+            advice: Some(
+                "フルディスクアクセス権限を確認するか、必要な場合は sudo で実行してください"
+                    .to_string(),
+            ),
+        };
+    }
+    if lower.contains("not found")
+        || lower.contains("no such file or directory")
+        || lower.contains("enoent")
+    {
+        return ErrorSummary {
+            category: "not_found".to_string(),
+            message: "関連ツールまたは対象パスが見つかりませんでした".to_string(),
+            advice: Some(
+                "対象のインストール状態やパスを確認し、再スキャンしてください".to_string(),
+            ),
+        };
+    }
+    ErrorSummary {
+        category: "command_failed".to_string(),
+        message: "クリーンアップ処理中にエラーが発生しました".to_string(),
+        advice: Some(
+            "Doctor 画面で状態を確認するか、再試行または手動手順をご確認ください".to_string(),
+        ),
+    }
+}
+
 fn handle_jobs_create(req: &RawRequest, state: &AppState) -> RawResponse {
     if state.deps.frozen {
         return conflict("frozen_mode");
@@ -913,31 +1315,67 @@ fn handle_jobs_create(req: &RawRequest, state: &AppState) -> RawResponse {
         Ok(t) => t.to_string(),
         Err(e) => return e,
     };
-    let sub: Option<&str> = match value.get("sub") {
+    let sub: Option<String> = match value.get("sub") {
         None | Some(serde_json::Value::Null) => None,
-        Some(serde_json::Value::String(s)) => Some(s.as_str()),
+        Some(serde_json::Value::String(s)) => Some(s.clone()),
         Some(_) => return bad_request("invalid_body", "invalid body"),
     };
-    if let Err(resp) = validate_target_and_sub(&target, sub, &state.deps) {
+    let items = match parse_items_field(&value) {
+        Ok(i) => i,
+        Err(e) => return e,
+    };
+    let thin = match parse_thin_field(&target, &value) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    if let Err(resp) = ensure_mutually_exclusive_options(sub.as_deref(), items.as_deref(), thin) {
         return resp;
+    }
+    if let Err(resp) = validate_target_and_sub(&target, sub.as_deref(), &state.deps) {
+        return resp;
+    }
+    if let Some(ref item_ids) = items {
+        if let Err(resp) = validate_selected_items(&target, item_ids, &state.deps) {
+            return resp;
+        }
     }
     match req_bool(&value, "dry_run") {
         Ok(true) => {}
         _ => return bad_request("invalid_body", "invalid body"),
     };
+    let confirmations =
+        resolve_confirmations(&target, sub.as_deref(), items.as_deref(), thin, &state.deps);
     let id = match lock_or_500(state.jobs.lock()) {
-        Ok(mut jobs) => match jobs.submit(&target, sub) {
+        Ok(mut jobs) => match jobs.submit_with_options(
+            &target,
+            sub.as_deref(),
+            items.clone(),
+            thin,
+            confirmations.clone(),
+        ) {
             Ok(id) => id,
             Err(e) => return http::error_response(e, false),
         },
         Err(e) => return e,
     };
     let reporter = crate::progress::DeepSuppressReporter;
-    let outcome = (state.deps.clean_by_name)(&target, sub, true, &reporter);
+    let params = WebCleanParams {
+        sub,
+        selected_items: items,
+        approved_confirmations: Vec::new(),
+        apfs_thin: thin,
+    };
+    let outcome = invoke_clean(&state.deps, &target, &params, true, &reporter);
     match outcome {
         Ok(result) => {
             let freed = result.bytes_freed;
             let skipped = result.skipped.len();
+            let skipped_details = build_skipped_details(&result.skipped, &state.deps.home);
+            let sudo_commands = if target == "apfs-snapshot" {
+                extract_apfs_sudo_commands(&result.skipped)
+            } else {
+                Vec::new()
+            };
             let mut jobs = match lock_or_500(state.jobs.lock()) {
                 Ok(g) => g,
                 Err(e) => return e,
@@ -947,14 +1385,30 @@ fn handle_jobs_create(req: &RawRequest, state: &AppState) -> RawResponse {
                 Some(view) if view.state != "preview" => return conflict("invalid_state"),
                 _ => {}
             }
-            jobs.set_preview(id, freed, skipped);
+            jobs.set_preview_details(
+                id,
+                freed,
+                skipped,
+                confirmations.clone(),
+                skipped_details.clone(),
+                sudo_commands.clone(),
+            );
             jobs.push_event(
                 id,
                 format_event("preview", &format!("freed_bytes {freed} skipped {skipped}")),
             );
             http::json(
                 202,
-                &serde_json::json!({"job_id": id, "preview": {"freed_bytes": freed, "skipped": skipped}}),
+                &serde_json::json!({
+                    "job_id": id,
+                    "preview": {
+                        "freed_bytes": freed,
+                        "skipped": skipped,
+                        "skipped_details": skipped_details,
+                        "confirmations_required": confirmations,
+                        "sudo_commands": sudo_commands,
+                    }
+                }),
             )
         }
         Err(_) => {
@@ -966,7 +1420,34 @@ fn handle_jobs_create(req: &RawRequest, state: &AppState) -> RawResponse {
     }
 }
 
-fn handle_jobs_confirm(path: &str, state: &AppState) -> RawResponse {
+fn parse_confirmed_warnings(req: &RawRequest) -> Result<Vec<String>, RawResponse> {
+    if req.body.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(Vec::new());
+    }
+    let value = json_body(req)?;
+    if !value.is_object() {
+        return Err(bad_request("invalid_body", "invalid body"));
+    }
+    match value.get("confirmed_warnings") {
+        None | Some(serde_json::Value::Null) => Ok(Vec::new()),
+        Some(serde_json::Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for entry in arr {
+                let Some(s) = entry.as_str() else {
+                    return Err(bad_request("invalid_body", "invalid body"));
+                };
+                if s.is_empty() {
+                    return Err(bad_request("invalid_body", "invalid body"));
+                }
+                out.push(s.to_string());
+            }
+            Ok(out)
+        }
+        Some(_) => Err(bad_request("invalid_body", "invalid body")),
+    }
+}
+
+fn handle_jobs_confirm(req: &RawRequest, path: &str, state: &AppState) -> RawResponse {
     if state.deps.frozen {
         return conflict("frozen_mode");
     }
@@ -974,11 +1455,15 @@ fn handle_jobs_confirm(path: &str, state: &AppState) -> RawResponse {
         Some(id) => id,
         None => return not_found("unknown_job", "unknown job"),
     };
+    let approved = match parse_confirmed_warnings(req) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
     let mut jobs = match lock_or_500(state.jobs.lock()) {
         Ok(g) => g,
         Err(e) => return e,
     };
-    match jobs.confirm(id) {
+    match jobs.confirm_with_warnings(id, approved) {
         Ok(()) => http::json(202, &serde_json::json!({"job_id": id})),
         Err(WebError::NotFound) => not_found("unknown_job", "unknown job"),
         Err(e) => http::error_response(e, false),
@@ -1026,11 +1511,35 @@ fn handle_jobs_preview(req: &RawRequest, state: &AppState) -> RawResponse {
         Some(serde_json::Value::String(s)) => Some(s.clone()),
         Some(_) => return bad_request("invalid_body", "invalid body"),
     };
+    let items = match parse_items_field(&value) {
+        Ok(i) => i,
+        Err(e) => return e,
+    };
+    let thin = match parse_thin_field(&target, &value) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    if let Err(resp) = ensure_mutually_exclusive_options(sub.as_deref(), items.as_deref(), thin) {
+        return resp;
+    }
     if let Err(resp) = validate_target_and_sub(&target, sub.as_deref(), &state.deps) {
         return resp;
     }
+    if let Some(ref item_ids) = items {
+        if let Err(resp) = validate_selected_items(&target, item_ids, &state.deps) {
+            return resp;
+        }
+    }
+    let confirmations =
+        resolve_confirmations(&target, sub.as_deref(), items.as_deref(), thin, &state.deps);
     let id = match lock_or_500(state.jobs.lock()) {
-        Ok(mut jobs) => match jobs.submit_preview(&target, sub.as_deref()) {
+        Ok(mut jobs) => match jobs.submit_preview_with_options(
+            &target,
+            sub.as_deref(),
+            items,
+            thin,
+            confirmations,
+        ) {
             Ok(id) => {
                 let mut collector = DigestCollector::new("preview", &target);
                 let init = collector.record_init(&target, 1, Duration::ZERO);
@@ -1048,9 +1557,9 @@ fn handle_jobs_preview(req: &RawRequest, state: &AppState) -> RawResponse {
 }
 
 pub fn run_preview_job(state: &AppState, id: u64) {
-    let (target, sub) = match state.jobs.lock() {
-        Ok(jobs) => match jobs.get(id) {
-            Some(view) => (view.target, view.sub),
+    let (target, params) = match state.jobs.lock() {
+        Ok(jobs) => match jobs.clean_params(id) {
+            Some(pair) => pair,
             None => return,
         },
         Err(_) => return,
@@ -1068,38 +1577,70 @@ pub fn run_preview_job(state: &AppState, id: u64) {
             }
         });
         let reporter = WebProgressReporter::new(state, id, &collector, start);
-        let res = (state.deps.clean_by_name)(&target, sub.as_deref(), true, &reporter);
+        let res = invoke_clean(&state.deps, &target, &params, true, &reporter);
         drop(hb);
         res
     });
+    let confirmations = resolve_confirmations(
+        &target,
+        params.sub.as_deref(),
+        params.selected_items.as_deref(),
+        params.apfs_thin,
+        &state.deps,
+    );
     if let Ok(mut jobs) = state.jobs.lock() {
         match outcome {
             Ok(result) => {
                 let freed = result.bytes_freed;
                 let skipped = result.skipped.len();
-                if jobs.finish_preview(id, freed, skipped) {
+                let skipped_details = build_skipped_details(&result.skipped, &state.deps.home);
+                let sudo_commands = if target == "apfs-snapshot" {
+                    extract_apfs_sudo_commands(&result.skipped)
+                } else {
+                    Vec::new()
+                };
+                if jobs.finish_preview_with_details(
+                    id,
+                    freed,
+                    skipped,
+                    confirmations.clone(),
+                    skipped_details,
+                    sudo_commands,
+                ) {
                     jobs.push_event(
                         id,
                         format_event(
                             "preview",
-                            &serde_json::json!({"job_id": id, "freed_bytes": freed, "skipped": skipped})
-                                .to_string(),
+                            &serde_json::json!({
+                                "job_id": id,
+                                "freed_bytes": freed,
+                                "skipped": skipped,
+                                "confirmations_required": confirmations,
+                            })
+                            .to_string(),
                         ),
                     );
                     jobs.push_event(
                         id,
                         format_event(
                             "done",
-                            &serde_json::json!({"job_id": id, "state": "preview", "freed_bytes": freed, "skipped": skipped})
-                                .to_string(),
+                            &serde_json::json!({
+                                "job_id": id,
+                                "state": "preview",
+                                "freed_bytes": freed,
+                                "skipped": skipped,
+                            })
+                            .to_string(),
                         ),
                     );
                 }
             }
             Err(e) => {
                 eprintln!("[web] job {id} preview failed: {e:#}");
-                if jobs.fail_preview(id) {
-                    jobs.push_event(id, format_event("error", "preview failed"));
+                let summary = classify_error_summary(&e);
+                let msg = summary.message.clone();
+                if jobs.fail_preview_with_summary(id, summary) {
+                    jobs.push_event(id, format_event("error", &format!("preview failed: {msg}")));
                 }
             }
         }
@@ -1121,6 +1662,8 @@ fn parse_batch_items(value: &serde_json::Value) -> Result<Vec<BatchItemSpec>, Ra
             specs.push(BatchItemSpec {
                 target: s.to_string(),
                 sub: None,
+                items: None,
+                thin: None,
             });
         } else if let Some(obj) = entry.as_object() {
             let target = obj
@@ -1132,9 +1675,14 @@ fn parse_batch_items(value: &serde_json::Value) -> Result<Vec<BatchItemSpec>, Ra
                 Some(serde_json::Value::String(s)) => Some(s.clone()),
                 Some(_) => return Err(bad_request("invalid_body", "invalid body")),
             };
+            let items = parse_items_field(entry)?;
+            let thin = parse_thin_field(target, entry)?;
+            ensure_mutually_exclusive_options(sub.as_deref(), items.as_deref(), thin)?;
             specs.push(BatchItemSpec {
                 target: target.to_string(),
                 sub,
+                items,
+                thin,
             });
         } else {
             return Err(bad_request("invalid_body", "invalid body"));
@@ -1158,6 +1706,11 @@ fn handle_batches_create(req: &RawRequest, state: &AppState) -> RawResponse {
     for item in &items {
         if let Err(resp) = validate_target_and_sub(&item.target, item.sub.as_deref(), &state.deps) {
             return resp;
+        }
+        if let Some(ref item_ids) = item.items {
+            if let Err(resp) = validate_selected_items(&item.target, item_ids, &state.deps) {
+                return resp;
+            }
         }
     }
     let first_target = items[0].target.clone();
@@ -1256,27 +1809,53 @@ pub fn run_batch(state: &AppState, id: u64) {
                     batches.push_digest(id, d);
                 }
             }
-            let job_res = state
-                .jobs
-                .lock()
-                .ok()
-                .map(|mut jobs| jobs.submit(&item.target, item.sub.as_deref()));
+            let confirmations = resolve_confirmations(
+                &item.target,
+                item.sub.as_deref(),
+                item.items.as_deref(),
+                item.thin,
+                &state.deps,
+            );
+            let job_res = state.jobs.lock().ok().map(|mut jobs| {
+                jobs.submit_with_options(
+                    &item.target,
+                    item.sub.as_deref(),
+                    item.items.clone(),
+                    item.thin,
+                    confirmations.clone(),
+                )
+            });
             let item_result = match job_res {
                 Some(Ok(job_id)) => {
-                    let outcome = (state.deps.clean_by_name)(
-                        &item.target,
-                        item.sub.as_deref(),
-                        true,
-                        &reporter,
-                    );
+                    let params = WebCleanParams {
+                        sub: item.sub.clone(),
+                        selected_items: item.items.clone(),
+                        approved_confirmations: Vec::new(),
+                        apfs_thin: item.thin,
+                    };
+                    let outcome = invoke_clean(&state.deps, &item.target, &params, true, &reporter);
                     match outcome {
                         Ok(res) => {
                             let freed = res.bytes_freed;
                             let skipped = res.skipped.len();
+                            let skipped_details =
+                                build_skipped_details(&res.skipped, &state.deps.home);
+                            let sudo_commands = if item.target == "apfs-snapshot" {
+                                extract_apfs_sudo_commands(&res.skipped)
+                            } else {
+                                Vec::new()
+                            };
                             cumulative_bytes = cumulative_bytes.saturating_add(freed);
                             any_ok = true;
                             if let Ok(mut jobs) = state.jobs.lock() {
-                                jobs.set_preview(job_id, freed, skipped);
+                                jobs.set_preview_details(
+                                    job_id,
+                                    freed,
+                                    skipped,
+                                    confirmations.clone(),
+                                    skipped_details,
+                                    sudo_commands,
+                                );
                                 jobs.push_event(
                                     job_id,
                                     format_event(
@@ -1292,8 +1871,10 @@ pub fn run_batch(state: &AppState, id: u64) {
                                 preview: Some(PreviewSummary {
                                     freed_bytes: freed,
                                     skipped,
+                                    confirmations_required: confirmations,
                                 }),
                                 error: None,
+                                error_summary: None,
                             }
                         }
                         Err(e) => {
@@ -1304,12 +1885,14 @@ pub fn run_batch(state: &AppState, id: u64) {
                             if let Ok(mut jobs) = state.jobs.lock() {
                                 let _ = jobs.cancel(job_id);
                             }
+                            let summary = classify_error_summary(&e);
                             BatchItemResult {
                                 target: item.target.clone(),
                                 sub: item.sub.clone(),
                                 job_id: None,
                                 preview: None,
-                                error: Some("preview failed".to_string()),
+                                error: Some(summary.message.clone()),
+                                error_summary: Some(summary),
                             }
                         }
                     }
@@ -1320,6 +1903,7 @@ pub fn run_batch(state: &AppState, id: u64) {
                     job_id: None,
                     preview: None,
                     error: Some(code.to_string()),
+                    error_summary: None,
                 },
                 _ => BatchItemResult {
                     target: item.target.clone(),
@@ -1327,6 +1911,7 @@ pub fn run_batch(state: &AppState, id: u64) {
                     job_id: None,
                     preview: None,
                     error: Some("internal".to_string()),
+                    error_summary: None,
                 },
             };
             if let Ok(mut batches) = state.batches.lock() {
@@ -1359,10 +1944,10 @@ pub fn run_batch(state: &AppState, id: u64) {
 pub fn run_job(state: &AppState, id: u64) {
     let start = Instant::now();
     let collector = Mutex::new(DigestCollector::new("clean", ""));
-    let (target, sub) = match state.jobs.lock() {
+    let (target, params) = match state.jobs.lock() {
         Ok(mut jobs) => {
-            let (target, sub) = match jobs.get(id) {
-                Some(view) => (view.target, view.sub),
+            let (target, params) = match jobs.clean_params(id) {
+                Some(pair) => pair,
                 None => return,
             };
             jobs.push_event(id, format_event("started", "running"));
@@ -1370,7 +1955,7 @@ pub fn run_job(state: &AppState, id: u64) {
                 let init = c.record_init(&target, 0, Duration::ZERO);
                 jobs.push_digest(id, init);
             }
-            (target, sub)
+            (target, params)
         }
         Err(_) => return,
     };
@@ -1382,7 +1967,7 @@ pub fn run_job(state: &AppState, id: u64) {
             }
         });
         let reporter = WebProgressReporter::new(state, id, &collector, start);
-        let res = (state.deps.clean_by_name)(&target, sub.as_deref(), false, &reporter);
+        let res = invoke_clean(&state.deps, &target, &params, false, &reporter);
         drop(hb);
         res
     });
@@ -1391,7 +1976,21 @@ pub fn run_job(state: &AppState, id: u64) {
             Ok(result) => {
                 let freed = result.bytes_freed;
                 let skipped = result.skipped.len();
-                jobs.finish(id, freed, skipped, result.uses_trash);
+                let skipped_details = build_skipped_details(&result.skipped, &state.deps.home);
+                let sudo_commands = if target == "apfs-snapshot" {
+                    extract_apfs_sudo_commands(&result.skipped)
+                } else {
+                    Vec::new()
+                };
+                jobs.finish_with_details(
+                    id,
+                    freed,
+                    skipped,
+                    result.uses_trash,
+                    skipped_details,
+                    None,
+                    sudo_commands,
+                );
                 jobs.push_event(
                     id,
                     format_event("done", &format!("freed_bytes {freed} skipped {skipped}")),
@@ -1399,8 +1998,10 @@ pub fn run_job(state: &AppState, id: u64) {
             }
             Err(e) => {
                 eprintln!("[web] job {id} clean failed: {e:#}");
-                jobs.push_event(id, format_event("error", "clean failed"));
-                jobs.finish(id, 0, 0, false);
+                let summary = classify_error_summary(&e);
+                let msg = summary.message.clone();
+                jobs.push_event(id, format_event("error", &format!("clean failed: {msg}")));
+                jobs.finish_with_details(id, 0, 0, false, Vec::new(), Some(summary), Vec::new());
             }
         }
     }
@@ -1804,6 +2405,9 @@ pub fn handle_api(req: &RawRequest, state: &AppState, now_secs: u64) -> RawRespo
             http::json(202, &serde_json::json!({"accepted": true}))
         }
         (HttpMethod::Get, "/api/views/targets") => handle_views_targets(state),
+        (HttpMethod::Get, path) if target_items_name_from(path).is_some() => {
+            handle_targets_items(path, state)
+        }
         (HttpMethod::Get, "/api/views/history") => handle_views_history(state),
         (HttpMethod::Get, "/api/views/doctor") => handle_views_doctor(state),
         (HttpMethod::Get, "/api/views/explore-map") => handle_views_explore_map(),
@@ -1838,7 +2442,7 @@ pub fn handle_api(req: &RawRequest, state: &AppState, now_secs: u64) -> RawRespo
         (HttpMethod::Post, path)
             if path.starts_with("/api/jobs/") && path.ends_with("/confirm") =>
         {
-            handle_jobs_confirm(path, state)
+            handle_jobs_confirm(req, path, state)
         }
         (HttpMethod::Post, path) if path.starts_with("/api/jobs/") && path.ends_with("/cancel") => {
             handle_jobs_cancel(path, state)
@@ -1871,6 +2475,7 @@ mod tests {
             target_count: 1,
             list_cleaners: Arc::new(Vec::new),
             clean_by_name: Arc::new(|_, _, _, _| anyhow::bail!("not implemented")),
+            clean_with_options: None,
             target_list: vec![("uv".to_string(), "Uv cache".to_string())],
             hint_runner: Arc::new(crate::test_helpers::MockRunner::new()),
             config_path: dir.path().join("config.toml"),
@@ -3112,5 +3717,652 @@ mod tests {
             "cancelled job should not get spurious error event: {:?}",
             view.events_tail
         );
+    }
+
+    struct StubSelectableCleaner {
+        items: Vec<crate::cleaner::SelectableItem>,
+        confirmations: Vec<ConfirmationRequirement>,
+    }
+
+    impl crate::cleaner::Cleaner for StubSelectableCleaner {
+        fn name(&self) -> &'static str {
+            "library-caches"
+        }
+        fn detect(&self) -> crate::cleaner::ScanResult {
+            crate::cleaner::ScanResult::new(
+                "library-caches",
+                crate::cleaner::ScanStatus::Pruneable(1024),
+            )
+        }
+        fn supports_item_selection(&self) -> bool {
+            true
+        }
+        fn selectable_items(&self) -> anyhow::Result<Vec<crate::cleaner::SelectableItem>> {
+            Ok(self.items.clone())
+        }
+        fn web_confirmations(
+            &self,
+            _selected_items: Option<&[String]>,
+            _sub: Option<&str>,
+        ) -> Vec<ConfirmationRequirement> {
+            self.confirmations.clone()
+        }
+        fn clean(
+            &self,
+            _dry_run: bool,
+            _reporter: &dyn crate::progress::ProgressReporter,
+            _opts: &crate::cleaner::CleanOptions,
+        ) -> anyhow::Result<crate::cleaner::CleanResult> {
+            Ok(crate::cleaner::CleanResult::empty("library-caches"))
+        }
+    }
+
+    struct StubPlainCleaner;
+
+    impl crate::cleaner::Cleaner for StubPlainCleaner {
+        fn name(&self) -> &'static str {
+            "uv"
+        }
+        fn detect(&self) -> crate::cleaner::ScanResult {
+            crate::cleaner::ScanResult::new("uv", crate::cleaner::ScanStatus::Clean)
+        }
+        fn clean(
+            &self,
+            _dry_run: bool,
+            _reporter: &dyn crate::progress::ProgressReporter,
+            _opts: &crate::cleaner::CleanOptions,
+        ) -> anyhow::Result<crate::cleaner::CleanResult> {
+            Ok(crate::cleaner::CleanResult::empty("uv"))
+        }
+    }
+
+    #[test]
+    fn targets_items_endpoint_respects_support_unknown_and_frozen() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut deps = test_deps_in(&tmp);
+        deps.frozen = true;
+        deps.target_list = vec![
+            ("uv".to_string(), "Uv cache".to_string()),
+            ("library-caches".to_string(), "App caches".to_string()),
+        ];
+        deps.list_cleaners = Arc::new(|| {
+            vec![
+                Box::new(StubPlainCleaner),
+                Box::new(StubSelectableCleaner {
+                    items: vec![crate::cleaner::SelectableItem {
+                        id: "com.example.foo".to_string(),
+                        label: "Example Foo".to_string(),
+                        detail: Some("com.example.foo".to_string()),
+                        size_bytes: Some(4096),
+                        default_selected: false,
+                        running: false,
+                        warning: None,
+                    }],
+                    confirmations: Vec::new(),
+                }),
+            ]
+        });
+        let state = test_state_with_deps(deps);
+        let token = state.token.hex();
+
+        let ok = handle_api(
+            &get("/api/targets/library-caches/items", 8471, &token),
+            &state,
+            0,
+        );
+        assert_eq!(ok.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&ok.body).unwrap();
+        assert_eq!(v["target"], "library-caches");
+        assert_eq!(v["supports_items"], true);
+        assert_eq!(v["items"][0]["id"], "com.example.foo");
+
+        let plain = handle_api(&get("/api/targets/uv/items", 8471, &token), &state, 0);
+        assert_eq!(plain.status, 400);
+        let pv: serde_json::Value = serde_json::from_slice(&plain.body).unwrap();
+        assert_eq!(pv["error"]["code"], "items_not_supported");
+
+        let all_resp = handle_api(&get("/api/targets/all/items", 8471, &token), &state, 0);
+        assert_eq!(all_resp.status, 400);
+        let av: serde_json::Value = serde_json::from_slice(&all_resp.body).unwrap();
+        assert_eq!(av["error"]["code"], "unsupported_target");
+
+        let unknown = handle_api(&get("/api/targets/nope/items", 8471, &token), &state, 0);
+        assert_eq!(unknown.status, 404);
+        let uv: serde_json::Value = serde_json::from_slice(&unknown.body).unwrap();
+        assert_eq!(uv["error"]["code"], "unknown_target");
+    }
+
+    #[test]
+    fn jobs_create_validates_items_allowlist_and_deduplicates_order() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let captured: Arc<Mutex<Vec<Option<Vec<String>>>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap = Arc::clone(&captured);
+        let mut deps = test_deps_in(&tmp);
+        deps.target_list = vec![
+            ("uv".to_string(), "Uv cache".to_string()),
+            ("library-caches".to_string(), "App caches".to_string()),
+            ("hints".to_string(), "Hints".to_string()),
+        ];
+        deps.list_cleaners = Arc::new(|| {
+            vec![
+                Box::new(StubPlainCleaner),
+                Box::new(StubSelectableCleaner {
+                    items: vec![
+                        crate::cleaner::SelectableItem {
+                            id: "item-a".to_string(),
+                            label: "A".to_string(),
+                            detail: None,
+                            size_bytes: Some(100),
+                            default_selected: false,
+                            running: false,
+                            warning: None,
+                        },
+                        crate::cleaner::SelectableItem {
+                            id: "item-b".to_string(),
+                            label: "B".to_string(),
+                            detail: None,
+                            size_bytes: Some(200),
+                            default_selected: false,
+                            running: false,
+                            warning: None,
+                        },
+                    ],
+                    confirmations: Vec::new(),
+                }),
+            ]
+        });
+        deps.clean_with_options = Some(Arc::new(move |_, params, _, _| {
+            cap.lock().unwrap().push(params.selected_items.clone());
+            Ok(crate::cleaner::CleanResult::freed(
+                "library-caches",
+                200,
+                false,
+            ))
+        }));
+        let state = test_state_with_deps(deps);
+        let token = state.token.hex();
+
+        // Empty array -> 400 invalid_body
+        let empty = handle_api(
+            &post(
+                "/api/jobs",
+                br#"{"target":"library-caches","items":[],"dry_run":true}"#.to_vec(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(empty.status, 400);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&empty.body).unwrap()["error"]["code"],
+            "invalid_body"
+        );
+
+        // Non-string element -> 400 invalid_body
+        let bad_elem = handle_api(
+            &post(
+                "/api/jobs",
+                br#"{"target":"library-caches","items":[123],"dry_run":true}"#.to_vec(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(bad_elem.status, 400);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bad_elem.body).unwrap()["error"]["code"],
+            "invalid_body"
+        );
+
+        // > 500 items -> 400 invalid_body
+        let many: Vec<String> = (0..501).map(|i| format!("item-{i}")).collect();
+        let many_body = serde_json::json!({
+            "target": "library-caches",
+            "items": many,
+            "dry_run": true,
+        });
+        let too_many = handle_api(
+            &post(
+                "/api/jobs",
+                serde_json::to_vec(&many_body).unwrap(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(too_many.status, 400);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&too_many.body).unwrap()["error"]["code"],
+            "invalid_body"
+        );
+
+        // sub + items -> 400 invalid_body
+        let both = handle_api(
+            &post(
+                "/api/jobs",
+                br#"{"target":"hints","sub":"Microsoft Edge","items":["Microsoft Edge"],"dry_run":true}"#.to_vec(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(both.status, 400);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&both.body).unwrap()["error"]["code"],
+            "invalid_body"
+        );
+
+        // Non-selectable target -> 400 items_not_supported
+        let not_sup = handle_api(
+            &post(
+                "/api/jobs",
+                br#"{"target":"uv","items":["anything"],"dry_run":true}"#.to_vec(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(not_sup.status, 400);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&not_sup.body).unwrap()["error"]["code"],
+            "items_not_supported"
+        );
+
+        // Traversal / unknown item -> 400 invalid_item
+        for bad in ["../etc", "/etc/passwd", "not-listed"] {
+            let body = serde_json::json!({
+                "target": "library-caches",
+                "items": [bad],
+                "dry_run": true,
+            });
+            let r = handle_api(
+                &post(
+                    "/api/jobs",
+                    serde_json::to_vec(&body).unwrap(),
+                    8471,
+                    &token,
+                ),
+                &state,
+                0,
+            );
+            assert_eq!(r.status, 400, "item {bad}");
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&r.body).unwrap()["error"]["code"],
+                "invalid_item",
+                "item {bad}"
+            );
+        }
+
+        // Valid items with duplicates preserve first-seen order
+        let ok = handle_api(
+            &post(
+                "/api/jobs",
+                br#"{"target":"library-caches","items":["item-b","item-a","item-b"],"dry_run":true}"#.to_vec(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(ok.status, 202);
+        let calls = captured.lock().unwrap();
+        assert_eq!(
+            calls[0],
+            Some(vec!["item-b".to_string(), "item-a".to_string()])
+        );
+    }
+
+    #[test]
+    fn thin_validation_and_confirmation_gate_enforced() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        #[allow(clippy::type_complexity)]
+        let captured: Arc<Mutex<Vec<(Option<(u64, u32)>, Vec<String>, bool)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let cap = Arc::clone(&captured);
+        let mut deps = test_deps_in(&tmp);
+        deps.target_list = vec![
+            ("uv".to_string(), "Uv".to_string()),
+            ("apfs-snapshot".to_string(), "APFS".to_string()),
+        ];
+        deps.clean_with_options = Some(Arc::new(move |_, params, dry, _| {
+            cap.lock().unwrap().push((
+                params.apfs_thin,
+                params.approved_confirmations.clone(),
+                dry,
+            ));
+            Ok(crate::cleaner::CleanResult::empty("apfs-snapshot"))
+        }));
+        let state = test_state_with_deps(deps);
+        let token = state.token.hex();
+
+        // Reject thin on non-apfs target, invalid size, invalid urgency
+        for bad in [
+            br#"{"target":"uv","thin":{"size":"1GB","urgency":3},"dry_run":true}"#.as_slice(),
+            br#"{"target":"apfs-snapshot","thin":{"size":"0GB","urgency":3},"dry_run":true}"#
+                .as_slice(),
+            br#"{"target":"apfs-snapshot","thin":{"size":"1GB","urgency":5},"dry_run":true}"#
+                .as_slice(),
+        ] {
+            let r = handle_api(&post("/api/jobs", bad.to_vec(), 8471, &token), &state, 0);
+            assert_eq!(r.status, 400);
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&r.body).unwrap()["error"]["code"],
+                "invalid_body"
+            );
+        }
+
+        // Valid urgency 4 thin preview populates confirmations_required
+        let resp = handle_api(
+            &post(
+                "/api/jobs",
+                br#"{"target":"apfs-snapshot","thin":{"size":"1GB","urgency":4},"dry_run":true}"#
+                    .to_vec(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(resp.status, 202);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        let id = v["job_id"].as_u64().unwrap();
+        assert_eq!(
+            v["preview"]["confirmations_required"][0]["id"],
+            "apfs_snapshot_urgency_4"
+        );
+
+        // Confirm without confirmed_warnings -> 400 confirmation_required and stays preview
+        let deny = handle_api(
+            &post(&format!("/api/jobs/{id}/confirm"), Vec::new(), 8471, &token),
+            &state,
+            0,
+        );
+        assert_eq!(deny.status, 400);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&deny.body).unwrap()["error"]["code"],
+            "confirmation_required"
+        );
+        assert_eq!(state.jobs.lock().unwrap().get(id).unwrap().state, "preview");
+
+        // Confirm with malformed JSON -> 400 invalid_body
+        let bad_json = handle_api(
+            &post(
+                &format!("/api/jobs/{id}/confirm"),
+                b"not-json".to_vec(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(bad_json.status, 400);
+
+        // Confirm with matching confirmed_warnings -> 202 and run_job forwards approved IDs
+        let allow = handle_api(
+            &post(
+                &format!("/api/jobs/{id}/confirm"),
+                br#"{"confirmed_warnings":["apfs_snapshot_urgency_4"]}"#.to_vec(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(allow.status, 202);
+        run_job(&state, id);
+
+        let calls = captured.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0], (Some((1_000_000_000, 4)), vec![], true));
+        assert_eq!(
+            calls[1],
+            (
+                Some((1_000_000_000, 4)),
+                vec!["apfs_snapshot_urgency_4".to_string()],
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn preview_and_batches_forward_thin_confirmations_and_reject_invalid_items() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut deps = test_deps_in(&tmp);
+        deps.target_list = vec![
+            ("uv".to_string(), "Uv".to_string()),
+            ("apfs-snapshot".to_string(), "APFS".to_string()),
+        ];
+        deps.list_cleaners = Arc::new(|| vec![Box::new(StubPlainCleaner)]);
+        deps.clean_with_options = Some(Arc::new(|_, _, _, _| {
+            Ok(crate::cleaner::CleanResult::empty("apfs-snapshot"))
+        }));
+        let state = test_state_with_deps(deps);
+        let token = state.token.hex();
+
+        let p_resp = handle_api(
+            &post(
+                "/api/jobs/preview",
+                br#"{"target":"apfs-snapshot","thin":{"size":"500MB","urgency":4}}"#.to_vec(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(p_resp.status, 202);
+        let pid = serde_json::from_slice::<serde_json::Value>(&p_resp.body).unwrap()["job_id"]
+            .as_u64()
+            .unwrap();
+        run_preview_job(&state, pid);
+        let view = state.jobs.lock().unwrap().get(pid).unwrap();
+        assert_eq!(view.state, "preview");
+        assert_eq!(view.confirmations_required[0].id, "apfs_snapshot_urgency_4");
+
+        // Batch rejects items on unsupported cleaner
+        let bad_batch = handle_api(
+            &post(
+                "/api/batches",
+                br#"{"items":[{"target":"uv","items":["foo"]}]}"#.to_vec(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(bad_batch.status, 400);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bad_batch.body).unwrap()["error"]["code"],
+            "items_not_supported"
+        );
+
+        // Batch with apfs-snapshot thin urgency 4 populates preview confirmations_required
+        let b_resp = handle_api(
+            &post(
+                "/api/batches",
+                br#"{"items":[{"target":"apfs-snapshot","thin":{"size":"1GB","urgency":4}}]}"#
+                    .to_vec(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(b_resp.status, 202);
+        let bid = serde_json::from_slice::<serde_json::Value>(&b_resp.body).unwrap()["batch_id"]
+            .as_u64()
+            .unwrap();
+        run_batch(&state, bid);
+        let bv = state.batches.lock().unwrap().get(bid).unwrap();
+        assert_eq!(bv.state, "ready");
+        let confs = &bv.results[0]
+            .preview
+            .as_ref()
+            .unwrap()
+            .confirmations_required;
+        assert_eq!(confs[0].id, "apfs_snapshot_urgency_4");
+    }
+
+    #[test]
+    fn skipped_details_and_sudo_commands_and_error_summary_sanitize_and_classify() {
+        let home = Path::new("/Users/alice");
+        assert_eq!(
+            sanitize_skipped_path(Path::new("/Users/alice/Library/Caches/com.foo"), home),
+            "~/Library/Caches/com.foo"
+        );
+        assert_eq!(
+            sanitize_skipped_path(Path::new("2026-05-10-120000"), home),
+            "2026-05-10-120000"
+        );
+        assert_eq!(
+            sanitize_skipped_path(Path::new("/var/folders/ab/cdef/T/secret.bin"), home),
+            "secret.bin"
+        );
+
+        let entries = vec![
+            SkippedEntry {
+                path: PathBuf::from("/Users/alice/Library/Caches/locked"),
+                reason: SkipCause::Delete(DeleteError::PermissionDenied(std::io::Error::from(
+                    std::io::ErrorKind::PermissionDenied,
+                ))),
+            },
+            SkippedEntry {
+                path: PathBuf::from("/Users/alice/Library/Caches/busy"),
+                reason: SkipCause::Delete(DeleteError::Busy(std::io::Error::from(
+                    std::io::ErrorKind::WouldBlock,
+                ))),
+            },
+            SkippedEntry {
+                path: PathBuf::from("/Users/alice/Library/Caches/trash"),
+                reason: SkipCause::Delete(DeleteError::TrashRefused("refused".to_string())),
+            },
+            SkippedEntry {
+                path: PathBuf::from("/tmp/secret/io"),
+                reason: SkipCause::Delete(DeleteError::Io(std::io::Error::other("io"))),
+            },
+            SkippedEntry {
+                path: PathBuf::from("2026-05-10-120000"),
+                reason: SkipCause::Reason(
+                    "blocked by /Users/bob/app and /var/folders/xx/yy/T/file.tmp".to_string(),
+                ),
+            },
+        ];
+        let details = build_skipped_details(&entries, home);
+        assert_eq!(details[0].path, "~/Library/Caches/locked");
+        assert_eq!(details[0].category, "permission_denied");
+        assert_eq!(details[1].category, "busy");
+        assert_eq!(details[2].category, "trash_refused");
+        assert_eq!(details[3].path, "io");
+        assert_eq!(details[3].category, "reason");
+        assert_eq!(details[4].path, "2026-05-10-120000");
+        assert!(!details[4].reason.contains("/Users/bob"));
+        assert!(!details[4].reason.contains("/var/folders"));
+        assert!(details[4].reason.contains("file.tmp"));
+
+        let sudo_entries = vec![
+            SkippedEntry {
+                path: PathBuf::from("2026-05-10-120000"),
+                reason: SkipCause::Reason("must be root".to_string()),
+            },
+            SkippedEntry {
+                path: PathBuf::from("2026-05-10-120000"),
+                reason: SkipCause::Reason("duplicate".to_string()),
+            },
+            SkippedEntry {
+                path: PathBuf::from("2026-05-10-120000; rm -rf /"),
+                reason: SkipCause::Reason("injected".to_string()),
+            },
+        ];
+        assert_eq!(
+            extract_apfs_sudo_commands(&sudo_entries),
+            vec!["sudo tmutil deletelocalsnapshots 2026-05-10-120000"]
+        );
+
+        let perm_err = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "/var/folders/secret/key",
+        ));
+        let perm_sum = classify_error_summary(&perm_err);
+        assert_eq!(perm_sum.category, "permission");
+        assert!(!perm_sum.message.contains("/var/folders"));
+
+        let nf_err = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "/tmp/missing_tool",
+        ));
+        let nf_sum = classify_error_summary(&nf_err);
+        assert_eq!(nf_sum.category, "not_found");
+        assert!(!nf_sum.message.contains("/tmp"));
+
+        let other_err = anyhow::anyhow!("panic at /Users/alice/.env SECRET_KEY=123");
+        let other_sum = classify_error_summary(&other_err);
+        assert_eq!(other_sum.category, "command_failed");
+        assert!(!other_sum.message.contains("SECRET_KEY"));
+        assert!(!other_sum.message.contains("/Users/alice"));
+    }
+
+    #[test]
+    fn run_job_exposes_sudo_commands_and_error_summary_via_jobs_get() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut deps = test_deps_in(&tmp);
+        deps.target_list = vec![
+            ("apfs-snapshot".to_string(), "APFS".to_string()),
+            ("uv".to_string(), "Uv".to_string()),
+        ];
+        deps.clean_with_options = Some(Arc::new(|target, _, dry, _| {
+            if dry {
+                return Ok(crate::cleaner::CleanResult::empty("uv"));
+            }
+            if target == "apfs-snapshot" {
+                return Ok(crate::cleaner::CleanResult {
+                    name: "apfs-snapshot",
+                    bytes_freed: 0,
+                    uses_trash: false,
+                    skipped: vec![SkippedEntry {
+                        path: PathBuf::from("2026-05-10-120000"),
+                        reason: SkipCause::Reason("must be root".to_string()),
+                    }],
+                });
+            }
+            Err(anyhow::Error::new(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "/var/folders/secret/path",
+            )))
+        }));
+        let state = test_state_with_deps(deps);
+        let token = state.token.hex();
+
+        let snap_id = state
+            .jobs
+            .lock()
+            .unwrap()
+            .submit("apfs-snapshot", None)
+            .unwrap();
+        state.jobs.lock().unwrap().confirm(snap_id).unwrap();
+        run_job(&state, snap_id);
+        let snap_resp = handle_api(
+            &get(&format!("/api/jobs/{snap_id}"), 8471, &token),
+            &state,
+            0,
+        );
+        let sv: serde_json::Value = serde_json::from_slice(&snap_resp.body).unwrap();
+        assert_eq!(
+            sv["job"]["sudo_commands"][0],
+            "sudo tmutil deletelocalsnapshots 2026-05-10-120000"
+        );
+        assert_eq!(sv["job"]["skipped_details"][0]["path"], "2026-05-10-120000");
+
+        let uv_id = state.jobs.lock().unwrap().submit("uv", None).unwrap();
+        state.jobs.lock().unwrap().confirm(uv_id).unwrap();
+        run_job(&state, uv_id);
+        let uv_resp = handle_api(&get(&format!("/api/jobs/{uv_id}"), 8471, &token), &state, 0);
+        let uv: serde_json::Value = serde_json::from_slice(&uv_resp.body).unwrap();
+        assert_eq!(uv["job"]["error_summary"]["category"], "permission");
+        let serialized = serde_json::to_string(&uv["job"]).unwrap();
+        assert!(!serialized.contains("/var/folders"));
     }
 }

@@ -37,18 +37,24 @@ fn setup_home() -> tempfile::TempDir {
 }
 
 fn spawn(extra: &[&str], tmp: tempfile::TempDir) -> Server {
+    spawn_with_env(extra, tmp, &[])
+}
+
+fn spawn_with_env(extra: &[&str], tmp: tempfile::TempDir, envs: &[(&str, &str)]) -> Server {
     let bin = assert_cmd::cargo::cargo_bin("sasurahime");
-    let mut child = Command::new(bin)
-        .arg("web")
+    let mut cmd = Command::new(bin);
+    cmd.arg("web")
         .arg("--no-open")
         .arg("--port")
         .arg("0")
         .args(extra)
         .env("HOME", tmp.path())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("spawn server");
+        .stderr(std::process::Stdio::piped());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().expect("spawn server");
     let stderr = child.stderr.take().expect("stderr");
     let mut reader = BufReader::new(stderr);
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -1528,6 +1534,312 @@ fn jobs_events_stream_delivers_digest_during_execution() {
         !text.contains("/var/folders") && !text.contains("/tmp/"),
         "must not leak full OS path in SSE digest: {text}"
     );
+
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn e2e_interactive_item_selection_endpoint_allowlist_and_subset_clean() {
+    let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
+    let tmp = setup_home();
+    let caches = tmp.path().join("Library/Caches");
+    let ts_dir = caches.join("typescript");
+    let gopls_dir = caches.join("gopls");
+    std::fs::create_dir_all(&ts_dir).expect("ts dir");
+    std::fs::create_dir_all(&gopls_dir).expect("gopls dir");
+    let payload = vec![0u8; 65 * 1024 * 1024];
+    std::fs::write(ts_dir.join("cache.bin"), &payload).expect("ts cache");
+    std::fs::write(gopls_dir.join("cache.bin"), &payload).expect("gopls cache");
+
+    // 1) --frozen mode allows GET /api/targets/:name/items and rejects uv with 400 items_not_supported
+    let tmp_frozen = setup_home();
+    let f_caches = tmp_frozen.path().join("Library/Caches");
+    std::fs::create_dir_all(f_caches.join("typescript")).expect("frozen ts");
+    std::fs::write(f_caches.join("typescript/cache.bin"), &payload).expect("frozen ts file");
+    let mut frozen_server = spawn(&["--frozen"], tmp_frozen);
+    let frozen_token = exchange(&frozen_server);
+    let (st, _, body) = get(
+        frozen_server.port,
+        "/api/targets/library-caches/items",
+        Some(&frozen_token),
+    );
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+    let fv = json_body(&body);
+    assert_eq!(fv["supports_items"], true);
+    assert!(fv["items"]
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|i| i["id"] == "typescript")));
+    let (st_uv, _, uv_body) = get(
+        frozen_server.port,
+        "/api/targets/uv/items",
+        Some(&frozen_token),
+    );
+    assert_eq!(st_uv, 400);
+    assert_eq!(json_body(&uv_body)["error"]["code"], "items_not_supported");
+    let _ = frozen_server.child.kill();
+    let _ = frozen_server.child.wait();
+
+    // 2) Normal mode: list items, reject traversal item, clean only selected subset
+    let mut server = spawn(&[], tmp);
+    let token = exchange(&server);
+
+    let (st, _, body) = get(
+        server.port,
+        "/api/targets/library-caches/items",
+        Some(&token),
+    );
+    assert_eq!(st, 200);
+    let items_json = json_body(&body);
+    let items = items_json["items"].as_array().expect("items array");
+    assert!(items.iter().any(|i| i["id"] == "typescript"));
+    assert!(items.iter().any(|i| i["id"] == "gopls"));
+
+    let (bad_st, _, bad_body) = post_json(
+        server.port,
+        "/api/jobs",
+        Some(&token),
+        br#"{"target":"library-caches","items":["../etc"],"dry_run":true}"#,
+    );
+    assert_eq!(bad_st, 400);
+    assert_eq!(json_body(&bad_body)["error"]["code"], "invalid_item");
+
+    let (create_st, _, create_body) = post_json(
+        server.port,
+        "/api/jobs",
+        Some(&token),
+        br#"{"target":"library-caches","items":["typescript"],"dry_run":true}"#,
+    );
+    assert_eq!(create_st, 202, "{}", String::from_utf8_lossy(&create_body));
+    let created = json_body(&create_body);
+    let job_id = created["job_id"].as_u64().expect("job_id");
+    assert!(
+        created["preview"]["freed_bytes"].as_u64().unwrap_or(0) > 0,
+        "expected preview freed_bytes > 0: {created}"
+    );
+
+    let (confirm_st, _, confirm_body) = post_json(
+        server.port,
+        &format!("/api/jobs/{job_id}/confirm"),
+        Some(&token),
+        &[],
+    );
+    assert_eq!(
+        confirm_st,
+        202,
+        "{}",
+        String::from_utf8_lossy(&confirm_body)
+    );
+    poll_until(Duration::from_secs(60), Duration::from_millis(200), || {
+        let (s, _, b) = get(server.port, &format!("/api/jobs/{job_id}"), Some(&token));
+        s == 200 && json_body(&b)["job"]["state"] == "done"
+    });
+
+    assert!(
+        !ts_dir.exists(),
+        "selected typescript cache must be deleted"
+    );
+    assert!(
+        gopls_dir.exists(),
+        "unselected gopls cache must be preserved"
+    );
+
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn e2e_apfs_thin_urgency4_confirmation_gate_and_sudo_commands() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = setup_home();
+    let stub_bin = tmp.path().join("stub-bin");
+    std::fs::create_dir_all(&stub_bin).expect("stub bin");
+    let tmutil_path = stub_bin.join("tmutil");
+    std::fs::write(
+        &tmutil_path,
+        r#"#!/bin/sh
+case "$1" in
+  listlocalsnapshots)
+    echo "Snapshots for disk /:"
+    echo "com.apple.TimeMachine.2026-05-10-120000.local"
+    exit 0
+    ;;
+  thinlocalsnapshots)
+    exit 0
+    ;;
+  deletelocalsnapshots)
+    echo "must be root" >&2
+    exit 1
+    ;;
+esac
+exit 0
+"#,
+    )
+    .expect("write stub tmutil");
+    std::fs::set_permissions(&tmutil_path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod tmutil");
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let custom_path = format!("{}:{orig_path}", stub_bin.display());
+    let mut server = spawn_with_env(&[], tmp, &[("PATH", &custom_path)]);
+    let token = exchange(&server);
+
+    // Part A: Urgency 4 confirmation gate
+    let (st, _, body) = post_json(
+        server.port,
+        "/api/jobs",
+        Some(&token),
+        br#"{"target":"apfs-snapshot","dry_run":true,"thin":{"size":"1GB","urgency":4}}"#,
+    );
+    assert_eq!(st, 202, "{}", String::from_utf8_lossy(&body));
+    let v = json_body(&body);
+    let job_id = v["job_id"].as_u64().expect("job_id");
+    assert_eq!(
+        v["preview"]["confirmations_required"][0]["id"],
+        "apfs_snapshot_urgency_4"
+    );
+
+    let (deny_st, _, deny_body) = post_json(
+        server.port,
+        &format!("/api/jobs/{job_id}/confirm"),
+        Some(&token),
+        &[],
+    );
+    assert_eq!(deny_st, 400);
+    assert_eq!(
+        json_body(&deny_body)["error"]["code"],
+        "confirmation_required"
+    );
+
+    let (get_st, _, get_body) = get(server.port, &format!("/api/jobs/{job_id}"), Some(&token));
+    assert_eq!(get_st, 200);
+    assert_eq!(json_body(&get_body)["job"]["state"], "preview");
+
+    let (ok_st, _, ok_body) = post_json(
+        server.port,
+        &format!("/api/jobs/{job_id}/confirm"),
+        Some(&token),
+        br#"{"confirmed_warnings":["apfs_snapshot_urgency_4"]}"#,
+    );
+    assert_eq!(ok_st, 202, "{}", String::from_utf8_lossy(&ok_body));
+    poll_until(Duration::from_secs(30), Duration::from_millis(150), || {
+        let (s, _, b) = get(server.port, &format!("/api/jobs/{job_id}"), Some(&token));
+        s == 200 && json_body(&b)["job"]["state"] == "done"
+    });
+
+    // Part B: Selected snapshot delete failure exposes validated sudo_commands
+    let (snap_st, _, snap_body) = post_json(
+        server.port,
+        "/api/jobs",
+        Some(&token),
+        br#"{"target":"apfs-snapshot","items":["com.apple.TimeMachine.2026-05-10-120000.local"],"dry_run":true}"#,
+    );
+    assert_eq!(snap_st, 202, "{}", String::from_utf8_lossy(&snap_body));
+    let snap_id = json_body(&snap_body)["job_id"]
+        .as_u64()
+        .expect("snap job_id");
+    let (c_st, _, _) = post_json(
+        server.port,
+        &format!("/api/jobs/{snap_id}/confirm"),
+        Some(&token),
+        &[],
+    );
+    assert_eq!(c_st, 202);
+    poll_until(Duration::from_secs(30), Duration::from_millis(150), || {
+        let (s, _, b) = get(server.port, &format!("/api/jobs/{snap_id}"), Some(&token));
+        s == 200 && json_body(&b)["job"]["state"] == "done"
+    });
+    let (g_st, _, g_body) = get(server.port, &format!("/api/jobs/{snap_id}"), Some(&token));
+    assert_eq!(g_st, 200);
+    let gv = json_body(&g_body);
+    assert_eq!(
+        gv["job"]["sudo_commands"][0],
+        "sudo tmutil deletelocalsnapshots 2026-05-10-120000"
+    );
+    assert_eq!(gv["job"]["skipped_details"][0]["path"], "2026-05-10-120000");
+
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn e2e_permission_denied_skip_reports_sanitized_skipped_details() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    struct RestorePerms(PathBuf);
+    impl Drop for RestorePerms {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    let tmp = setup_home();
+    let locked_dir = tmp.path().join("Library/Logs/locked-app");
+    std::fs::create_dir_all(&locked_dir).expect("locked dir");
+    let child_log = locked_dir.join("nested.log");
+    std::fs::write(&child_log, vec![b'x'; 2048]).expect("child log");
+    let old = SystemTime::now() - Duration::from_secs(120 * 86_400);
+    std::fs::File::options()
+        .write(true)
+        .open(&child_log)
+        .expect("open child")
+        .set_modified(old)
+        .expect("age child");
+    std::fs::File::open(&locked_dir)
+        .expect("open locked dir")
+        .set_modified(old)
+        .expect("age locked dir");
+    std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o500))
+        .expect("chmod 0500");
+    let _restore = RestorePerms(locked_dir.clone());
+
+    let mut server = spawn(&[], tmp);
+    let token = exchange(&server);
+
+    let (items_st, _, items_body) =
+        get(server.port, "/api/targets/library-logs/items", Some(&token));
+    assert_eq!(items_st, 200);
+    assert!(json_body(&items_body)["items"]
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|i| i["id"] == "locked-app")));
+
+    let (create_st, _, create_body) = post_json(
+        server.port,
+        "/api/jobs",
+        Some(&token),
+        br#"{"target":"library-logs","items":["locked-app"],"dry_run":true}"#,
+    );
+    assert_eq!(create_st, 202, "{}", String::from_utf8_lossy(&create_body));
+    let job_id = json_body(&create_body)["job_id"].as_u64().expect("job_id");
+
+    let (conf_st, _, _) = post_json(
+        server.port,
+        &format!("/api/jobs/{job_id}/confirm"),
+        Some(&token),
+        &[],
+    );
+    assert_eq!(conf_st, 202);
+    poll_until(Duration::from_secs(30), Duration::from_millis(150), || {
+        let (s, _, b) = get(server.port, &format!("/api/jobs/{job_id}"), Some(&token));
+        s == 200 && json_body(&b)["job"]["state"] == "done"
+    });
+
+    let (get_st, _, get_body) = get(server.port, &format!("/api/jobs/{job_id}"), Some(&token));
+    assert_eq!(get_st, 200);
+    let body_str = String::from_utf8_lossy(&get_body);
+    assert!(
+        !body_str.contains("/var/folders") && !body_str.contains("/tmp/"),
+        "must not leak raw OS temp paths: {body_str}"
+    );
+    let jv = json_body(&get_body);
+    let skipped = jv["job"]["skipped_details"]
+        .as_array()
+        .expect("skipped_details array");
+    assert_eq!(skipped.len(), 1, "{jv}");
+    assert_eq!(skipped[0]["path"], "~/Library/Logs/locked-app");
+    assert_eq!(skipped[0]["category"], "permission_denied");
+    assert!(!skipped[0]["reason"].as_str().unwrap_or("").is_empty());
 
     let _ = server.child.kill();
     let _ = server.child.wait();

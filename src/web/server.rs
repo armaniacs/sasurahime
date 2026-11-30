@@ -504,6 +504,7 @@ mod tests {
             target_count: 1,
             list_cleaners: Arc::new(Vec::new),
             clean_by_name: clean_fn,
+            clean_with_options: None,
             target_list: vec![
                 ("uv".to_string(), "Uv cache".to_string()),
                 ("brew".to_string(), "Brew cache".to_string()),

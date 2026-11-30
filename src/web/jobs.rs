@@ -8,7 +8,9 @@ use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::time::Duration;
 
+use crate::cleaner::ConfirmationRequirement;
 use crate::web::http::WebError;
+use crate::web::WebCleanParams;
 
 const MAX_JOBS: usize = 32;
 const MAX_BATCHES: usize = 32;
@@ -340,11 +342,32 @@ impl JobState {
     }
 }
 
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub struct SkippedDetail {
+    pub path: String,
+    pub category: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub struct ErrorSummary {
+    pub category: String,
+    pub message: String,
+    pub advice: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Job {
     pub id: u64,
     pub target: String,
     pub sub: Option<String>,
+    pub selected_items: Option<Vec<String>>,
+    pub apfs_thin: Option<(u64, u32)>,
+    pub confirmations_required: Vec<ConfirmationRequirement>,
+    pub confirmed_warnings: Vec<String>,
+    pub skipped_details: Vec<SkippedDetail>,
+    pub error_summary: Option<ErrorSummary>,
+    pub sudo_commands: Vec<String>,
     pub state: JobState,
     pub latest_digest: Option<ProgressDigest>,
     pub async_preview: bool,
@@ -357,6 +380,11 @@ pub struct JobView {
     pub id: u64,
     pub target: String,
     pub sub: Option<String>,
+    pub selected_items: Option<Vec<String>>,
+    pub confirmations_required: Vec<ConfirmationRequirement>,
+    pub skipped_details: Vec<SkippedDetail>,
+    pub error_summary: Option<ErrorSummary>,
+    pub sudo_commands: Vec<String>,
     pub state: String,
     pub freed_bytes: u64,
     pub skipped: usize,
@@ -381,6 +409,11 @@ impl Job {
             id: self.id,
             target: self.target.clone(),
             sub: self.sub.clone(),
+            selected_items: self.selected_items.clone(),
+            confirmations_required: self.confirmations_required.clone(),
+            skipped_details: self.skipped_details.clone(),
+            error_summary: self.error_summary.clone(),
+            sudo_commands: self.sudo_commands.clone(),
             state: self.state.name().to_string(),
             freed_bytes,
             skipped,
@@ -427,7 +460,32 @@ impl JobRegistry {
         Err(WebError::TooManyStreams)
     }
 
+    pub fn clean_params(&self, id: u64) -> Option<(String, WebCleanParams)> {
+        self.find(id).map(|job| {
+            (
+                job.target.clone(),
+                WebCleanParams {
+                    sub: job.sub.clone(),
+                    selected_items: job.selected_items.clone(),
+                    approved_confirmations: job.confirmed_warnings.clone(),
+                    apfs_thin: job.apfs_thin,
+                },
+            )
+        })
+    }
+
     pub fn submit(&mut self, target: &str, sub: Option<&str>) -> Result<u64, WebError> {
+        self.submit_with_options(target, sub, None, None, Vec::new())
+    }
+
+    pub fn submit_with_options(
+        &mut self,
+        target: &str,
+        sub: Option<&str>,
+        selected_items: Option<Vec<String>>,
+        apfs_thin: Option<(u64, u32)>,
+        confirmations_required: Vec<ConfirmationRequirement>,
+    ) -> Result<u64, WebError> {
         if self.running.contains(target) {
             return Err(WebError::Conflict {
                 code: "already_running",
@@ -440,6 +498,13 @@ impl JobRegistry {
             id,
             target: target.to_string(),
             sub: sub.map(|s| s.to_string()),
+            selected_items,
+            apfs_thin,
+            confirmations_required,
+            confirmed_warnings: Vec::new(),
+            skipped_details: Vec::new(),
+            error_summary: None,
+            sudo_commands: Vec::new(),
             state: JobState::Preview {
                 dry_freed: 0,
                 dry_skipped: 0,
@@ -453,6 +518,17 @@ impl JobRegistry {
     }
 
     pub fn submit_preview(&mut self, target: &str, sub: Option<&str>) -> Result<u64, WebError> {
+        self.submit_preview_with_options(target, sub, None, None, Vec::new())
+    }
+
+    pub fn submit_preview_with_options(
+        &mut self,
+        target: &str,
+        sub: Option<&str>,
+        selected_items: Option<Vec<String>>,
+        apfs_thin: Option<(u64, u32)>,
+        confirmations_required: Vec<ConfirmationRequirement>,
+    ) -> Result<u64, WebError> {
         if self.running.contains(target) {
             return Err(WebError::Conflict {
                 code: "already_running",
@@ -465,6 +541,13 @@ impl JobRegistry {
             id,
             target: target.to_string(),
             sub: sub.map(|s| s.to_string()),
+            selected_items,
+            apfs_thin,
+            confirmations_required,
+            confirmed_warnings: Vec::new(),
+            skipped_details: Vec::new(),
+            error_summary: None,
+            sudo_commands: Vec::new(),
             state: JobState::Previewing,
             latest_digest: None,
             async_preview: true,
@@ -485,6 +568,28 @@ impl JobRegistry {
         }
     }
 
+    pub fn set_preview_details(
+        &mut self,
+        id: u64,
+        freed: u64,
+        skipped: usize,
+        confirmations: Vec<ConfirmationRequirement>,
+        skipped_details: Vec<SkippedDetail>,
+        sudo_commands: Vec<String>,
+    ) {
+        if let Some(job) = self.find_mut(id) {
+            if matches!(job.state, JobState::Preview { .. }) {
+                job.state = JobState::Preview {
+                    dry_freed: freed,
+                    dry_skipped: skipped,
+                };
+                job.confirmations_required = confirmations;
+                job.skipped_details = skipped_details;
+                job.sudo_commands = sudo_commands;
+            }
+        }
+    }
+
     pub fn finish_preview(&mut self, id: u64, freed: u64, skipped: usize) -> bool {
         if let Some(job) = self.find_mut(id) {
             if matches!(job.state, JobState::Previewing) {
@@ -492,6 +597,30 @@ impl JobRegistry {
                     dry_freed: freed,
                     dry_skipped: skipped,
                 };
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn finish_preview_with_details(
+        &mut self,
+        id: u64,
+        freed: u64,
+        skipped: usize,
+        confirmations: Vec<ConfirmationRequirement>,
+        skipped_details: Vec<SkippedDetail>,
+        sudo_commands: Vec<String>,
+    ) -> bool {
+        if let Some(job) = self.find_mut(id) {
+            if matches!(job.state, JobState::Previewing) {
+                job.state = JobState::Preview {
+                    dry_freed: freed,
+                    dry_skipped: skipped,
+                };
+                job.confirmations_required = confirmations;
+                job.skipped_details = skipped_details;
+                job.sudo_commands = sudo_commands;
                 return true;
             }
         }
@@ -508,10 +637,37 @@ impl JobRegistry {
         false
     }
 
+    pub fn fail_preview_with_summary(&mut self, id: u64, summary: ErrorSummary) -> bool {
+        if let Some(job) = self.find_mut(id) {
+            if matches!(job.state, JobState::Previewing) {
+                job.error_summary = Some(summary);
+                job.state = JobState::Cancelled;
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn confirm(&mut self, id: u64) -> Result<(), WebError> {
-        let target = match self.find(id) {
+        self.confirm_with_warnings(id, Vec::new())
+    }
+
+    pub fn confirm_with_warnings(
+        &mut self,
+        id: u64,
+        approved: Vec<String>,
+    ) -> Result<(), WebError> {
+        let (target, missing_titles) = match self.find(id) {
             Some(job) => match &job.state {
-                JobState::Preview { .. } => job.target.clone(),
+                JobState::Preview { .. } => {
+                    let missing: Vec<String> = job
+                        .confirmations_required
+                        .iter()
+                        .filter(|req| !approved.iter().any(|a| a == &req.id))
+                        .map(|req| req.title.clone())
+                        .collect();
+                    (job.target.clone(), missing)
+                }
                 _ => {
                     return Err(WebError::Conflict {
                         code: "invalid_state",
@@ -525,8 +681,15 @@ impl JobRegistry {
                 code: "already_running",
             });
         }
+        if !missing_titles.is_empty() {
+            return Err(WebError::BadRequest {
+                code: "confirmation_required",
+                message: format!("確認が必要です: {}", missing_titles.join("、")),
+            });
+        }
         match self.find_mut(id) {
             Some(job) => {
+                job.confirmed_warnings = approved;
                 job.state = JobState::Running;
                 job.async_preview = false;
                 self.running.insert(target);
@@ -572,6 +735,20 @@ impl JobRegistry {
     }
 
     pub fn finish(&mut self, id: u64, freed: u64, skipped: usize, uses_trash: bool) {
+        self.finish_with_details(id, freed, skipped, uses_trash, Vec::new(), None, Vec::new());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_with_details(
+        &mut self,
+        id: u64,
+        freed: u64,
+        skipped: usize,
+        uses_trash: bool,
+        skipped_details: Vec<SkippedDetail>,
+        error_summary: Option<ErrorSummary>,
+        sudo_commands: Vec<String>,
+    ) {
         if let Some(job) = self.find_mut(id) {
             let target = job.target.clone();
             job.state = JobState::Done {
@@ -579,6 +756,9 @@ impl JobRegistry {
                 skipped,
                 uses_trash,
             };
+            job.skipped_details = skipped_details;
+            job.error_summary = error_summary;
+            job.sudo_commands = sudo_commands;
             self.running.remove(&target);
         }
     }
@@ -632,12 +812,15 @@ impl ScanStreamState {
 pub struct BatchItemSpec {
     pub target: String,
     pub sub: Option<String>,
+    pub items: Option<Vec<String>>,
+    pub thin: Option<(u64, u32)>,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
 pub struct PreviewSummary {
     pub freed_bytes: u64,
     pub skipped: usize,
+    pub confirmations_required: Vec<ConfirmationRequirement>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -647,6 +830,7 @@ pub struct BatchItemResult {
     pub job_id: Option<u64>,
     pub preview: Option<PreviewSummary>,
     pub error: Option<String>,
+    pub error_summary: Option<ErrorSummary>,
 }
 
 #[derive(Debug, Clone)]
@@ -1077,6 +1261,8 @@ mod tests {
             .create(vec![BatchItemSpec {
                 target: "uv".to_string(),
                 sub: None,
+                items: None,
+                thin: None,
             }])
             .unwrap();
         assert_eq!(reg.get(id).unwrap().state, "previewing");
@@ -1089,8 +1275,10 @@ mod tests {
                 preview: Some(PreviewSummary {
                     freed_bytes: 128,
                     skipped: 0,
+                    confirmations_required: Vec::new(),
                 }),
                 error: None,
+                error_summary: None,
             },
         );
         reg.finish(id, false);
@@ -1163,5 +1351,102 @@ mod tests {
         let id2 = reg.submit_preview("brew", None).unwrap();
         reg.cancel(id2).unwrap();
         assert!(!reg.fail_preview(id2));
+    }
+
+    #[test]
+    fn confirm_with_warnings_requires_all_confirmations_and_preserves_preview_state() {
+        let mut reg = JobRegistry::default();
+        let reqs = vec![
+            ConfirmationRequirement {
+                id: "apfs_snapshot_urgency_4".to_string(),
+                target: "apfs-snapshot".to_string(),
+                title: "緊急度 4".to_string(),
+                message: "バックアップ中断".to_string(),
+            },
+            ConfirmationRequirement {
+                id: "extra_check".to_string(),
+                target: "apfs-snapshot".to_string(),
+                title: "追加確認".to_string(),
+                message: "確認".to_string(),
+            },
+        ];
+        let id = reg
+            .submit_with_options("apfs-snapshot", None, None, Some((1_000_000_000, 4)), reqs)
+            .unwrap();
+        let err = reg
+            .confirm_with_warnings(id, vec!["apfs_snapshot_urgency_4".to_string()])
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            WebError::BadRequest {
+                code: "confirmation_required",
+                ..
+            }
+        ));
+        assert_eq!(reg.get(id).unwrap().state, "preview");
+        assert!(!reg.running.contains("apfs-snapshot"));
+
+        reg.confirm_with_warnings(
+            id,
+            vec![
+                "apfs_snapshot_urgency_4".to_string(),
+                "extra_check".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(reg.get(id).unwrap().state, "running");
+        assert!(reg.running.contains("apfs-snapshot"));
+        let (target, params) = reg.clean_params(id).unwrap();
+        assert_eq!(target, "apfs-snapshot");
+        assert_eq!(params.apfs_thin, Some((1_000_000_000, 4)));
+        assert_eq!(
+            params.approved_confirmations,
+            vec!["apfs_snapshot_urgency_4", "extra_check"]
+        );
+    }
+
+    #[test]
+    fn fail_preview_with_summary_records_summary_only_from_previewing() {
+        let mut reg = JobRegistry::default();
+        let id = reg.submit_preview("uv", None).unwrap();
+        let summary = ErrorSummary {
+            category: "command_failed".to_string(),
+            message: "エラー".to_string(),
+            advice: Some("再試行".to_string()),
+        };
+        assert!(reg.fail_preview_with_summary(id, summary.clone()));
+        let view = reg.get(id).unwrap();
+        assert_eq!(view.state, "cancelled");
+        assert_eq!(view.error_summary, Some(summary.clone()));
+        assert!(!reg.fail_preview_with_summary(id, summary));
+    }
+
+    #[test]
+    fn finish_with_details_exposes_structured_fields_without_leaking_apfs_thin() {
+        let mut reg = JobRegistry::default();
+        let id = reg
+            .submit_with_options(
+                "apfs-snapshot",
+                None,
+                Some(vec!["snap-1".to_string()]),
+                Some((500_000_000, 3)),
+                Vec::new(),
+            )
+            .unwrap();
+        reg.confirm(id).unwrap();
+        let details = vec![SkippedDetail {
+            path: "2026-05-10-120000".to_string(),
+            category: "reason".to_string(),
+            reason: "root権限が必要です".to_string(),
+        }];
+        let cmds = vec!["sudo tmutil deletelocalsnapshots 2026-05-10-120000".to_string()];
+        reg.finish_with_details(id, 0, 1, false, details.clone(), None, cmds.clone());
+        let view = reg.get(id).unwrap();
+        assert_eq!(view.selected_items, Some(vec!["snap-1".to_string()]));
+        assert_eq!(view.skipped_details, details);
+        assert_eq!(view.sudo_commands, cmds);
+        let serialized = serde_json::to_string(&view).unwrap();
+        assert!(!serialized.contains("apfs_thin"));
+        assert!(!serialized.contains("confirmed_warnings"));
     }
 }

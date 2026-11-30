@@ -1849,13 +1849,17 @@ fn run_web_flow(
     let config_for_list = config_owned.clone();
     let home_for_clean = home_owned.clone();
     let config_for_clean = config_owned.clone();
+    let home_for_opts = home_owned.clone();
+    let config_for_opts = config_owned.clone();
     let config_path_for_list = config_path.clone();
     let config_path_for_clean = config_path.clone();
+    let config_path_for_opts = config_path.clone();
     let clean_opts = CleanOptions {
         trash_mode,
         ..Default::default()
     };
     let clean_opts_for_clean = clean_opts.clone();
+    let clean_opts_for_opts = clean_opts;
     // WHY reload per call: PUT /api/config writes the file mid-process, so
     // startup captures would silently ignore GUI edits. Falls back to the
     // startup copy when the file is missing or unparsable. TrashMode follows
@@ -1893,6 +1897,31 @@ fn run_web_flow(
             };
             clean_by_name(&home_for_clean, &cfg, name, sub, dry, rep, &opts)
         }),
+        clean_with_options: Some(Arc::new(move |name, params, dry, rep| {
+            let cfg = config::Config::load_from_path(&config_path_for_opts)
+                .unwrap_or_else(|_| config_for_opts.clone());
+            let mode = if cfg.trash_mode {
+                sasurahime::trash::TrashMode::Trash
+            } else {
+                sasurahime::trash::TrashMode::Permanent
+            };
+            let opts = CleanOptions {
+                trash_mode: mode,
+                selected_items: params.selected_items.clone(),
+                approved_confirmations: params.approved_confirmations.clone(),
+                ..clean_opts_for_opts.clone()
+            };
+            clean_by_name_with_thin(
+                &home_for_opts,
+                &cfg,
+                name,
+                params.sub.as_deref(),
+                params.apfs_thin,
+                dry,
+                rep,
+                &opts,
+            )
+        })),
         target_list,
         hint_runner: Arc::new(sasurahime::command::SystemCommandRunner),
         config_path,
