@@ -44,6 +44,7 @@ impl JobState {
 pub struct Job {
     pub id: u64,
     pub target: String,
+    pub sub: Option<String>,
     pub state: JobState,
     pub events: VecDeque<String>,
     pub total_events: u64,
@@ -53,6 +54,7 @@ pub struct Job {
 pub struct JobView {
     pub id: u64,
     pub target: String,
+    pub sub: Option<String>,
     pub state: String,
     pub freed_bytes: u64,
     pub skipped: usize,
@@ -73,6 +75,7 @@ impl Job {
         JobView {
             id: self.id,
             target: self.target.clone(),
+            sub: self.sub.clone(),
             state: self.state.name().to_string(),
             freed_bytes,
             skipped,
@@ -117,7 +120,7 @@ impl JobRegistry {
         Err(WebError::TooManyStreams)
     }
 
-    pub fn submit(&mut self, target: &str) -> Result<u64, WebError> {
+    pub fn submit(&mut self, target: &str, sub: Option<&str>) -> Result<u64, WebError> {
         if self.running.contains(target) {
             return Err(WebError::Conflict {
                 code: "already_running",
@@ -129,6 +132,7 @@ impl JobRegistry {
         self.jobs.push_back(Job {
             id,
             target: target.to_string(),
+            sub: sub.map(|s| s.to_string()),
             state: JobState::Preview {
                 dry_freed: 0,
                 dry_skipped: 0,
@@ -224,8 +228,8 @@ mod tests {
     #[test]
     fn submit_assigns_incrementing_ids_in_preview() {
         let mut reg = JobRegistry::default();
-        let a = reg.submit("uv").unwrap();
-        let b = reg.submit("brew").unwrap();
+        let a = reg.submit("uv", None).unwrap();
+        let b = reg.submit("brew", None).unwrap();
         assert_eq!((a, b), (0, 1));
         let view = reg.get(a).unwrap();
         assert_eq!(view.state, "preview");
@@ -235,9 +239,9 @@ mod tests {
     #[test]
     fn duplicate_running_target_conflicts() {
         let mut reg = JobRegistry::default();
-        let id = reg.submit("uv").unwrap();
+        let id = reg.submit("uv", None).unwrap();
         reg.confirm(id).unwrap();
-        let err = reg.submit("uv").unwrap_err();
+        let err = reg.submit("uv", None).unwrap_err();
         assert!(matches!(
             err,
             WebError::Conflict {
@@ -249,15 +253,15 @@ mod tests {
     #[test]
     fn preview_allows_resubmit_while_running_blocks() {
         let mut reg = JobRegistry::default();
-        reg.submit("uv").unwrap();
-        assert!(reg.submit("uv").is_ok());
+        reg.submit("uv", None).unwrap();
+        assert!(reg.submit("uv", None).is_ok());
     }
 
     #[test]
     fn submit_submit_confirm_confirm_second_conflicts() {
         let mut reg = JobRegistry::default();
-        let first = reg.submit("uv").unwrap();
-        let second = reg.submit("uv").unwrap();
+        let first = reg.submit("uv", None).unwrap();
+        let second = reg.submit("uv", None).unwrap();
         reg.confirm(first).unwrap();
         let err = reg.confirm(second).unwrap_err();
         assert!(matches!(
@@ -271,7 +275,7 @@ mod tests {
     #[test]
     fn confirm_moves_preview_to_running() {
         let mut reg = JobRegistry::default();
-        let id = reg.submit("uv").unwrap();
+        let id = reg.submit("uv", None).unwrap();
         reg.set_preview(id, 100, 2);
         reg.confirm(id).unwrap();
         assert!(reg.running.contains("uv"));
@@ -282,7 +286,7 @@ mod tests {
     #[test]
     fn confirm_from_wrong_state_conflicts() {
         let mut reg = JobRegistry::default();
-        let id = reg.submit("uv").unwrap();
+        let id = reg.submit("uv", None).unwrap();
         reg.confirm(id).unwrap();
         let err = reg.confirm(id).unwrap_err();
         assert!(matches!(
@@ -302,7 +306,7 @@ mod tests {
     #[test]
     fn cancel_preview_marks_cancelled() {
         let mut reg = JobRegistry::default();
-        let id = reg.submit("uv").unwrap();
+        let id = reg.submit("uv", None).unwrap();
         reg.cancel(id).unwrap();
         assert_eq!(reg.get(id).unwrap().state, "cancelled");
     }
@@ -310,7 +314,7 @@ mod tests {
     #[test]
     fn cancel_running_is_invalid_state() {
         let mut reg = JobRegistry::default();
-        let id = reg.submit("uv").unwrap();
+        let id = reg.submit("uv", None).unwrap();
         reg.confirm(id).unwrap();
         let err = reg.cancel(id).unwrap_err();
         assert!(matches!(
@@ -324,7 +328,7 @@ mod tests {
     #[test]
     fn events_cap_at_32() {
         let mut reg = JobRegistry::default();
-        let id = reg.submit("uv").unwrap();
+        let id = reg.submit("uv", None).unwrap();
         for i in 0..40 {
             reg.push_event(id, format!("e{i}"));
         }
@@ -338,11 +342,11 @@ mod tests {
     fn jobs_cap_evicts_oldest_terminal_first() {
         let mut reg = JobRegistry::default();
         for i in 0..32 {
-            let id = reg.submit(&format!("t{i}")).unwrap();
+            let id = reg.submit(&format!("t{i}"), None).unwrap();
             reg.cancel(id).unwrap();
         }
         assert_eq!(reg.jobs.len(), 32);
-        let id = reg.submit("new").unwrap();
+        let id = reg.submit("new", None).unwrap();
         assert_eq!(reg.jobs.len(), 32);
         assert!(reg.get(0).is_none());
         assert!(reg.get(id).is_some());
@@ -352,11 +356,11 @@ mod tests {
     fn jobs_cap_never_evicts_running() {
         let mut reg = JobRegistry::default();
         for i in 0..32 {
-            let id = reg.submit(&format!("t{i}")).unwrap();
+            let id = reg.submit(&format!("t{i}"), None).unwrap();
             reg.confirm(id).unwrap();
         }
         assert!(matches!(
-            reg.submit("overflow"),
+            reg.submit("overflow", None),
             Err(WebError::TooManyStreams)
         ));
     }
@@ -364,7 +368,7 @@ mod tests {
     #[test]
     fn finish_records_done_and_releases_target() {
         let mut reg = JobRegistry::default();
-        let id = reg.submit("uv").unwrap();
+        let id = reg.submit("uv", None).unwrap();
         reg.confirm(id).unwrap();
         reg.finish(id, 500, 1, true);
         let view = reg.get(id).unwrap();
@@ -372,6 +376,6 @@ mod tests {
         assert_eq!(view.freed_bytes, 500);
         assert_eq!(view.skipped, 1);
         assert!(!reg.running.contains("uv"));
-        assert!(reg.submit("uv").is_ok());
+        assert!(reg.submit("uv", None).is_ok());
     }
 }

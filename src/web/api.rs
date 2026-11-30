@@ -630,7 +630,7 @@ fn handle_jobs_create(req: &RawRequest, state: &AppState) -> RawResponse {
         return not_found("unknown_target", "unknown target");
     }
     let id = match lock_or_500(state.jobs.lock()) {
-        Ok(mut jobs) => match jobs.submit(&target) {
+        Ok(mut jobs) => match jobs.submit(&target, None) {
             Ok(id) => id,
             Err(e) => return http::error_response(e, false),
         },
@@ -691,19 +691,19 @@ fn handle_jobs_confirm(path: &str, state: &AppState) -> RawResponse {
 
 // WHY detached run: confirm only flips state, so the real clean borrows process-lifetime AppState here.
 pub fn run_job(state: &AppState, id: u64) {
-    let target = match state.jobs.lock() {
+    let (target, sub) = match state.jobs.lock() {
         Ok(mut jobs) => {
-            let target = match jobs.get(id) {
-                Some(view) => view.target,
+            let (target, sub) = match jobs.get(id) {
+                Some(view) => (view.target, view.sub),
                 None => return,
             };
             jobs.push_event(id, format_event("started", "running"));
-            target
+            (target, sub)
         }
         Err(_) => return,
     };
     let reporter = crate::progress::DeepSuppressReporter;
-    let outcome = (state.deps.clean_by_name)(&target, None, false, &reporter);
+    let outcome = (state.deps.clean_by_name)(&target, sub.as_deref(), false, &reporter);
     if let Ok(mut jobs) = state.jobs.lock() {
         match outcome {
             Ok(result) => {
@@ -1677,7 +1677,7 @@ mod tests {
             config_lock: Mutex::new(()),
             token,
         });
-        let id = state.jobs.lock().unwrap().submit("uv").unwrap();
+        let id = state.jobs.lock().unwrap().submit("uv", None).unwrap();
         state.jobs.lock().unwrap().cancel(id).unwrap();
         let view = state.jobs.lock().unwrap().get(id).unwrap();
         assert_eq!(view.state, "cancelled");
@@ -1898,6 +1898,52 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
         let rendered = serde_json::to_string(&v["job"]).unwrap();
         assert!(!rendered.contains("/tmp"));
+    }
+
+    #[test]
+    fn run_job_passes_sub_to_the_clean_seam() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        #[allow(clippy::type_complexity)]
+        let captured: Arc<std::sync::Mutex<Vec<(String, Option<String>)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cap = captured.clone();
+        let mut deps = test_deps_in(&tmp);
+        deps.clean_by_name = Arc::new(move |name, sub, _dry, _rep| {
+            cap.lock()
+                .unwrap()
+                .push((name.to_string(), sub.map(|s| s.to_string())));
+            // WHY literal: CleanResult::empty requires &'static str; the
+            // runtime `name` is still captured above for the assertion.
+            Ok(crate::cleaner::CleanResult::empty("hints"))
+        });
+        let token = auth::generate_token();
+        let state = AppState {
+            deps,
+            exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
+            snapshot: Mutex::new(ScanSnapshot {
+                targets_json: "[]".to_string(),
+                advisories_json: "[]".to_string(),
+                notes_json: "[]".to_string(),
+                hints_apps_json: "[]".to_string(),
+                total_reclaimable_bytes: 0,
+                computed_at_secs: 0,
+                stale: true,
+            }),
+            jobs: Mutex::new(crate::web::jobs::JobRegistry::default()),
+            config_lock: Mutex::new(()),
+            token,
+        };
+        {
+            let mut jobs = state.jobs.lock().unwrap();
+            let id = jobs.submit("hints", Some("Microsoft Edge")).unwrap();
+            jobs.set_preview(id, 5, 0);
+            jobs.confirm(id).unwrap();
+        }
+        run_job(&state, 0);
+        let calls = captured.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "hints");
+        assert_eq!(calls[0].1.as_deref(), Some("Microsoft Edge"));
     }
 
     #[test]
