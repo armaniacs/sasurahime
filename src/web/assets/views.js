@@ -303,15 +303,6 @@ let selectionState = { targets: new Set(), apps: new Set() };
 // 既存ガードと合わせて UI も無効化する (二重ガード)。
 let frozenMode = false;
 
-// Task 9 で本実装に差し替えるスタブ: Task 8 の時点では参照のみを解決する。
-let lastCandidates = [];
-
-async function createSelectionPreviews(_root) {
-  return [];
-}
-
-function renderCandidatesCard(_root) {}
-
 function tdCheckbox(checked, disabled, title, onChange) {
   const td = document.createElement("td");
   const cb = document.createElement("input");
@@ -399,6 +390,155 @@ function renderSelectionBar(root) {
   allRow.appendChild(clearBtn);
   bar.appendChild(allRow);
   root.insertBefore(bar, root.firstChild);
+}
+
+// ---------- candidates (preview -> batch confirm) ----------
+
+let lastCandidates = [];
+
+function watchJobUntilDone(jobId, onFrame) {
+  return new Promise((resolve) => {
+    let ctrl;
+    try {
+      ctrl = subscribeEvents(
+        jobId,
+        (kind, data) => {
+          onFrame(String(kind) + ": " + String(data).slice(0, 500));
+          if (kind === "done" || kind === "error") {
+            try {
+              ctrl.abort();
+            } catch (_e) {
+              // Ignore abort failures.
+            }
+            resolve(kind);
+          }
+        },
+        () => {
+          onFrame(T.requestFailed);
+          resolve("error");
+        }
+      );
+    } catch (_e) {
+      resolve("error");
+    }
+  });
+}
+
+async function createSelectionPreviews(root) {
+  const created = [];
+  // プレビュー失敗は候補ごとに独立: 1 つ失敗しても残りを作り続ける (設計 §5)。
+  const errors = [];
+  for (const name of selectionState.targets) {
+    try {
+      const r = await req("POST", "/api/jobs", { target: name, dry_run: true });
+      created.push({ jobId: r.job_id, target: name, sub: null, label: name, preview: r.preview || {} });
+    } catch (e) {
+      errors.push({ label: name, error: errorText(e) });
+    }
+  }
+  for (const app of selectionState.apps) {
+    try {
+      const r = await req("POST", "/api/jobs", { target: "hints", sub: app, dry_run: true });
+      created.push({ jobId: r.job_id, target: "hints", sub: app, label: app, preview: r.preview || {} });
+    } catch (e) {
+      errors.push({ label: app, error: errorText(e) });
+    }
+  }
+  for (const err of errors) {
+    root.appendChild(el("p", err.label + " — " + err.error, "error"));
+  }
+  return created;
+}
+
+function batchSummaryLines(candidates) {
+  const lines = [];
+  const data = lastScanData || {};
+  const apps = Array.isArray(data.hints_apps) ? data.hints_apps : [];
+  const runningApps = apps.filter(
+    (a) => a.running && candidates.some((c) => c.sub === a.name)
+  );
+  if (runningApps.length > 0) {
+    const names = runningApps.map((a) => a.name).join(", ");
+    lines.push(T.runningWarn + " (" + names + ")");
+  }
+  const advisories = Array.isArray(data.advisories) ? data.advisories : [];
+  const targets = new Set(candidates.map((c) => c.target));
+  const rel = advisories.find((a) => targets.has(a.target));
+  if (rel) {
+    lines.push(rel.target + ": " + rel.note);
+  }
+  return lines;
+}
+
+function renderCandidatesCard(root) {
+  if (lastCandidates.length === 0) {
+    return;
+  }
+  const card = el("div", null, "card");
+  card.appendChild(el("h3", T.candidatesTitle));
+  card.appendChild(el("p", T.previewAt + ": " + new Date().toLocaleString(), "muted"));
+  const total = lastCandidates.reduce(
+    (sum, c) => sum + (typeof c.preview.freed_bytes === "number" ? c.preview.freed_bytes : 0),
+    0
+  );
+  card.appendChild(el("p", T.totalPreview + ": " + formatBytes(total), "muted"));
+  for (const line of batchSummaryLines(lastCandidates)) {
+    card.appendChild(el("p", line, "muted"));
+  }
+  const ul = document.createElement("ul");
+  for (const c of lastCandidates) {
+    const freed = typeof c.preview.freed_bytes === "number" ? formatBytes(c.preview.freed_bytes) : "-";
+    const label = c.sub ? c.target + " / " + c.label : c.target;
+    ul.appendChild(el("li", label + " — " + T.freed + ": " + freed));
+  }
+  card.appendChild(ul);
+  const confirmBtn = el("button", T.batchConfirm, "primary");
+  confirmBtn.setAttribute("type", "button");
+  const statusBox = el("div", null);
+  confirmBtn.addEventListener("click", async () => {
+    confirmBtn.disabled = true;
+    const result = await runBatchConfirm(lastCandidates, statusBox);
+    const rest = lastCandidates.filter(
+      (c) => !result.ran.includes(c) && c !== result.stoppedAt
+    );
+    for (const c of rest) {
+      statusBox.appendChild(el("p", c.label + " — " + T.batchNotRun, "muted"));
+    }
+    lastCandidates = [];
+    try {
+      await req("POST", "/api/views/scan/refresh");
+    } catch (_e) {
+      // refresh は最善努力。失敗しても候補の結果表示は済んでいる。
+    }
+    renderScan();
+  });
+  card.appendChild(confirmBtn);
+  card.appendChild(statusBox);
+  root.appendChild(card);
+}
+
+async function runBatchConfirm(candidates, statusBox) {
+  const ran = [];
+  for (const cand of candidates) {
+    const line = el("p", cand.label + " ...");
+    statusBox.appendChild(line);
+    try {
+      await req("POST", "/api/jobs/" + encodeURIComponent(cand.jobId) + "/confirm");
+      const kind = await watchJobUntilDone(cand.jobId, (frame) => {
+        line.textContent = cand.label + " " + frame;
+      });
+      if (kind !== "done") {
+        line.textContent = cand.label + " — " + T.batchFailed;
+        return { stoppedAt: cand, ran };
+      }
+      line.textContent = cand.label + " — " + T.batchDone;
+      ran.push(cand);
+    } catch (e) {
+      line.textContent = cand.label + " — " + T.batchFailed + " (" + errorText(e) + ")";
+      return { stoppedAt: cand, ran };
+    }
+  }
+  return { stoppedAt: null, ran };
 }
 
 // ---------- analysis (notes + hint apps) ----------
