@@ -213,7 +213,7 @@ pub fn serve(state: Arc<AppState>) -> anyhow::Result<()> {
     // prompt (colima's Proceed?, a selection picker) would hang the job on
     // the launching terminal. See prompt::set_prompts_disabled.
     crate::prompt::set_prompts_disabled(true);
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = Arc::clone(&state.stop);
     {
         let stop = Arc::clone(&stop);
         ctrlc::set_handler(move || {

@@ -444,9 +444,28 @@ fn handle_exchange(req: &RawRequest, state: &AppState, now_secs: u64) -> RawResp
         Err(e) => return e,
     };
     match store.consume(code, now_secs) {
-        Ok(token) => http::json(200, &serde_json::json!({"token": token.hex()})),
+        Ok(token) => {
+            let mut resp = http::json(200, &serde_json::json!({"token": token.hex()}));
+            resp.headers
+                .push(crate::web::auth::resume_set_cookie_header(
+                    &state.resume_secret,
+                ));
+            resp
+        }
         Err(e) => http::error_response(e, false),
     }
+}
+
+fn handle_resume(req: &RawRequest, state: &AppState) -> RawResponse {
+    if let Err(err) = crate::web::auth::check_resume(&req.headers, &state.resume_secret) {
+        return http::error_response(err, false);
+    }
+    http::json(200, &serde_json::json!({"token": state.token.hex()}))
+}
+
+fn handle_server_shutdown(state: &AppState) -> RawResponse {
+    state.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    http::json(200, &serde_json::json!({"shutting_down": true}))
 }
 
 fn handle_views_scan(state: &AppState) -> RawResponse {
@@ -1135,6 +1154,8 @@ pub fn handle_api(req: &RawRequest, state: &AppState, now_secs: u64) -> RawRespo
     };
     let mut resp = match (&effective, req.path.as_str()) {
         (HttpMethod::Post, "/api/auth/exchange") => handle_exchange(req, state, now_secs),
+        (HttpMethod::Post, "/api/auth/resume") => handle_resume(req, state),
+        (HttpMethod::Post, "/api/server/shutdown") => handle_server_shutdown(state),
         (HttpMethod::Get, "/api/views/scan") => handle_views_scan(state),
         (HttpMethod::Post, "/api/views/scan/refresh") => {
             if let Ok(mut snapshot) = state.snapshot.lock() {
@@ -1206,10 +1227,10 @@ mod tests {
         }
     }
 
-    fn test_state_in(dir: &tempfile::TempDir) -> AppState {
+    fn test_state_with_deps(deps: WebDeps) -> AppState {
         let token = auth::generate_token();
         AppState {
-            deps: test_deps_in(dir),
+            deps,
             exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
             snapshot: Mutex::new(ScanSnapshot {
                 targets_json: "[]".to_string(),
@@ -1223,7 +1244,13 @@ mod tests {
             jobs: Mutex::new(crate::web::jobs::JobRegistry::default()),
             config_lock: Mutex::new(()),
             token,
+            resume_secret: auth::generate_resume_secret(),
+            stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    fn test_state_in(dir: &tempfile::TempDir) -> AppState {
+        test_state_with_deps(test_deps_in(dir))
     }
 
     fn post(path: &str, body: Vec<u8>, port: u16, token: &str) -> RawRequest {
@@ -1476,23 +1503,7 @@ mod tests {
         let absent = tmp.path().join("no-history-here");
         let mut deps = test_deps_in(&tmp);
         deps.home = absent;
-        let token = auth::generate_token();
-        let state = AppState {
-            deps,
-            exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
-            snapshot: Mutex::new(ScanSnapshot {
-                targets_json: "[]".to_string(),
-                advisories_json: "[]".to_string(),
-                notes_json: "[]".to_string(),
-                hints_apps_json: "[]".to_string(),
-                total_reclaimable_bytes: 0,
-                computed_at_secs: 0,
-                stale: true,
-            }),
-            jobs: Mutex::new(crate::web::jobs::JobRegistry::default()),
-            config_lock: Mutex::new(()),
-            token,
-        };
+        let state = test_state_with_deps(deps);
         let token = state.token.hex();
         let resp = handle_api(&get("/api/views/history", 8471, &token), &state, 0);
         assert_eq!(resp.status, 200);
@@ -1612,23 +1623,7 @@ mod tests {
         let mut deps = test_deps_in(&tmp);
         deps.list_cleaners =
             Arc::new(|| vec![Box::new(Moderate) as Box<dyn crate::cleaner::Cleaner>]);
-        let token = auth::generate_token();
-        let state = AppState {
-            deps,
-            exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
-            snapshot: Mutex::new(ScanSnapshot {
-                targets_json: "[]".to_string(),
-                advisories_json: "[]".to_string(),
-                notes_json: "[]".to_string(),
-                hints_apps_json: "[]".to_string(),
-                total_reclaimable_bytes: 0,
-                computed_at_secs: 0,
-                stale: false,
-            }),
-            jobs: Mutex::new(crate::web::jobs::JobRegistry::default()),
-            config_lock: Mutex::new(()),
-            token,
-        };
+        let state = test_state_with_deps(deps);
         let hex = state.token.hex();
         let body =
             br#"{"older_than_days":null,"larger_than_mb":null,"include_manual":false}"#.to_vec();
@@ -1643,23 +1638,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let mut deps = test_deps_in(&tmp);
         deps.frozen = true;
-        let token = auth::generate_token();
-        let state = AppState {
-            deps,
-            exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
-            snapshot: Mutex::new(ScanSnapshot {
-                targets_json: "[]".to_string(),
-                advisories_json: "[]".to_string(),
-                notes_json: "[]".to_string(),
-                hints_apps_json: "[]".to_string(),
-                total_reclaimable_bytes: 0,
-                computed_at_secs: 0,
-                stale: false,
-            }),
-            jobs: Mutex::new(crate::web::jobs::JobRegistry::default()),
-            config_lock: Mutex::new(()),
-            token,
-        };
+        let state = test_state_with_deps(deps);
         let hex = state.token.hex();
         let body =
             br#"{"older_than_days":null,"larger_than_mb":null,"include_manual":false}"#.to_vec();
@@ -1685,23 +1664,7 @@ mod tests {
             assert!(dry);
             anyhow::bail!("dry run ok")
         });
-        let token = auth::generate_token();
-        let state = Arc::new(AppState {
-            deps,
-            exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
-            snapshot: Mutex::new(ScanSnapshot {
-                targets_json: "[]".to_string(),
-                advisories_json: "[]".to_string(),
-                notes_json: "[]".to_string(),
-                hints_apps_json: "[]".to_string(),
-                total_reclaimable_bytes: 0,
-                computed_at_secs: 0,
-                stale: false,
-            }),
-            jobs: Mutex::new(crate::web::jobs::JobRegistry::default()),
-            config_lock: Mutex::new(()),
-            token,
-        });
+        let state = Arc::new(test_state_with_deps(deps));
         let id = state.jobs.lock().unwrap().submit("uv", None).unwrap();
         state.jobs.lock().unwrap().cancel(id).unwrap();
         let view = state.jobs.lock().unwrap().get(id).unwrap();
@@ -1714,23 +1677,7 @@ mod tests {
         let mut deps = test_deps_in(&tmp);
         deps.clean_by_name =
             Arc::new(|_, _, _, _| Ok(crate::cleaner::CleanResult::freed("uv", 10, false)));
-        let token = auth::generate_token();
-        let state = AppState {
-            deps,
-            exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
-            snapshot: Mutex::new(ScanSnapshot {
-                targets_json: "[]".to_string(),
-                advisories_json: "[]".to_string(),
-                notes_json: "[]".to_string(),
-                hints_apps_json: "[]".to_string(),
-                total_reclaimable_bytes: 0,
-                computed_at_secs: 0,
-                stale: false,
-            }),
-            jobs: Mutex::new(crate::web::jobs::JobRegistry::default()),
-            config_lock: Mutex::new(()),
-            token,
-        };
+        let state = test_state_with_deps(deps);
         let hex = state.token.hex();
         let body = br#"{"target":"uv","dry_run":true}"#.to_vec();
         let resp = handle_api(&post("/api/jobs", body, 8471, &hex), &state, 0);
@@ -1770,23 +1717,7 @@ mod tests {
             }
             Ok(crate::cleaner::CleanResult::freed("uv", 10, false))
         });
-        let token = auth::generate_token();
-        let state = AppState {
-            deps,
-            exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
-            snapshot: Mutex::new(ScanSnapshot {
-                targets_json: "[]".to_string(),
-                advisories_json: "[]".to_string(),
-                notes_json: "[]".to_string(),
-                hints_apps_json: "[]".to_string(),
-                total_reclaimable_bytes: 0,
-                computed_at_secs: 0,
-                stale: false,
-            }),
-            jobs: Mutex::new(crate::web::jobs::JobRegistry::default()),
-            config_lock: Mutex::new(()),
-            token,
-        };
+        let state = test_state_with_deps(deps);
         *slot.lock().unwrap() = Some(&state.jobs as *const _ as usize);
         let hex = state.token.hex();
         let body = br#"{"target":"uv","dry_run":true}"#.to_vec();
@@ -1817,23 +1748,7 @@ mod tests {
             // WHY literal: CleanResult::empty requires &'static str.
             Ok(crate::cleaner::CleanResult::empty("hints"))
         });
-        let token = auth::generate_token();
-        let state = AppState {
-            deps,
-            exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
-            snapshot: Mutex::new(ScanSnapshot {
-                targets_json: "[]".to_string(),
-                advisories_json: "[]".to_string(),
-                notes_json: "[]".to_string(),
-                hints_apps_json: "[]".to_string(),
-                total_reclaimable_bytes: 0,
-                computed_at_secs: 0,
-                stale: true,
-            }),
-            jobs: Mutex::new(crate::web::jobs::JobRegistry::default()),
-            config_lock: Mutex::new(()),
-            token,
-        };
+        let state = test_state_with_deps(deps);
         let token = state.token.hex();
         let body = br#"{"target":"hints","sub":"Microsoft Edge","dry_run":true}"#.to_vec();
         let resp = handle_api(&post("/api/jobs", body, 8471, &token), &state, 0);
@@ -1859,23 +1774,7 @@ mod tests {
             // WHY literal: CleanResult::empty requires &'static str.
             Ok(crate::cleaner::CleanResult::empty("hints"))
         });
-        let token = auth::generate_token();
-        let state = AppState {
-            deps,
-            exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
-            snapshot: Mutex::new(ScanSnapshot {
-                targets_json: "[]".to_string(),
-                advisories_json: "[]".to_string(),
-                notes_json: "[]".to_string(),
-                hints_apps_json: "[]".to_string(),
-                total_reclaimable_bytes: 0,
-                computed_at_secs: 0,
-                stale: true,
-            }),
-            jobs: Mutex::new(crate::web::jobs::JobRegistry::default()),
-            config_lock: Mutex::new(()),
-            token,
-        };
+        let state = test_state_with_deps(deps);
         let token = state.token.hex();
         let body = br#"{"target":"hints","sub":"Microsoft Edge","dry_run":true}"#.to_vec();
         let resp = handle_api(&post("/api/jobs", body, 8471, &token), &state, 0);
@@ -1892,23 +1791,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let mut deps = test_deps_in(&tmp);
         deps.target_list = vec![("hints".to_string(), "Known app hints".to_string())];
-        let token = auth::generate_token();
-        let state = AppState {
-            deps,
-            exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
-            snapshot: Mutex::new(ScanSnapshot {
-                targets_json: "[]".to_string(),
-                advisories_json: "[]".to_string(),
-                notes_json: "[]".to_string(),
-                hints_apps_json: "[]".to_string(),
-                total_reclaimable_bytes: 0,
-                computed_at_secs: 0,
-                stale: true,
-            }),
-            jobs: Mutex::new(crate::web::jobs::JobRegistry::default()),
-            config_lock: Mutex::new(()),
-            token,
-        };
+        let state = test_state_with_deps(deps);
         let token = state.token.hex();
         let body = br#"{"target":"hints","sub":"Not A Real App","dry_run":true}"#.to_vec();
         let resp = handle_api(&post("/api/jobs", body, 8471, &token), &state, 0);
@@ -1947,23 +1830,7 @@ mod tests {
         let mut deps = test_deps_in(&tmp);
         deps.clean_by_name =
             Arc::new(|_, _, _, _| Ok(crate::cleaner::CleanResult::freed("uv", 50, false)));
-        let token = auth::generate_token();
-        let state = AppState {
-            deps,
-            exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
-            snapshot: Mutex::new(ScanSnapshot {
-                targets_json: "[]".to_string(),
-                advisories_json: "[]".to_string(),
-                notes_json: "[]".to_string(),
-                hints_apps_json: "[]".to_string(),
-                total_reclaimable_bytes: 0,
-                computed_at_secs: 0,
-                stale: false,
-            }),
-            jobs: Mutex::new(crate::web::jobs::JobRegistry::default()),
-            config_lock: Mutex::new(()),
-            token,
-        };
+        let state = test_state_with_deps(deps);
         let hex = state.token.hex();
         let body = br#"{"target":"uv","dry_run":true}"#.to_vec();
         let resp = handle_api(&post("/api/jobs", body, 8471, &hex), &state, 0);
@@ -2011,23 +1878,7 @@ mod tests {
             }
             anyhow::bail!("clean failed at /tmp/sasurahime-secret-path: permission denied")
         });
-        let token = auth::generate_token();
-        let state = AppState {
-            deps,
-            exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
-            snapshot: Mutex::new(ScanSnapshot {
-                targets_json: "[]".to_string(),
-                advisories_json: "[]".to_string(),
-                notes_json: "[]".to_string(),
-                hints_apps_json: "[]".to_string(),
-                total_reclaimable_bytes: 0,
-                computed_at_secs: 0,
-                stale: false,
-            }),
-            jobs: Mutex::new(crate::web::jobs::JobRegistry::default()),
-            config_lock: Mutex::new(()),
-            token,
-        };
+        let state = test_state_with_deps(deps);
         let hex = state.token.hex();
         let body = br#"{"target":"uv","dry_run":true}"#.to_vec();
         let resp = handle_api(&post("/api/jobs", body, 8471, &hex), &state, 0);
@@ -2074,23 +1925,7 @@ mod tests {
             // runtime `name` is still captured above for the assertion.
             Ok(crate::cleaner::CleanResult::empty("hints"))
         });
-        let token = auth::generate_token();
-        let state = AppState {
-            deps,
-            exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
-            snapshot: Mutex::new(ScanSnapshot {
-                targets_json: "[]".to_string(),
-                advisories_json: "[]".to_string(),
-                notes_json: "[]".to_string(),
-                hints_apps_json: "[]".to_string(),
-                total_reclaimable_bytes: 0,
-                computed_at_secs: 0,
-                stale: true,
-            }),
-            jobs: Mutex::new(crate::web::jobs::JobRegistry::default()),
-            config_lock: Mutex::new(()),
-            token,
-        };
+        let state = test_state_with_deps(deps);
         {
             let mut jobs = state.jobs.lock().unwrap();
             let id = jobs.submit("hints", Some("Microsoft Edge")).unwrap();
@@ -2109,23 +1944,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let mut deps = test_deps_in(&tmp);
         deps.frozen = true;
-        let token = auth::generate_token();
-        let state = AppState {
-            deps,
-            exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
-            snapshot: Mutex::new(ScanSnapshot {
-                targets_json: "[]".to_string(),
-                advisories_json: "[]".to_string(),
-                notes_json: "[]".to_string(),
-                hints_apps_json: "[]".to_string(),
-                total_reclaimable_bytes: 0,
-                computed_at_secs: 0,
-                stale: false,
-            }),
-            jobs: Mutex::new(crate::web::jobs::JobRegistry::default()),
-            config_lock: Mutex::new(()),
-            token,
-        };
+        let state = test_state_with_deps(deps);
         let hex = state.token.hex();
         let body = br#"{"target":"uv","dry_run":true}"#.to_vec();
         let resp = handle_api(&post("/api/jobs", body, 8471, &hex), &state, 0);
@@ -2187,23 +2006,7 @@ mod tests {
         std::fs::write(&path, "trash_mode = true\n").unwrap();
         let mut deps = test_deps_in(&tmp);
         deps.config_path = path.clone();
-        let token = auth::generate_token();
-        let state = AppState {
-            deps,
-            exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
-            snapshot: Mutex::new(ScanSnapshot {
-                targets_json: "[]".to_string(),
-                advisories_json: "[]".to_string(),
-                notes_json: "[]".to_string(),
-                hints_apps_json: "[]".to_string(),
-                total_reclaimable_bytes: 0,
-                computed_at_secs: 0,
-                stale: false,
-            }),
-            jobs: Mutex::new(crate::web::jobs::JobRegistry::default()),
-            config_lock: Mutex::new(()),
-            token,
-        };
+        let state = test_state_with_deps(deps);
         let hex = state.token.hex();
         let version = config_version(&path);
         let bodies = [
@@ -2237,23 +2040,7 @@ mod tests {
         std::fs::write(&path, "trash_mode = true\n").unwrap();
         let mut deps = test_deps_in(&tmp);
         deps.config_path = path.clone();
-        let token = auth::generate_token();
-        let state = AppState {
-            deps,
-            exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
-            snapshot: Mutex::new(ScanSnapshot {
-                targets_json: "[]".to_string(),
-                advisories_json: "[]".to_string(),
-                notes_json: "[]".to_string(),
-                hints_apps_json: "[]".to_string(),
-                total_reclaimable_bytes: 0,
-                computed_at_secs: 0,
-                stale: false,
-            }),
-            jobs: Mutex::new(crate::web::jobs::JobRegistry::default()),
-            config_lock: Mutex::new(()),
-            token,
-        };
+        let state = test_state_with_deps(deps);
         let hex = state.token.hex();
         let version = config_version(&path);
         let body = format!("{{\"version\":{version},\"fields\":{{\"exclude\":[\"a\\nb\"]}}}}")
@@ -2285,23 +2072,7 @@ mod tests {
         std::fs::write(&path, "trash_mode = true\n").unwrap();
         let mut deps = test_deps_in(&tmp);
         deps.config_path = path.clone();
-        let token = auth::generate_token();
-        let state = AppState {
-            deps,
-            exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
-            snapshot: Mutex::new(ScanSnapshot {
-                targets_json: "[]".to_string(),
-                advisories_json: "[]".to_string(),
-                notes_json: "[]".to_string(),
-                hints_apps_json: "[]".to_string(),
-                total_reclaimable_bytes: 0,
-                computed_at_secs: 0,
-                stale: false,
-            }),
-            jobs: Mutex::new(crate::web::jobs::JobRegistry::default()),
-            config_lock: Mutex::new(()),
-            token,
-        };
+        let state = test_state_with_deps(deps);
         let hex = state.token.hex();
         let version = config_version(&path);
         let body =
@@ -2322,5 +2093,121 @@ mod tests {
         assert_eq!(resp.status, 200);
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("keep_days = 30"));
+    }
+
+    #[test]
+    fn exchange_sets_resume_cookie_header() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_state_in(&tmp);
+        let code = state.exchange.lock().unwrap().mint(1000);
+        let req = RawRequest {
+            method: HttpMethod::Post,
+            path: "/api/auth/exchange".to_string(),
+            query: String::new(),
+            headers: vec![
+                ("Host".to_string(), "127.0.0.1:8471".to_string()),
+                ("Origin".to_string(), "http://127.0.0.1:8471".to_string()),
+            ],
+            body: format!("{{\"code\":\"{code}\"}}").into_bytes(),
+            bound_port: 8471,
+        };
+        let resp = handle_api(&req, &state, 1000);
+        assert_eq!(resp.status, 200);
+        let cookie = resp
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+            .map(|(_, v)| v.as_str())
+            .expect("Set-Cookie header");
+        assert!(cookie.contains(&format!(
+            "{}={}",
+            auth::RESUME_COOKIE_NAME,
+            state.resume_secret.test_hex()
+        )));
+        assert!(cookie.contains("HttpOnly"));
+        assert!(cookie.contains("SameSite=Strict"));
+        assert!(cookie.contains("Path=/api/auth/resume"));
+        assert!(!cookie.contains("Secure"));
+        assert_ne!(state.resume_secret.test_hex(), state.token.test_hex());
+    }
+
+    #[test]
+    fn resume_roundtrip_and_rejections() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_state_in(&tmp);
+        let cookie = format!(
+            "{}={}",
+            auth::RESUME_COOKIE_NAME,
+            state.resume_secret.test_hex()
+        );
+        let ok = RawRequest {
+            method: HttpMethod::Post,
+            path: "/api/auth/resume".to_string(),
+            query: String::new(),
+            headers: vec![
+                ("Host".to_string(), "127.0.0.1:8471".to_string()),
+                ("Origin".to_string(), "http://127.0.0.1:8471".to_string()),
+                ("Cookie".to_string(), cookie.clone()),
+                ("X-Sasurahime-Intent".to_string(), "resume".to_string()),
+            ],
+            body: Vec::new(),
+            bound_port: 8471,
+        };
+        let resp = handle_api(&ok, &state, 0);
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["token"], state.token.hex());
+
+        let missing_intent = RawRequest {
+            method: HttpMethod::Post,
+            path: "/api/auth/resume".to_string(),
+            query: String::new(),
+            headers: vec![
+                ("Host".to_string(), "127.0.0.1:8471".to_string()),
+                ("Origin".to_string(), "http://127.0.0.1:8471".to_string()),
+                ("Cookie".to_string(), cookie),
+            ],
+            body: Vec::new(),
+            bound_port: 8471,
+        };
+        assert_eq!(handle_api(&missing_intent, &state, 0).status, 401);
+
+        let wrong_cookie = RawRequest {
+            method: HttpMethod::Post,
+            path: "/api/auth/resume".to_string(),
+            query: String::new(),
+            headers: vec![
+                ("Host".to_string(), "127.0.0.1:8471".to_string()),
+                ("Origin".to_string(), "http://127.0.0.1:8471".to_string()),
+                (
+                    "Cookie".to_string(),
+                    format!("{}={}", auth::RESUME_COOKIE_NAME, "0".repeat(64)),
+                ),
+                ("X-Sasurahime-Intent".to_string(), "resume".to_string()),
+            ],
+            body: Vec::new(),
+            bound_port: 8471,
+        };
+        assert_eq!(handle_api(&wrong_cookie, &state, 0).status, 401);
+    }
+
+    #[test]
+    fn server_shutdown_sets_stop_flag_including_frozen() {
+        for frozen in [false, true] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut deps = test_deps_in(&tmp);
+            deps.frozen = frozen;
+            let state = test_state_with_deps(deps);
+            let token = state.token.hex();
+            let resp = handle_api(
+                &post("/api/server/shutdown", Vec::new(), 8471, &token),
+                &state,
+                0,
+            );
+            assert_eq!(resp.status, 200);
+            let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+            assert_eq!(v["shutting_down"], true);
+            assert!(state.stop.load(std::sync::atomic::Ordering::SeqCst));
+        }
     }
 }

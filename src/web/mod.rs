@@ -16,6 +16,7 @@
 //! snapshot only.
 
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 pub mod api;
@@ -78,6 +79,8 @@ pub struct ScanSnapshot {
 pub struct AppState {
     pub deps: WebDeps,
     pub token: auth::SessionToken,
+    pub resume_secret: auth::ResumeSecret,
+    pub stop: Arc<AtomicBool>,
     pub exchange: Mutex<auth::ExchangeStore>,
     pub snapshot: Mutex<ScanSnapshot>,
     pub jobs: Mutex<jobs::JobRegistry>,
@@ -106,8 +109,14 @@ pub fn handle_request_at(
     }
     let is_exchange =
         matches!(req.method, http::HttpMethod::Post) && req.path == "/api/auth/exchange";
-    if !is_exchange && !is_public_asset(&req.method, &req.path) {
+    let is_resume = matches!(req.method, http::HttpMethod::Post) && req.path == "/api/auth/resume";
+    if !is_exchange && !is_resume && !is_public_asset(&req.method, &req.path) {
         if let Err(err) = auth::check_bearer(&req.headers, &state.token) {
+            return http::error_response(err, head_only);
+        }
+    }
+    if is_resume {
+        if let Err(err) = auth::check_resume(&req.headers, &state.resume_secret) {
             return http::error_response(err, head_only);
         }
     }
@@ -143,6 +152,7 @@ pub fn handle_request_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
 
     fn test_deps_in(dir: &tempfile::TempDir) -> WebDeps {
         WebDeps {
@@ -179,6 +189,8 @@ mod tests {
             jobs: Mutex::new(jobs::JobRegistry::default()),
             config_lock: Mutex::new(()),
             token,
+            resume_secret: auth::generate_resume_secret(),
+            stop: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -342,6 +354,125 @@ mod tests {
         assert_eq!(resp.status, 401);
         let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
         assert_eq!(v["error"]["code"], "invalid_code");
+    }
+
+    #[test]
+    fn resume_skips_bearer_and_validates_origin_intent_and_cookie() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_state_in(&tmp);
+        let cookie_val = state.resume_secret.test_hex();
+
+        let mut ok_req = request(
+            &state,
+            http::HttpMethod::Post,
+            "/api/auth/resume",
+            8471,
+            false,
+        );
+        ok_req
+            .headers
+            .push(("Origin".to_string(), "http://127.0.0.1:8471".to_string()));
+        ok_req
+            .headers
+            .push(("X-Sasurahime-Intent".to_string(), "resume".to_string()));
+        ok_req.headers.push((
+            "Cookie".to_string(),
+            format!("{}={cookie_val}", auth::RESUME_COOKIE_NAME),
+        ));
+        let resp = handle_request_at(ok_req, &state, 0);
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["token"], state.token.test_hex());
+
+        // Missing Origin -> 403
+        let mut no_origin = request(
+            &state,
+            http::HttpMethod::Post,
+            "/api/auth/resume",
+            8471,
+            false,
+        );
+        no_origin
+            .headers
+            .push(("X-Sasurahime-Intent".to_string(), "resume".to_string()));
+        no_origin.headers.push((
+            "Cookie".to_string(),
+            format!("{}={cookie_val}", auth::RESUME_COOKIE_NAME),
+        ));
+        assert_eq!(handle_request_at(no_origin, &state, 0).status, 403);
+
+        // Missing intent -> 401
+        let mut no_intent = request(
+            &state,
+            http::HttpMethod::Post,
+            "/api/auth/resume",
+            8471,
+            false,
+        );
+        no_intent
+            .headers
+            .push(("Origin".to_string(), "http://127.0.0.1:8471".to_string()));
+        no_intent.headers.push((
+            "Cookie".to_string(),
+            format!("{}={cookie_val}", auth::RESUME_COOKIE_NAME),
+        ));
+        assert_eq!(handle_request_at(no_intent, &state, 0).status, 401);
+
+        // Resume secret cannot authenticate normal bearer routes
+        let mut as_bearer = request(&state, http::HttpMethod::Get, "/api/meta", 8471, false);
+        as_bearer
+            .headers
+            .push(("X-Sasurahime-Token".to_string(), cookie_val));
+        assert_eq!(handle_request_at(as_bearer, &state, 0).status, 401);
+    }
+
+    #[test]
+    fn shutdown_requires_bearer_and_origin_and_sets_stop_including_frozen() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = test_state_in(&tmp);
+        state.deps.frozen = true;
+
+        // Missing Origin -> 403
+        let no_origin = request(
+            &state,
+            http::HttpMethod::Post,
+            "/api/server/shutdown",
+            8471,
+            true,
+        );
+        assert_eq!(handle_request_at(no_origin, &state, 0).status, 403);
+        assert!(!state.stop.load(Ordering::SeqCst));
+
+        // Missing bearer -> 401
+        let mut no_bearer = request(
+            &state,
+            http::HttpMethod::Post,
+            "/api/server/shutdown",
+            8471,
+            false,
+        );
+        no_bearer
+            .headers
+            .push(("Origin".to_string(), "http://127.0.0.1:8471".to_string()));
+        assert_eq!(handle_request_at(no_bearer, &state, 0).status, 401);
+        assert!(!state.stop.load(Ordering::SeqCst));
+
+        // Valid -> 200 and sets stop even under --frozen
+        let mut ok_req = request(
+            &state,
+            http::HttpMethod::Post,
+            "/api/server/shutdown",
+            8471,
+            true,
+        );
+        ok_req
+            .headers
+            .push(("Origin".to_string(), "http://127.0.0.1:8471".to_string()));
+        let resp = handle_request_at(ok_req, &state, 0);
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["shutting_down"], true);
+        assert!(state.stop.load(Ordering::SeqCst));
     }
 
     #[test]

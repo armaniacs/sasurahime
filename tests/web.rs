@@ -1107,3 +1107,165 @@ fn jobs_create_supported_target_still_works() {
     let _ = server.child.kill();
     let _ = server.child.wait();
 }
+
+fn post_with_headers(
+    port: u16,
+    path: &str,
+    with_origin: bool,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    let mut head =
+        format!("POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
+    if with_origin {
+        head.push_str(&format!("Origin: http://127.0.0.1:{port}\r\n"));
+    }
+    for (k, v) in extra_headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    head.push_str("\r\n");
+    let mut bytes = head.into_bytes();
+    bytes.extend_from_slice(body);
+    parse_response(&send_raw(port, &bytes))
+}
+
+#[test]
+fn exchange_sets_resume_cookie_and_resume_reissues_token() {
+    let mut server = start(&[]);
+    let payload = format!("{{\"code\":\"{}\"}}", server.code);
+    let (status, headers, body) =
+        post_json(server.port, "/api/auth/exchange", None, payload.as_bytes());
+    assert_eq!(status, 200, "exchange: {}", String::from_utf8_lossy(&body));
+    let original_token = json_body(&body)["token"]
+        .as_str()
+        .expect("token")
+        .to_string();
+    assert_eq!(original_token.len(), 64);
+
+    let set_cookie = header(&headers, "set-cookie").expect("Set-Cookie header");
+    assert!(
+        set_cookie.contains("sasurahime_resume="),
+        "Set-Cookie missing cookie name: {set_cookie}"
+    );
+    assert!(
+        set_cookie.contains("HttpOnly"),
+        "Set-Cookie missing HttpOnly: {set_cookie}"
+    );
+    assert!(
+        set_cookie.contains("SameSite=Strict"),
+        "Set-Cookie missing SameSite=Strict: {set_cookie}"
+    );
+    assert!(
+        set_cookie.contains("Path=/api/auth/resume"),
+        "Set-Cookie missing Path=/api/auth/resume: {set_cookie}"
+    );
+    assert!(
+        !set_cookie.contains("Secure"),
+        "Set-Cookie must not set Secure over HTTP: {set_cookie}"
+    );
+
+    let cookie_pair = set_cookie
+        .split(';')
+        .next()
+        .expect("cookie pair")
+        .trim()
+        .to_string();
+    let cookie_secret = cookie_pair
+        .strip_prefix("sasurahime_resume=")
+        .expect("cookie prefix");
+    assert_eq!(cookie_secret.len(), 64);
+    assert_ne!(cookie_secret, original_token);
+
+    let (status, _, body) = post_with_headers(
+        server.port,
+        "/api/auth/resume",
+        true,
+        &[("Cookie", &cookie_pair), ("X-Sasurahime-Intent", "resume")],
+        &[],
+    );
+    assert_eq!(status, 200, "resume: {}", String::from_utf8_lossy(&body));
+    let resumed_token = json_body(&body)["token"]
+        .as_str()
+        .expect("resumed token")
+        .to_string();
+    assert_eq!(resumed_token, original_token);
+
+    let (status, _, _) = get(server.port, "/api/meta", Some(&resumed_token));
+    assert_eq!(status, 200);
+
+    // Missing Origin -> 403
+    let (status, _, _) = post_with_headers(
+        server.port,
+        "/api/auth/resume",
+        false,
+        &[("Cookie", &cookie_pair), ("X-Sasurahime-Intent", "resume")],
+        &[],
+    );
+    assert_eq!(status, 403);
+
+    // Missing X-Sasurahime-Intent -> 401
+    let (status, _, _) = post_with_headers(
+        server.port,
+        "/api/auth/resume",
+        true,
+        &[("Cookie", &cookie_pair)],
+        &[],
+    );
+    assert_eq!(status, 401);
+
+    // Wrong cookie -> 401
+    let wrong_cookie = format!("sasurahime_resume={}", "0".repeat(64));
+    let (status, _, _) = post_with_headers(
+        server.port,
+        "/api/auth/resume",
+        true,
+        &[("Cookie", &wrong_cookie), ("X-Sasurahime-Intent", "resume")],
+        &[],
+    );
+    assert_eq!(status, 401);
+
+    // Missing cookie -> 401
+    let (status, _, _) = post_with_headers(
+        server.port,
+        "/api/auth/resume",
+        true,
+        &[("X-Sasurahime-Intent", "resume")],
+        &[],
+    );
+    assert_eq!(status, 401);
+
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn shutdown_endpoint_stops_server_cleanly_including_frozen() {
+    for extra in [&[][..], &["--frozen"][..]] {
+        let mut server = start(extra);
+        let token = exchange(&server);
+
+        let (status, _, _) = post_json(server.port, "/api/server/shutdown", None, &[]);
+        assert_eq!(status, 401);
+
+        let (status, _, _) = post_with_headers(
+            server.port,
+            "/api/server/shutdown",
+            false,
+            &[("X-Sasurahime-Token", &token)],
+            &[],
+        );
+        assert_eq!(status, 403);
+
+        let (status, _, body) = post_json(server.port, "/api/server/shutdown", Some(&token), &[]);
+        assert_eq!(status, 200, "shutdown: {}", String::from_utf8_lossy(&body));
+        assert_eq!(json_body(&body)["shutting_down"], true);
+
+        let exit_status = server
+            .child
+            .wait_timeout(Duration::from_secs(15))
+            .expect("wait_timeout")
+            .expect("server should exit after shutdown");
+        assert_eq!(exit_status.code(), Some(0));
+    }
+}

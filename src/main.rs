@@ -1868,6 +1868,8 @@ fn run_web_flow(
     let state = Arc::new(sasurahime::web::AppState {
         deps,
         token: token.clone(),
+        resume_secret: sasurahime::web::auth::generate_resume_secret(),
+        stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         exchange: Mutex::new(sasurahime::web::auth::ExchangeStore::new(token)),
         snapshot: Mutex::new(sasurahime::web::ScanSnapshot {
             targets_json: "[]".to_string(),

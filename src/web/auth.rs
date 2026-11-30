@@ -6,6 +6,8 @@ use std::fmt;
 use crate::web::http::hex_val;
 use crate::web::http::WebError;
 
+pub const RESUME_COOKIE_NAME: &str = "sasurahime_resume";
+
 #[derive(Clone)]
 pub struct SessionToken([u8; 32]);
 
@@ -25,10 +27,45 @@ impl SessionToken {
     }
 }
 
+#[derive(Clone)]
+pub struct ResumeSecret([u8; 32]);
+
+impl fmt::Debug for ResumeSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl ResumeSecret {
+    pub fn hex(&self) -> String {
+        encode_hex(&self.0)
+    }
+    #[cfg(test)]
+    pub fn test_hex(&self) -> String {
+        self.hex()
+    }
+}
+
 pub fn generate_token() -> SessionToken {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).expect("getrandom fill failed");
     SessionToken(bytes)
+}
+
+pub fn generate_resume_secret() -> ResumeSecret {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).expect("getrandom fill failed");
+    ResumeSecret(bytes)
+}
+
+pub fn resume_set_cookie_header(secret: &ResumeSecret) -> (String, String) {
+    (
+        "Set-Cookie".to_string(),
+        format!(
+            "{RESUME_COOKIE_NAME}={}; HttpOnly; SameSite=Strict; Path=/api/auth/resume",
+            secret.hex()
+        ),
+    )
 }
 
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -85,7 +122,7 @@ impl ExchangeStore {
         let mut bytes = [0u8; 32];
         getrandom::fill(&mut bytes).expect("getrandom fill failed");
         let code = encode_hex(&bytes);
-        self.codes.insert(code.clone(), now_secs + 30);
+        self.codes.insert(code.clone(), now_secs + 180);
         code
     }
 
@@ -123,6 +160,47 @@ pub fn check_bearer(headers: &[(String, String)], expected: &SessionToken) -> Re
     }
 }
 
+pub fn check_resume(headers: &[(String, String)], expected: &ResumeSecret) -> Result<(), WebError> {
+    let intents: Vec<&str> = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("x-sasurahime-intent"))
+        .map(|(_, v)| v.as_str())
+        .collect();
+    if intents.len() != 1 || intents[0].trim() != "resume" {
+        return Err(WebError::Unauthorized {
+            code: "unauthorized",
+        });
+    }
+
+    let mut cookie_values = Vec::new();
+    for (k, v) in headers {
+        if !k.eq_ignore_ascii_case("cookie") {
+            continue;
+        }
+        for part in v.split(';') {
+            let trimmed = part.trim();
+            if let Some((name, val)) = trimmed.split_once('=') {
+                if name.trim() == RESUME_COOKIE_NAME {
+                    cookie_values.push(val.trim());
+                }
+            }
+        }
+    }
+
+    if cookie_values.len() != 1 {
+        return Err(WebError::Unauthorized {
+            code: "unauthorized",
+        });
+    }
+
+    match decode_hex(cookie_values[0]) {
+        Some(bytes) if constant_time_eq(&bytes, &expected.0) => Ok(()),
+        _ => Err(WebError::Unauthorized {
+            code: "unauthorized",
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,10 +220,36 @@ mod tests {
     }
 
     #[test]
+    fn resume_secret_debug_is_redacted() {
+        let secret = generate_resume_secret();
+        let rendered = format!("{secret:?}");
+        assert_eq!(rendered, "[REDACTED]");
+    }
+
+    #[test]
     fn tokens_are_unique() {
         let a = generate_token();
         let b = generate_token();
         assert!(!constant_time_eq(&a.0, &b.0));
+    }
+
+    #[test]
+    fn resume_secrets_are_unique() {
+        let a = generate_resume_secret();
+        let b = generate_resume_secret();
+        assert!(!constant_time_eq(&a.0, &b.0));
+    }
+
+    #[test]
+    fn resume_set_cookie_header_attributes() {
+        let secret = ResumeSecret([0xab; 32]);
+        let (name, value) = resume_set_cookie_header(&secret);
+        assert_eq!(name, "Set-Cookie");
+        assert!(value.starts_with(&format!("{RESUME_COOKIE_NAME}={}", secret.test_hex())));
+        assert!(value.contains("; HttpOnly"));
+        assert!(value.contains("; SameSite=Strict"));
+        assert!(value.contains("; Path=/api/auth/resume"));
+        assert!(!value.contains("Secure"));
     }
 
     #[test]
@@ -190,7 +294,7 @@ mod tests {
         let token = generate_token();
         let mut store = ExchangeStore::new(token);
         let code = store.mint(1000);
-        let err = store.consume(&code, 1031).unwrap_err();
+        let err = store.consume(&code, 1181).unwrap_err();
         assert!(matches!(
             err,
             WebError::Unauthorized {
@@ -204,7 +308,7 @@ mod tests {
         let token = generate_token();
         let mut store = ExchangeStore::new(token);
         let code = store.mint(1000);
-        assert!(store.consume(&code, 1030).is_ok());
+        assert!(store.consume(&code, 1180).is_ok());
     }
 
     #[test]
@@ -255,5 +359,85 @@ mod tests {
         let token = SessionToken([7u8; 32]);
         assert!(check_bearer(&headers(&[("X-Sasurahime-Token", "zzz")]), &token).is_err());
         assert!(check_bearer(&headers(&[("X-Sasurahime-Token", "abc")]), &token).is_err());
+    }
+
+    #[test]
+    fn resume_valid_passes() {
+        let secret = ResumeSecret([0x5a; 32]);
+        let hex = secret.test_hex();
+        let h = headers(&[
+            (
+                "cookie",
+                &format!("other=1; {RESUME_COOKIE_NAME}={hex}; z=2"),
+            ),
+            ("x-sasurahime-intent", " resume "),
+        ]);
+        assert!(check_resume(&h, &secret).is_ok());
+    }
+
+    #[test]
+    fn resume_missing_or_wrong_intent_rejected() {
+        let secret = ResumeSecret([0x5a; 32]);
+        let cookie = format!("{RESUME_COOKIE_NAME}={}", secret.test_hex());
+        assert!(check_resume(&headers(&[("Cookie", &cookie)]), &secret).is_err());
+        assert!(check_resume(
+            &headers(&[("Cookie", &cookie), ("X-Sasurahime-Intent", "other")]),
+            &secret
+        )
+        .is_err());
+        assert!(check_resume(
+            &headers(&[
+                ("Cookie", &cookie),
+                ("X-Sasurahime-Intent", "resume"),
+                ("X-Sasurahime-Intent", "resume"),
+            ]),
+            &secret
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn resume_missing_invalid_or_duplicate_cookie_rejected() {
+        let secret = ResumeSecret([0x5a; 32]);
+        let hex = secret.test_hex();
+        let wrong = encode_hex(&[0x11; 32]);
+
+        assert!(check_resume(&headers(&[("X-Sasurahime-Intent", "resume")]), &secret).is_err());
+        assert!(check_resume(
+            &headers(&[
+                ("X-Sasurahime-Intent", "resume"),
+                ("Cookie", &format!("{RESUME_COOKIE_NAME}={wrong}")),
+            ]),
+            &secret
+        )
+        .is_err());
+        assert!(check_resume(
+            &headers(&[
+                ("X-Sasurahime-Intent", "resume"),
+                ("Cookie", &format!("{RESUME_COOKIE_NAME}=nothex")),
+            ]),
+            &secret
+        )
+        .is_err());
+        assert!(check_resume(
+            &headers(&[
+                ("X-Sasurahime-Intent", "resume"),
+                (
+                    "Cookie",
+                    &format!("{RESUME_COOKIE_NAME}={hex}; {RESUME_COOKIE_NAME}={hex}")
+                ),
+            ]),
+            &secret
+        )
+        .is_err());
+        assert!(check_resume(
+            &headers(&[
+                ("X-Sasurahime-Intent", "resume"),
+                ("Cookie", &format!("{RESUME_COOKIE_NAME}={hex}")),
+                ("Cookie", &format!("{RESUME_COOKIE_NAME}={hex}")),
+            ]),
+            &secret
+        )
+        .is_err());
     }
 }
