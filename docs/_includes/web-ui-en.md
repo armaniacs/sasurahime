@@ -59,9 +59,13 @@ Files go to the macOS Trash by default, same as the CLI.
 
 - Every scan row has a checkbox so it can become a deletion job candidate
   (pruneable rows only).
-- The "hints" row expands into a per-app breakdown (Edge, Brave, ...) with
-  sizes, running state, and manual commands. Check individual apps to clean
-  only their caches.
+- The toggle card below the table, "Known app hints の内訳" (Known app hints
+  breakdown), expands into a per-app list (Edge, Brave, ...) with sizes,
+  running state, and manual commands. Check individual apps to clean only
+  their caches.
+- Checking an app clears the "hints" row selection, and checking the "hints"
+  row (or すべて選択, select all) clears app selections. The two are mutually
+  exclusive.
 - Selecting a running app shows a warning on the candidate screen: cleaning
   quits the app via osascript before deleting its cache.
 - Selected candidates run a dry-run preview first, then a single "confirm and
