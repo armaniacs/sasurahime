@@ -44,6 +44,9 @@ export function showApp() {
 }
 
 export function setFrozen(frozen) {
+  // Also feeds the selection section's frozenMode (below): frozen rows must
+  // not offer checkboxes, matching the server-side 409 guard (二重ガード).
+  frozenMode = Boolean(frozen);
   const banner = document.getElementById("frozen-banner");
   clearNode(banner);
   if (frozen) {
@@ -212,14 +215,24 @@ async function renderScan() {
         const badge = el("span", statusLabel(t.status), statusClass(t.status));
         const sc = document.createElement("td");
         sc.appendChild(badge);
+        const selectable = targetSelectable(t) && !frozenMode;
+        const cbTd = tdCheckbox(
+          selectionState.targets.has(t.name),
+          !selectable,
+          selectable ? null : T.notSelectable + statusLabel(t.status) + ")",
+          (checked) => onTargetChecked(t.name, checked)
+        );
         return [
+          cbTd,
           tdText(t.name),
           tdText(formatBytes(t.size_bytes), "num"),
           sc,
           tdText(t.risk),
         ];
       });
-      root.appendChild(buildTable([T.name, T.size, T.status, T.risk], rows));
+      root.appendChild(
+        buildTable([T.selectHeader, T.name, T.size, T.status, T.risk], rows)
+      );
     }
     const btn = el("button", T.refresh);
     btn.setAttribute("type", "button");
@@ -236,6 +249,8 @@ async function renderScan() {
     });
     root.appendChild(btn);
     renderAnalysis(root, data);
+    renderSelectionBar(root);
+    renderCandidatesCard(root);
     renderExports(root);
     renderJobs(root);
     renderPolicyPreview(root);
@@ -277,6 +292,113 @@ function pollScanUntilFresh(root) {
     window.clearTimeout(pollTimer);
   }
   pollTimer = window.setTimeout(attempt, 2000);
+}
+
+// ---------- selection (checkboxes + bar) ----------
+// Selection lives in module state: renderScan's clearNode would otherwise
+// drop it on every refresh (dig 項目 17).
+
+let selectionState = { targets: new Set(), apps: new Set() };
+// app.js / gate 側から frozen を伝える入口。frozen ではサーバが 409 を返す
+// 既存ガードと合わせて UI も無効化する (二重ガード)。
+let frozenMode = false;
+
+// Task 9 で本実装に差し替えるスタブ: Task 8 の時点では参照のみを解決する。
+let lastCandidates = [];
+
+async function createSelectionPreviews(_root) {
+  return [];
+}
+
+function renderCandidatesCard(_root) {}
+
+function tdCheckbox(checked, disabled, title, onChange) {
+  const td = document.createElement("td");
+  const cb = document.createElement("input");
+  cb.setAttribute("type", "checkbox");
+  cb.checked = checked;
+  cb.disabled = disabled;
+  if (title) {
+    cb.setAttribute("title", title);
+  }
+  cb.addEventListener("change", () => onChange(cb.checked));
+  td.appendChild(cb);
+  return td;
+}
+
+function targetSelectable(t) {
+  return t.status === "pruneable";
+}
+
+function onTargetChecked(name, checked) {
+  if (checked) {
+    // 排他ルール: アプリ選択があれば解除してからターゲットを選ぶ。
+    selectionState.apps.clear();
+    selectionState.targets.add(name);
+  } else {
+    selectionState.targets.delete(name);
+  }
+  renderScan();
+}
+
+function selectionSize() {
+  const data = lastScanData || {};
+  const targets = Array.isArray(data.targets) ? data.targets : [];
+  const apps = Array.isArray(data.hints_apps) ? data.hints_apps : [];
+  let total = 0;
+  for (const name of selectionState.targets) {
+    const t = targets.find((x) => x.name === name);
+    total += t && typeof t.size_bytes === "number" ? t.size_bytes : 0;
+  }
+  for (const name of selectionState.apps) {
+    const a = apps.find((x) => x.name === name);
+    total += a && typeof a.size_bytes === "number" ? a.size_bytes : 0;
+  }
+  return total;
+}
+
+function renderSelectionBar(root) {
+  const count = selectionState.targets.size + selectionState.apps.size;
+  const bar = el("div", null, "card");
+  bar.appendChild(
+    el("p", T.selectedCount + ": " + count + " / " + formatBytes(selectionSize()))
+  );
+  if (count > 0) {
+    const row = el("div", null, "row");
+    const previewBtn = el("button", T.previewSelected, "primary");
+    previewBtn.setAttribute("type", "button");
+    previewBtn.addEventListener("click", async () => {
+      previewBtn.disabled = true;
+      lastCandidates = await createSelectionPreviews(root);
+      renderScan();
+    });
+    row.appendChild(previewBtn);
+    bar.appendChild(row);
+  }
+  const allRow = el("div", null, "row");
+  const allBtn = el("button", T.selectAll);
+  allBtn.setAttribute("type", "button");
+  allBtn.addEventListener("click", () => {
+    const data = lastScanData || {};
+    const targets = Array.isArray(data.targets) ? data.targets : [];
+    selectionState = { targets: new Set(), apps: new Set() };
+    for (const t of targets) {
+      if (targetSelectable(t)) {
+        selectionState.targets.add(t.name);
+      }
+    }
+    renderScan();
+  });
+  const clearBtn = el("button", T.clearAll);
+  clearBtn.setAttribute("type", "button");
+  clearBtn.addEventListener("click", () => {
+    selectionState = { targets: new Set(), apps: new Set() };
+    renderScan();
+  });
+  allRow.appendChild(allBtn);
+  allRow.appendChild(clearBtn);
+  bar.appendChild(allRow);
+  root.insertBefore(bar, root.firstChild);
 }
 
 // ---------- analysis (notes + hint apps) ----------
