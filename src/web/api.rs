@@ -366,12 +366,58 @@ fn snapshot_html(snapshot: &ScanSnapshot) -> String {
             "<tr><td>{name}</td><td>{size}</td><td>{status}</td><td>{risk}</td></tr>"
         ));
     }
+    let mut sections = String::new();
+    let advisories = snapshot_array(&snapshot.advisories_json);
+    if !advisories.is_empty() {
+        sections.push_str("<h2>Notes</h2><ul>");
+        for a in &advisories {
+            let target = escape_html(a.get("target").and_then(|t| t.as_str()).unwrap_or(""));
+            let note = escape_html(a.get("note").and_then(|n| n.as_str()).unwrap_or(""));
+            sections.push_str(&format!("<li><strong>{target}</strong>: {note}</li>"));
+        }
+        sections.push_str("</ul>");
+    }
+    let apps = snapshot_array(&snapshot.hints_apps_json);
+    if !apps.is_empty() {
+        sections.push_str(
+            "<h2>Known app hints</h2><table><thead><tr><th>Name</th><th>Size</th>\
+             <th>Running</th><th>Commands</th></tr></thead><tbody>",
+        );
+        for a in &apps {
+            let name = escape_html(a.get("name").and_then(|n| n.as_str()).unwrap_or(""));
+            let size = a
+                .get("size_bytes")
+                .and_then(|s| s.as_u64())
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let running = if a.get("running").and_then(|r| r.as_bool()).unwrap_or(false) {
+                "yes"
+            } else {
+                "no"
+            };
+            let cmds = a
+                .get("commands")
+                .and_then(|c| c.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|c| c.as_str())
+                        .map(escape_html)
+                        .collect::<Vec<_>>()
+                        .join("<br>")
+                })
+                .unwrap_or_default();
+            sections.push_str(&format!(
+                "<tr><td>{name}</td><td>{size}</td><td>{running}</td><td>{cmds}</td></tr>"
+            ));
+        }
+        sections.push_str("</tbody></table>");
+    }
     format!(
         "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
 <title>Snapshot</title><style>table{{border-collapse:collapse}}td,th{{border:1px solid #999;padding:4px 8px}}</style></head>\
 <body><h1>Snapshot</h1><p>Total reclaimable: {} bytes</p>\
 <table><thead><tr><th>Name</th><th>Size</th><th>Status</th><th>Risk</th></tr></thead>\
-<tbody>{rows}</tbody></table></body></html>",
+<tbody>{rows}</tbody></table>{sections}</body></html>",
         snapshot.total_reclaimable_bytes
     )
 }
@@ -1496,6 +1542,23 @@ mod tests {
             assert!(!body.contains(needle), "forbidden {needle}");
         }
         assert!(!body.contains(&token));
+    }
+
+    #[test]
+    fn snapshot_html_includes_analysis_sections() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_state_in(&tmp);
+        {
+            let mut snap = state.snapshot.lock().unwrap();
+            snap.advisories_json = "[{\"target\":\"uv\",\"note\":\"n\"}]".to_string();
+            snap.hints_apps_json =
+                "[{\"name\":\"Microsoft Edge\",\"size_bytes\":681574400,\"running\":false,\"commands\":[\"rm -rf x\"]}]"
+                    .to_string();
+        }
+        let html = snapshot_html(&state.snapshot.lock().unwrap());
+        assert!(html.contains("<h2>Notes</h2>"));
+        assert!(html.contains("Microsoft Edge"));
+        assert!(html.contains("rm -rf x"));
     }
 
     #[test]
