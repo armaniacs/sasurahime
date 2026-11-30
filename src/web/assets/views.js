@@ -395,6 +395,8 @@ function renderSelectionBar(root) {
 // ---------- candidates (preview -> batch confirm) ----------
 
 let lastCandidates = [];
+// プレビュー作成に失敗した候補のエラー行。候補カードの中に表示する (設計 §58)。
+let previewErrors = [];
 
 function watchJobUntilDone(jobId, onFrame) {
   return new Promise((resolve) => {
@@ -424,16 +426,18 @@ function watchJobUntilDone(jobId, onFrame) {
   });
 }
 
-async function createSelectionPreviews(root) {
+async function createSelectionPreviews(_root) {
   const created = [];
   // プレビュー失敗は候補ごとに独立: 1 つ失敗しても残りを作り続ける (設計 §5)。
-  const errors = [];
+  // 失敗行は root に直接出さず previewErrors に積み、候補カードの中に表示する
+  // (設計 §58: renderScan の再描画で消えないようにするため)。
+  previewErrors = [];
   for (const name of selectionState.targets) {
     try {
       const r = await req("POST", "/api/jobs", { target: name, dry_run: true });
       created.push({ jobId: r.job_id, target: name, sub: null, label: name, preview: r.preview || {} });
     } catch (e) {
-      errors.push({ label: name, error: errorText(e) });
+      previewErrors.push({ label: name, error: errorText(e) });
     }
   }
   for (const app of selectionState.apps) {
@@ -441,11 +445,8 @@ async function createSelectionPreviews(root) {
       const r = await req("POST", "/api/jobs", { target: "hints", sub: app, dry_run: true });
       created.push({ jobId: r.job_id, target: "hints", sub: app, label: app, preview: r.preview || {} });
     } catch (e) {
-      errors.push({ label: app, error: errorText(e) });
+      previewErrors.push({ label: app, error: errorText(e) });
     }
-  }
-  for (const err of errors) {
-    root.appendChild(el("p", err.label + " — " + err.error, "error"));
   }
   return created;
 }
@@ -477,6 +478,9 @@ function renderCandidatesCard(root) {
   const card = el("div", null, "card");
   card.appendChild(el("h3", T.candidatesTitle));
   card.appendChild(el("p", T.previewAt + ": " + new Date().toLocaleString(), "muted"));
+  for (const err of previewErrors) {
+    card.appendChild(el("p", err.label + " — " + err.error, "error"));
+  }
   const total = lastCandidates.reduce(
     (sum, c) => sum + (typeof c.preview.freed_bytes === "number" ? c.preview.freed_bytes : 0),
     0
