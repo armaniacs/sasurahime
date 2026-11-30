@@ -235,6 +235,7 @@ async function renderScan() {
       }
     });
     root.appendChild(btn);
+    renderAnalysis(root, data);
     renderExports(root);
     renderJobs(root);
     renderPolicyPreview(root);
@@ -276,6 +277,110 @@ function pollScanUntilFresh(root) {
     window.clearTimeout(pollTimer);
   }
   pollTimer = window.setTimeout(attempt, 2000);
+}
+
+// ---------- analysis (notes + hint apps) ----------
+
+let expandedHints = false;
+let lastScanData = null;
+
+function renderAnalysis(root, data) {
+  lastScanData = data;
+  const advisories = Array.isArray(data.advisories) ? data.advisories : [];
+  const notes = Array.isArray(data.notes) ? data.notes : [];
+  if (advisories.length > 0 || notes.length > 0) {
+    const card = el("div", null, "card");
+    card.appendChild(el("h3", T.notesTitle));
+    const ul = document.createElement("ul");
+    for (const a of advisories) {
+      ul.appendChild(el("li", (a.target || "") + ": " + (a.note || ""), "muted"));
+    }
+    for (const n of notes) {
+      ul.appendChild(el("li", n, "muted"));
+    }
+    card.appendChild(ul);
+    root.appendChild(card);
+  }
+  renderHintAppsCard(root, data);
+}
+
+function renderHintAppsCard(root, data) {
+  const apps = Array.isArray(data.hints_apps) ? data.hints_apps : [];
+  if (apps.length === 0) {
+    return;
+  }
+  const card = el("div", null, "card");
+  const head = el("div", null, "row");
+  const toggle = el("button", expandedHints ? "▾ " + T.hintAppsTitle : "▸ " + T.hintAppsTitle);
+  toggle.setAttribute("type", "button");
+  toggle.addEventListener("click", () => {
+    expandedHints = !expandedHints;
+    renderScan();
+  });
+  head.appendChild(toggle);
+  card.appendChild(head);
+  card.appendChild(el("p", T.hintsOverlapNote, "muted"));
+  if (expandedHints) {
+    const rows = apps.map((a) => {
+      const runningTd = document.createElement("td");
+      if (a.running) {
+        runningTd.appendChild(el("span", T.runningBadge, "badge badge-warn"));
+        runningTd.appendChild(el("span", " " + T.runningWarn, "muted"));
+      }
+      return [
+        tdText(a.name),
+        tdText(formatBytes(a.size_bytes), "num"),
+        runningTd,
+        commandCell(a),
+      ];
+    });
+    card.appendChild(buildTable([T.name, T.size, T.status, "$"], rows));
+  }
+  root.appendChild(card);
+}
+
+function commandCell(app) {
+  const td = document.createElement("td");
+  const commands = Array.isArray(app.commands) ? app.commands : [];
+  for (const cmd of commands) {
+    const row = el("div", null, "row");
+    const code = el("code", cmd);
+    row.appendChild(code);
+    const btn = el("button", T.copy);
+    btn.setAttribute("type", "button");
+    btn.addEventListener("click", async () => {
+      const ok = await copyText(cmd);
+      btn.textContent = ok ? T.copied : T.copyFailed;
+      if (ok) {
+        window.setTimeout(() => {
+          btn.textContent = T.copy;
+        }, 2000);
+      } else {
+        selectNodeText(code);
+      }
+    });
+    row.appendChild(btn);
+    td.appendChild(row);
+  }
+  return td;
+}
+
+// Clipboard write with a text-selection fallback for denied permission.
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch (_e) {
+    return false;
+  }
+}
+
+function selectNodeText(node) {
+  const range = document.createRange();
+  range.selectNodeContents(node);
+  const sel = window.getSelection();
+  sel.removeAllRanges();
+  sel.addRange(range);
 }
 
 // ---------- exports ----------

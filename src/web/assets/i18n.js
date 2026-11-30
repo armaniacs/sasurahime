@@ -83,6 +83,16 @@ export const T = {
   exportHtml: "スナップショットHTMLを保存",
   close: "閉じる",
   loading: "読み込み中...",
+  notesTitle: "ノート",
+  hintAppsTitle: "Known app hints の内訳",
+  hintsOverlapNote:
+    "この内訳は app-support / library-caches 行と重複するため、合計には含まれません。閾値以上のアプリが表示されます。",
+  runningBadge: "実行中",
+  runningWarn:
+    "実行中のアプリは削除時に osascript で終了されてからキャッシュが削除されます。",
+  copy: "コピー",
+  copied: "コピーしました",
+  copyFailed: "コピーできませんでした。コマンドを手動で選択してください。",
   requestFailed: "通信に失敗しました。",
   unauthorized: "認証が必要です。コードを入力し直してください。",
 };
