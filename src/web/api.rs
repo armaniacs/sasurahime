@@ -662,7 +662,7 @@ fn handle_jobs_create(req: &RawRequest, state: &AppState) -> RawResponse {
         Err(e) => return e,
     };
     let reporter = crate::progress::DeepSuppressReporter;
-    let outcome = (state.deps.clean_by_name)(&target, None, true, &reporter);
+    let outcome = (state.deps.clean_by_name)(&target, sub, true, &reporter);
     match outcome {
         Ok(result) => {
             let freed = result.bytes_freed;
@@ -1841,6 +1841,50 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
         assert!(v["job_id"].as_u64().is_some());
         assert_eq!(v["preview"]["freed_bytes"], 0);
+    }
+
+    #[test]
+    fn jobs_create_previews_with_sub() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        #[allow(clippy::type_complexity)]
+        let captured: Arc<std::sync::Mutex<Vec<(String, Option<String>, bool)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cap = captured.clone();
+        let mut deps = test_deps_in(&tmp);
+        deps.target_list = vec![("hints".to_string(), "Known app hints".to_string())];
+        deps.clean_by_name = Arc::new(move |name, sub, dry, _rep| {
+            cap.lock()
+                .unwrap()
+                .push((name.to_string(), sub.map(|s| s.to_string()), dry));
+            // WHY literal: CleanResult::empty requires &'static str.
+            Ok(crate::cleaner::CleanResult::empty("hints"))
+        });
+        let token = auth::generate_token();
+        let state = AppState {
+            deps,
+            exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
+            snapshot: Mutex::new(ScanSnapshot {
+                targets_json: "[]".to_string(),
+                advisories_json: "[]".to_string(),
+                notes_json: "[]".to_string(),
+                hints_apps_json: "[]".to_string(),
+                total_reclaimable_bytes: 0,
+                computed_at_secs: 0,
+                stale: true,
+            }),
+            jobs: Mutex::new(crate::web::jobs::JobRegistry::default()),
+            config_lock: Mutex::new(()),
+            token,
+        };
+        let token = state.token.hex();
+        let body = br#"{"target":"hints","sub":"Microsoft Edge","dry_run":true}"#.to_vec();
+        let resp = handle_api(&post("/api/jobs", body, 8471, &token), &state, 0);
+        assert_eq!(resp.status, 202);
+        let calls = captured.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "hints");
+        assert_eq!(calls[0].1.as_deref(), Some("Microsoft Edge"));
+        assert!(calls[0].2);
     }
 
     #[test]
