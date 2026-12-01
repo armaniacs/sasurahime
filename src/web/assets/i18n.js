@@ -27,6 +27,7 @@ export const T = {
   servingBadgePrefix: "接続中: ",
   servingBrowserBadge: "接続中のブラウザ",
   servingBrowserSkip: "このページを表示しているブラウザのため削除できません",
+  servingBrowserDenied: "このページを表示しているブラウザのため削除できません",
   servingFamily: {
     brave: "Brave",
     chrome: "Chrome",

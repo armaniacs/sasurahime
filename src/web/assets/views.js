@@ -212,6 +212,9 @@ export function showShutdownDone() {
   document.getElementById("shutdown-btn").hidden = true;
   document.getElementById("shutdown-confirm").classList.add("banner-hidden");
   document.getElementById("frozen-banner").classList.add("banner-hidden");
+  const servingBadge = document.getElementById("serving-browser-badge");
+  servingBadge.classList.add("badge-hidden");
+  servingBadge.textContent = "";
   document.getElementById("shutdown-view").hidden = false;
 }
 
@@ -493,6 +496,9 @@ function errorText(err) {
   }
   if (err.code === "version_conflict" || err.code === "conflict" || err.code === "config_conflict") {
     return T.configConflict;
+  }
+  if (err.code === "serving_browser") {
+    return T.servingBrowserDenied;
   }
   if (err.message) {
     return String(err.message);
@@ -1325,9 +1331,13 @@ function renderTargetItemsDrawer(targetName) {
   selectAllBtn.setAttribute("type", "button");
   selectAllBtn.disabled = frozenMode || previewBusy || batchRunning;
   selectAllBtn.addEventListener("click", () => {
-    const next = new Set(items.map((item) => item.id));
+    const next = new Set();
     for (const entry of itemCheckboxes) {
+      if (entry.cb.disabled) {
+        continue;
+      }
       entry.cb.checked = true;
+      next.add(entry.id);
     }
     applyItemSelectionUpdate(targetName, next);
   });
@@ -1338,8 +1348,11 @@ function renderTargetItemsDrawer(targetName) {
     recBtn.setAttribute("type", "button");
     recBtn.disabled = frozenMode || previewBusy || batchRunning;
     recBtn.addEventListener("click", () => {
+      const disabledIds = new Set(itemCheckboxes.filter((e) => e.cb.disabled).map((e) => e.id));
       const next = new Set(
-        items.filter((item) => Boolean(item.default_selected)).map((item) => item.id)
+        items
+          .filter((it) => Boolean(it.default_selected) && !disabledIds.has(it.id))
+          .map((it) => it.id)
       );
       for (const entry of itemCheckboxes) {
         entry.cb.checked = next.has(entry.id);
