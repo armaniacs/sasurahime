@@ -698,3 +698,46 @@ form .field {
 .chart-wrap {
   margin: 12px 0;
 }
+
+.explore-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.explore-controls select {
+  min-width: 240px;
+  max-width: 100%;
+}
+
+.explore-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.explore-section-head h3 {
+  margin: 0;
+}
+
+.explore-path-cell {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.explore-map-details summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.explore-map-details[open] summary {
+  margin-bottom: 10px;
+}

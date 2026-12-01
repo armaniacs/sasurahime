@@ -357,4 +357,61 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn assets_include_wave2_pbi04_explore_overhaul() {
+        let api_js = embedded_body("/api.js").expect("/api.js");
+        assert!(api_js.contains("/api/explore/events"));
+        assert!(api_js.contains("subscribeExploreEvents"));
+
+        let views_js = embedded_body("/views.js").expect("/views.js");
+        for marker in [
+            "subscribeExploreEvents",
+            "/api/explore/scan",
+            "/api/explore/results",
+            "/api/explore/clean",
+            "/api/explore/reveal",
+            "/api/views/explore-map",
+            "explore-live-notice",
+            "explore-preview-card",
+            "explore-clean-outcome",
+            "dry_run",
+            "uses_trash",
+            "managed_target",
+            "skipped_details",
+        ] {
+            assert!(
+                views_js.contains(marker),
+                "views.js missing Wave 2 PBI 04 marker {marker:?}"
+            );
+        }
+
+        let all_bodies: String = asset_bodies()
+            .into_iter()
+            .map(|(_, body)| body)
+            .collect::<Vec<_>>()
+            .join("\n");
+        for marker in [
+            "探索ルート",
+            "探索を開始する",
+            "管理対象ディレクトリ",
+            "管理対象外ディレクトリ",
+            "管理対象",
+            "未管理",
+            "スキャンタブで開く",
+            "Finderで開く",
+            "試算して削除",
+            "確認して削除を実行する",
+            "ごみ箱へ移動",
+            "完全削除",
+            "自動管理パターン対応表",
+            "探索日時",
+            "探索パターンがありません",
+        ] {
+            assert!(
+                all_bodies.contains(marker),
+                "bundle missing Wave 2 PBI 04 UI marker {marker:?}"
+            );
+        }
+    }
 }

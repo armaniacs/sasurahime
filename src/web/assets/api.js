@@ -203,6 +203,10 @@ export function subscribeBatchEvents(batchId, onFrame, onFailure, onEnd) {
   );
 }
 
+export function subscribeExploreEvents(onFrame, onFailure, onEnd) {
+  return subscribeStream("/api/explore/events", onFrame, onFailure, onEnd);
+}
+
 function normalizeLineBreaks(text) {
   return text.replaceAll("\r\n", "\n");
 }
