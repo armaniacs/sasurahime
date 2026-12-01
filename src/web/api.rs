@@ -1420,7 +1420,7 @@ fn handle_policy_preview(req: &RawRequest, state: &AppState) -> RawResponse {
 }
 
 /// The one sub-target validation. The source of valid names is the target's
-/// own resolution seam — NOT `sub_targets()`, which is top5-truncated for
+/// own resolution seam -- NOT `sub_targets()`, which is top5-truncated for
 /// hints and would reject names the clean seam resolves statically (dig 項目 9).
 fn sub_is_valid(target: &str, sub: &str, deps: &WebDeps) -> bool {
     if target == "hints" {

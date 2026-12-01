@@ -4,7 +4,7 @@ const MB: u64 = 1024 * 1024;
 
 /// Known application cache directories that can be suggested for manual cleanup.
 ///
-/// Vetted data — add a new entry via PR, never via config: a config entry
+/// Vetted data -- add a new entry via PR, never via config: a config entry
 /// would bypass the review that keeps every row an audited deletion target.
 pub static KNOWN_ENTRIES: &[HintEntry] = &[
     // ── ~/Library/Caches/ ────────────────────────────────────────────────────
@@ -369,7 +369,7 @@ mod tests {
     #[test]
     fn hint_owned_paths_distinguishes_chrome_cache_from_cache_data() {
         // Prefix-bomb defense pin: `Default/Cache_Data` is hint-owned while
-        // `Default/Cache` is not in KNOWN_ENTRIES — membership must be
+        // `Default/Cache` is not in KNOWN_ENTRIES -- membership must be
         // exact-match only, never a prefix match.
         let owned = hint_owned_paths();
         assert!(
