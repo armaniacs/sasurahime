@@ -2038,7 +2038,8 @@ fn serving_family_hits(
     // refuses the job. The approximation is therefore wider than the true
     // run set (conservative: a false refusal beats touching the serving
     // browser's caches). Families without table entries (Safari, Firefox)
-    // and unreadable paths fail open.
+    // never reach this path; a root whose existence cannot be determined
+    // (stat error) counts as present, the conservative side.
     bare_run_set_contains(family, target, home)
 }
 
@@ -2048,6 +2049,11 @@ fn serving_family_hits(
 /// hints maps the family over the KNOWN_ENTRIES display names (each entry
 /// keeps its own base dir), library-caches / app-support take the path
 /// suffix table's vendor root under the target's base dir.
+///
+/// Fail-closed: the guard only ever stats the classified family's own
+/// roots, so a root whose existence cannot be determined (stat error)
+/// counts as present and refuses the job, while a missing parent stays
+/// `Ok(false)` (browser not installed) and passes.
 fn bare_run_set_contains(family: &str, target: &str, home: &Path) -> bool {
     use crate::hint::apps::{browser_family_cache_root, browser_family_hint_roots};
     use crate::hint::BaseDir;
@@ -2065,7 +2071,7 @@ fn bare_run_set_contains(family: &str, target: &str, home: &Path) -> bool {
         crate::hint::base_path(home, *base)
             .join(root)
             .try_exists()
-            .unwrap_or(false)
+            .unwrap_or(true)
     })
 }
 
@@ -3457,6 +3463,28 @@ mod tests {
         req.body = br#"{"target":"hints","dry_run":true}"#.to_vec();
         let resp = handle_api(&req, &state, 0);
         assert_ne!(resp.status, 409);
+    }
+
+    #[test]
+    fn bare_jobs_refuse_when_the_cache_root_cannot_be_determined() {
+        // stat がエラーになるとき (ここでは基底ディレクトリの位置にファイル
+        // があるので ENOTDIR) は「ルート無し」ではなく保守側の 409 に倒す:
+        // 判定不能を素通りさせると、既知の危険なファミリーの裸ジョブが検査
+        // をすり抜ける。存在しない親 (Ok(false)) は拒否にならない。
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join("Library")).unwrap();
+        std::fs::write(tmp.path().join("Library/Caches"), b"not a dir").unwrap();
+
+        let state = test_state_with_deps(bare_target_deps_in(&tmp));
+        let token = state.token.hex();
+        let brave = [("Sec-CH-UA", "\"Brave\";v=\"1.83\"")];
+
+        let req = request_with_headers(HttpMethod::Post, "/api/jobs", 8471, &token, &brave);
+        let mut req = req;
+        req.body = br#"{"target":"library-caches","dry_run":true}"#.to_vec();
+        let resp = handle_api(&req, &state, 0);
+        assert_eq!(resp.status, 409);
+        assert!(String::from_utf8_lossy(&resp.body).contains("serving_browser"));
     }
 
     #[test]
