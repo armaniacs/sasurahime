@@ -423,6 +423,10 @@ mod tests {
         let i18n_js = embedded_body("/i18n.js").expect("/i18n.js");
         assert!(i18n_js.contains("servingBrowserSkip"));
         assert!(i18n_js.contains("servingBadgePrefix"));
+        assert!(i18n_js.contains("servingBrowserDenied"));
+        assert!(i18n_js.contains(
+            r#"servingBrowserDenied: "このページを表示しているブラウザのため削除できません""#
+        ));
 
         let flow_js = embedded_body("/flow.js").expect("/flow.js");
         assert!(flow_js.contains("isServingFamilyAppName"));
@@ -454,5 +458,10 @@ mod tests {
 
         let index_html = embedded_body("/index.html").expect("/index.html");
         assert!(index_html.contains("serving-browser-badge"));
+
+        let views_js = embedded_body("/views.js").expect("/views.js");
+        assert!(views_js.contains(r#"err.code === "serving_browser""#));
+        assert!(views_js.contains("T.servingBrowserDenied"));
+        assert!(views_js.contains("if (entry.cb.disabled)"));
     }
 }
