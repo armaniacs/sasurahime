@@ -2906,6 +2906,14 @@ fn handle_export_html(state: &AppState) -> RawResponse {
     http::html(200, snapshot_html(&snapshot))
 }
 
+fn handle_session(req: &RawRequest) -> RawResponse {
+    let family = crate::web::browser::classify_browser(&req.headers);
+    http::json(
+        200,
+        &serde_json::json!({ "serving_browser": family.as_str() }),
+    )
+}
+
 pub fn handle_api(req: &RawRequest, state: &AppState, now_secs: u64) -> RawResponse {
     let head_only = matches!(req.method, HttpMethod::Head);
     let effective = match req.method {
@@ -2919,6 +2927,7 @@ pub fn handle_api(req: &RawRequest, state: &AppState, now_secs: u64) -> RawRespo
         (HttpMethod::Post, "/api/auth/exchange") => handle_exchange(req, state, now_secs),
         (HttpMethod::Post, "/api/auth/resume") => handle_resume(req, state),
         (HttpMethod::Post, "/api/server/shutdown") => handle_server_shutdown(state),
+        (HttpMethod::Get, "/api/session") => handle_session(req),
         (HttpMethod::Get, "/api/views/scan") => handle_views_scan(state),
         (HttpMethod::Get, "/api/views/scan/status") => handle_views_scan_status(state),
         (HttpMethod::Get, "/api/views/scan/events") => handle_views_scan_events(state),
@@ -3068,6 +3077,55 @@ mod tests {
             body: Vec::new(),
             bound_port: port,
         }
+    }
+
+    fn request_with_headers(
+        method: HttpMethod,
+        path: &str,
+        port: u16,
+        token: &str,
+        extra: &[(&str, &str)],
+    ) -> RawRequest {
+        let mut headers = vec![
+            ("Host".to_string(), format!("127.0.0.1:{port}")),
+            ("X-Sasurahime-Token".to_string(), token.to_string()),
+        ];
+        for (key, value) in extra {
+            headers.push((key.to_string(), value.to_string()));
+        }
+        RawRequest {
+            method,
+            path: path.to_string(),
+            query: String::new(),
+            headers,
+            body: Vec::new(),
+            bound_port: port,
+        }
+    }
+
+    #[test]
+    fn session_reports_serving_browser_from_headers() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_state_in(&tmp);
+        let token = state.token.hex();
+
+        let req = request_with_headers(
+            HttpMethod::Get,
+            "/api/session",
+            8471,
+            &token,
+            &[("Sec-CH-UA", "\"Chromium\";v=\"131\", \"Brave\";v=\"1.83\"")],
+        );
+        let resp = handle_api(&req, &state, 0);
+        assert_eq!(resp.status, 200);
+        let value: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(value["serving_browser"], "brave");
+
+        let req = request_with_headers(HttpMethod::Get, "/api/session", 8471, &token, &[]);
+        let resp = handle_api(&req, &state, 0);
+        assert_eq!(resp.status, 200);
+        let value: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(value["serving_browser"], "unknown");
     }
 
     #[test]
