@@ -29,6 +29,33 @@ All notable changes to sasurahime will be documented in this file. The format is
   sub-target job; running apps warn that cleaning quits them via osascript.
   A Notes card surfaces the CLI advisories (colima, vm-swap, mtime-only) in
   the browser.
+- **Web UI: one guided flow, and the session survives a reload.** The scan
+  view walks choose → preview → run as a persistent three-step wizard,
+  auto-starts the first scan on load, labels every status and risk with a
+  colored badge, and drops the duplicate per-row delete form. Reloading the
+  page signs back in automatically (`POST /api/auth/resume`, the one-time
+  code now stays valid for 180 seconds), and the header's shut-down button
+  stops the server from the browser (`POST /api/server/shutdown`), so a
+  cleanup never sends you back to the terminal.
+- **Web UI: live progress digests, nothing silent for 2 seconds.** Scans,
+  previews, and clean jobs stream throttled digest frames (phase, current
+  target, counts, bytes, elapsed time, and the most recent items) over
+  Server-Sent Events with a 1-second heartbeat, so slow cleaners and
+  external commands never look frozen. A persistent activity bar shows the
+  digest with an "updated Ns ago" stamp, and the page falls back to
+  1-second polling if the stream drops.
+- **Web UI: interactive cleaners complete in the browser.** The nine
+  prompt-dependent targets (`library-caches`, `library-logs`,
+  `app-support`, `orphan-containers`, `ios-backup`, `ollama`,
+  `apfs-snapshot`, `colima`, `xcode`) now support picking individual
+  items, acknowledging pre-run warnings through an explicit confirmation
+  gate, and reading skip reasons plus the exact `sudo` commands with a
+  copy button on the result card.
+- **Web UI: the Explore tab investigates unmanaged disk hogs.** Point it
+  at a directory the cleaner list does not cover and it streams the scan
+  digest live, tells managed targets (routing you to the right cleaner)
+  apart from unmanaged ones, previews exactly what would move to the
+  Trash, and can reveal findings in Finder.
 
 ### Changed
 
