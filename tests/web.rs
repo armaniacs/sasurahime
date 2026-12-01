@@ -156,6 +156,33 @@ fn request(
     parse_response(&send_raw(port, &bytes))
 }
 
+fn request_h(
+    port: u16,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    extra: &[(&str, &str)],
+    body: &[u8],
+) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    let host = format!("127.0.0.1:{port}");
+    let mut head = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
+    head.push_str(&format!("Origin: http://127.0.0.1:{port}\r\n"));
+    if let Some(token) = token {
+        head.push_str(&format!("X-Sasurahime-Token: {token}\r\n"));
+    }
+    for (key, value) in extra {
+        head.push_str(&format!("{key}: {value}\r\n"));
+    }
+    if !body.is_empty() {
+        head.push_str("Content-Type: application/json\r\n");
+        head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    head.push_str("\r\n");
+    let mut bytes = head.into_bytes();
+    bytes.extend_from_slice(body);
+    parse_response(&send_raw(port, &bytes))
+}
+
 fn get(port: u16, path: &str, token: Option<&str>) -> (u16, Vec<(String, String)>, Vec<u8>) {
     request(port, "GET", path, token, None, false, &[])
 }
@@ -2174,6 +2201,70 @@ fn e2e_explore_clean_rejects_unsafe_unexplored_and_managed_paths() {
     assert!(uv_dir.exists());
     assert!(unmanaged.exists());
     assert!(secret.join("note.txt").exists());
+
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn session_reports_serving_browser_over_tcp() {
+    let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
+    let tmp = setup_home();
+    let mut server = spawn(&[], tmp);
+    let token = exchange(&server);
+
+    let (status, _, body) = request_h(
+        server.port,
+        "GET",
+        "/api/session",
+        Some(&token),
+        &[("Sec-CH-UA", "\"Chromium\";v=\"131\", \"Brave\";v=\"1.83\"")],
+        &[],
+    );
+    assert_eq!(status, 200);
+    assert_eq!(json_body(&body)["serving_browser"], "brave");
+
+    let (status, _, body) = get(server.port, "/api/session", Some(&token));
+    assert_eq!(status, 200);
+    assert_eq!(json_body(&body)["serving_browser"], "unknown");
+
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn batches_reject_the_serving_browsers_app_over_tcp() {
+    let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
+    let tmp = setup_home();
+    let mut server = spawn(&[], tmp);
+    let token = exchange(&server);
+    let brave = [("Sec-CH-UA", "\"Brave\";v=\"1.83\"")];
+
+    // Brave が接続中: Brave+Chrome のバッチは全体が 409
+    let payload = r#"{"items":[{"target":"hints","sub":"Brave Browser"},{"target":"hints","sub":"Google Chrome"}]}"#;
+    let (status, _, body) = request_h(
+        server.port,
+        "POST",
+        "/api/batches",
+        Some(&token),
+        &brave,
+        payload.as_bytes(),
+    );
+    assert_eq!(status, 409);
+    assert!(String::from_utf8_lossy(&body).contains("serving_browser"));
+
+    // Chrome だけなら成立
+    let payload = r#"{"items":[{"target":"hints","sub":"Google Chrome"}]}"#;
+    let (status, _, body) = request_h(
+        server.port,
+        "POST",
+        "/api/batches",
+        Some(&token),
+        &brave,
+        payload.as_bytes(),
+    );
+    assert_eq!(status, 202);
+    assert!(json_body(&body)["batch_id"].as_u64().is_some());
 
     let _ = server.child.kill();
     let _ = server.child.wait();
