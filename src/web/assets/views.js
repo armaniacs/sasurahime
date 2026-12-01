@@ -11,17 +11,33 @@ import {
 import { renderTimeseries } from "./charts.js";
 import { T } from "./i18n.js";
 import {
+  SELECTABLE_ITEM_TARGETS,
+  MULTI_SELECT_REQUIRED_TARGETS,
   scanStatusLabel,
   scanStatusClass,
   jobStatusLabel,
+  jobStatusClass,
   riskLabel,
   riskClass,
+  skippedCategoryLabel,
+  skippedCategoryClass,
+  dedupeConfirmations,
+  isValidApfsThinSize,
   activityPhaseLabel,
   parseDigest,
   filterScanTargets,
   buildWizardBar,
   focusStepCard,
 } from "./flow.js";
+
+function createEmptySelectionState() {
+  return {
+    targets: new Set(),
+    apps: new Set(),
+    targetItems: new Map(),
+    apfsThin: null,
+  };
+}
 
 let scanPollTimer = null;
 let scanEventCtrl = null;
@@ -57,13 +73,18 @@ let lastDoctorData = null;
 let scanRefreshPending = false;
 let currentStep = 1;
 let scanFilter = { onlyPruneable: false, query: "" };
-let selectionState = { targets: new Set(), apps: new Set() };
+let selectionState = createEmptySelectionState();
+let apfsThinDraft = { enabled: false, size: "1GB", urgency: 1 };
+let expandedItemTargets = new Set();
+let targetItemsCache = new Map();
+let step1Notice = "";
 let expandedHints = false;
 
 let lastCandidates = [];
 let previewErrors = [];
 let previewFetchedAt = null;
 let previewBusy = false;
+let confirmedWarningIds = new Set();
 let batchOutcome = [];
 let batchRunning = false;
 
@@ -456,8 +477,58 @@ function buildTable(headers, rows) {
   return table;
 }
 
+function buildScanTable(headers, entryRows) {
+  const table = el("table", null, "scan-table");
+  const thead = document.createElement("thead");
+  const hr = document.createElement("tr");
+  for (const h of headers) {
+    hr.appendChild(el("th", h));
+  }
+  thead.appendChild(hr);
+  table.appendChild(thead);
+  const tb = document.createElement("tbody");
+  for (const entry of entryRows) {
+    const tr = document.createElement("tr");
+    for (const c of entry.cells) {
+      tr.appendChild(c);
+    }
+    tb.appendChild(tr);
+    if (entry.drawerNode) {
+      const drawerTr = el("tr", null, "item-drawer-row");
+      const drawerTd = document.createElement("td");
+      drawerTd.setAttribute("colspan", String(headers.length));
+      drawerTd.appendChild(entry.drawerNode);
+      drawerTr.appendChild(drawerTd);
+      tb.appendChild(drawerTr);
+    }
+  }
+  table.appendChild(tb);
+  return table;
+}
+
 function tdText(text, cls) {
   return el("td", text, cls);
+}
+
+function buildCopyCommandRow(cmd, rowClass) {
+  const row = el("div", null, rowClass || "row");
+  const code = el("code", cmd);
+  row.appendChild(code);
+  const btn = el("button", T.copy, "btn-sm");
+  btn.setAttribute("type", "button");
+  btn.addEventListener("click", async () => {
+    const ok = await copyText(cmd);
+    btn.textContent = ok ? T.copied : T.copyFailed;
+    if (ok) {
+      window.setTimeout(() => {
+        btn.textContent = T.copy;
+      }, 2000);
+    } else {
+      selectNodeText(code);
+    }
+  });
+  row.appendChild(btn);
+  return row;
 }
 
 // ---------- scan tab (3-step guided flow) ----------
@@ -599,6 +670,8 @@ function ensureScanWatch() {
       if (!e || (e.code !== "unauthorized" && e.code !== "invalid_code")) {
         scheduleScanPoll();
       } else {
+        scanRefreshPending = false;
+        updateScanToolbarState();
         stopScanWatch();
       }
     }
@@ -695,8 +768,15 @@ function buildScanToolbar() {
     setActivityDigest("scan", null, T.refreshing);
     try {
       await req("POST", "/api/views/scan/refresh");
+      if (document.getElementById("app-view").hidden) {
+        return;
+      }
+      targetItemsCache.clear();
       ensureScanWatch();
     } catch (e) {
+      if (document.getElementById("app-view").hidden) {
+        return;
+      }
       scanRefreshPending = false;
       updateScanToolbarState();
       renderScanSummaryAndStatus(errorText(e));
@@ -892,6 +972,398 @@ function renderWizardBar() {
   host.appendChild(bar);
 }
 
+// ---------- step 1 item expansion helpers ----------
+
+function apfsThinActive(targetName) {
+  return targetName === "apfs-snapshot" && Boolean(selectionState.apfsThin);
+}
+
+function selectedItemCount(targetName) {
+  const set = selectionState.targetItems.get(targetName);
+  return set ? set.size : 0;
+}
+
+function hasSubItemsOrThin(targetName) {
+  return selectedItemCount(targetName) > 0 || apfsThinActive(targetName);
+}
+
+function hasReadySelection() {
+  if (selectionState.apps.size > 0) {
+    return true;
+  }
+  for (const name of selectionState.targets) {
+    if (!MULTI_SELECT_REQUIRED_TARGETS.has(name) || hasSubItemsOrThin(name)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function targetDomKey(targetName) {
+  return String(targetName).replace(/[^a-zA-Z0-9_-]/g, "_");
+}
+
+function renderTargetBadgeInto(host, targetName) {
+  clearNode(host);
+  const count = selectedItemCount(targetName);
+  if (count > 0) {
+    host.appendChild(
+      el("span", String(count) + T.itemsSelectedSuffix, "badge badge-ok target-badge")
+    );
+  } else if (apfsThinActive(targetName)) {
+    const thin = selectionState.apfsThin;
+    host.appendChild(
+      el(
+        "span",
+        T.apfsThinSelectedBadge + ": " + thin.size + " (u" + String(thin.urgency) + ")",
+        "badge badge-ok target-badge"
+      )
+    );
+  }
+}
+
+function syncTargetRowControls(targetName) {
+  const key = targetDomKey(targetName);
+  const cb = document.getElementById("target-cb-" + key);
+  if (cb) {
+    cb.checked = selectionState.targets.has(targetName);
+  }
+  const badgeHost = document.getElementById("target-badge-" + key);
+  if (badgeHost) {
+    renderTargetBadgeInto(badgeHost, targetName);
+  }
+  const noticeEl = document.getElementById("scan-step1-notice");
+  if (noticeEl) {
+    if (step1Notice) {
+      noticeEl.hidden = false;
+      noticeEl.textContent = step1Notice;
+    } else {
+      noticeEl.hidden = true;
+      noticeEl.textContent = "";
+    }
+  }
+}
+
+async function fetchTargetItems(targetName) {
+  targetItemsCache.set(targetName, { loading: true, items: [], error: null });
+  renderScanTable();
+  try {
+    const data = await req(
+      "GET",
+      "/api/targets/" + encodeURIComponent(targetName) + "/items"
+    );
+    if (document.getElementById("app-view").hidden) {
+      return;
+    }
+    const items = Array.isArray(data && data.items) ? data.items : [];
+    targetItemsCache.set(targetName, { loading: false, items, error: null });
+  } catch (e) {
+    if (document.getElementById("app-view").hidden) {
+      return;
+    }
+    targetItemsCache.set(targetName, {
+      loading: false,
+      items: [],
+      error: errorText(e),
+    });
+  }
+  renderScanTable();
+  renderSelectionBar();
+}
+
+function openTargetItemsDrawer(targetName, opts) {
+  expandedItemTargets.add(targetName);
+  const cached = targetItemsCache.get(targetName);
+  if (!cached || (!cached.loading && cached.error)) {
+    void fetchTargetItems(targetName);
+  } else {
+    renderScanTable();
+  }
+  if (opts && opts.focus) {
+    const drawer = document.getElementById("item-drawer-" + targetDomKey(targetName));
+    if (drawer) {
+      focusStepCard(drawer);
+    }
+  }
+}
+
+function applyItemSelectionUpdate(targetName, nextSet) {
+  if (nextSet.size > 0) {
+    selectionState.targetItems.set(targetName, nextSet);
+    selectionState.apps.clear();
+    selectionState.targets.add(targetName);
+    if (targetName === "apfs-snapshot") {
+      selectionState.apfsThin = null;
+      apfsThinDraft.enabled = false;
+    }
+    step1Notice = "";
+  } else {
+    selectionState.targetItems.delete(targetName);
+    if (!apfsThinActive(targetName)) {
+      selectionState.targets.delete(targetName);
+    }
+  }
+  syncTargetRowControls(targetName);
+  renderSelectionBar();
+  if (targetName === "hints") {
+    renderAnalysis();
+  }
+}
+
+function renderApfsModeSection(drawer, targetName) {
+  const modeBox = el("div", null, "apfs-mode-box");
+  const modeRow = el("div", null, "row");
+  modeRow.appendChild(el("strong", T.apfsModeLabel + ":"));
+
+  const indivBtn = el(
+    "button",
+    T.apfsModeIndividual,
+    apfsThinDraft.enabled ? "btn-sm" : "btn-sm primary"
+  );
+  indivBtn.setAttribute("type", "button");
+  indivBtn.disabled = previewBusy || batchRunning;
+  indivBtn.addEventListener("click", () => {
+    apfsThinDraft.enabled = false;
+    if (selectionState.apfsThin) {
+      selectionState.apfsThin = null;
+      if (selectedItemCount(targetName) === 0) {
+        selectionState.targets.delete(targetName);
+      }
+    }
+    renderSelectionBar();
+    renderScanTable();
+  });
+
+  const thinBtn = el(
+    "button",
+    T.apfsModeThin,
+    apfsThinDraft.enabled ? "btn-sm primary" : "btn-sm"
+  );
+  thinBtn.setAttribute("type", "button");
+  thinBtn.disabled = previewBusy || batchRunning;
+  thinBtn.addEventListener("click", () => {
+    apfsThinDraft.enabled = true;
+    renderScanTable();
+  });
+
+  modeRow.appendChild(indivBtn);
+  modeRow.appendChild(thinBtn);
+  modeBox.appendChild(modeRow);
+
+  if (apfsThinDraft.enabled) {
+    const controls = el("div", null, "row");
+    const sizeLabel = el("label", T.apfsThinSize);
+    const sizeInput = document.createElement("input");
+    sizeInput.setAttribute("type", "text");
+    sizeInput.setAttribute("placeholder", "1GB");
+    sizeInput.value = apfsThinDraft.size;
+    sizeInput.disabled = frozenMode || previewBusy || batchRunning;
+
+    const presets = el("div", null, "filter-group");
+    for (const preset of ["1GB", "5GB", "10GB", "20GB"]) {
+      const pBtn = el("button", preset, "btn-sm");
+      pBtn.setAttribute("type", "button");
+      pBtn.disabled = frozenMode || previewBusy || batchRunning;
+      pBtn.addEventListener("click", () => {
+        apfsThinDraft.size = preset;
+        sizeInput.value = preset;
+      });
+      presets.appendChild(pBtn);
+    }
+
+    const urgLabel = el("label", T.apfsThinUrgency);
+    const urgSelect = document.createElement("select");
+    urgSelect.disabled = frozenMode || previewBusy || batchRunning;
+    for (const u of [1, 2, 3, 4]) {
+      const opt = el("option", String(u));
+      opt.setAttribute("value", String(u));
+      if (Number(apfsThinDraft.urgency) === u) {
+        opt.selected = true;
+      }
+      urgSelect.appendChild(opt);
+    }
+
+    const errEl = el("p", "", "error");
+    errEl.hidden = true;
+
+    const applyBtn = el("button", T.apfsThinApply, "btn-sm primary");
+    applyBtn.setAttribute("type", "button");
+    applyBtn.disabled = frozenMode || previewBusy || batchRunning;
+
+    sizeInput.addEventListener("input", () => {
+      apfsThinDraft.size = sizeInput.value;
+      errEl.hidden = true;
+    });
+    urgSelect.addEventListener("change", () => {
+      apfsThinDraft.urgency = Number(urgSelect.value) || 1;
+      if (selectionState.apfsThin && isValidApfsThinSize(apfsThinDraft.size)) {
+        selectionState.apfsThin = {
+          size: apfsThinDraft.size.trim(),
+          urgency: apfsThinDraft.urgency,
+        };
+        syncTargetRowControls(targetName);
+      }
+    });
+    applyBtn.addEventListener("click", () => {
+      const raw = String(sizeInput.value || "").trim();
+      if (!isValidApfsThinSize(raw)) {
+        errEl.textContent = T.apfsThinInvalidSize;
+        errEl.hidden = false;
+        return;
+      }
+      errEl.hidden = true;
+      apfsThinDraft.size = raw;
+      apfsThinDraft.urgency = Number(urgSelect.value) || 1;
+      selectionState.apfsThin = {
+        size: raw,
+        urgency: apfsThinDraft.urgency,
+      };
+      selectionState.targetItems.delete(targetName);
+      selectionState.targets.add(targetName);
+      selectionState.apps.clear();
+      step1Notice = "";
+      renderSelectionBar();
+      renderScanTable();
+    });
+
+    controls.appendChild(sizeLabel);
+    controls.appendChild(sizeInput);
+    controls.appendChild(presets);
+    controls.appendChild(urgLabel);
+    controls.appendChild(urgSelect);
+    controls.appendChild(applyBtn);
+    modeBox.appendChild(controls);
+    modeBox.appendChild(el("p", T.apfsUrgency4Note, "warn-text"));
+    modeBox.appendChild(errEl);
+  }
+
+  drawer.appendChild(modeBox);
+}
+
+function renderTargetItemsDrawer(targetName) {
+  const drawer = el("div", null, "item-drawer");
+  drawer.setAttribute("id", "item-drawer-" + targetDomKey(targetName));
+
+  if (targetName === "apfs-snapshot") {
+    renderApfsModeSection(drawer, targetName);
+    if (apfsThinDraft.enabled) {
+      return drawer;
+    }
+  }
+
+  const cached = targetItemsCache.get(targetName);
+  if (!cached || cached.loading) {
+    drawer.appendChild(el("p", T.itemsLoading, "muted"));
+    return drawer;
+  }
+  if (cached.error) {
+    drawer.appendChild(el("p", cached.error, "error"));
+    return drawer;
+  }
+
+  const items = Array.isArray(cached.items) ? cached.items : [];
+  if (items.length === 0) {
+    drawer.appendChild(el("p", T.itemsEmpty, "muted"));
+    return drawer;
+  }
+
+  const head = el("div", null, "item-drawer-head");
+  const quickBtns = el("div", null, "row");
+  const itemCheckboxes = [];
+
+  const selectAllBtn = el("button", T.selectAllItems, "btn-sm");
+  selectAllBtn.setAttribute("type", "button");
+  selectAllBtn.disabled = frozenMode || previewBusy || batchRunning;
+  selectAllBtn.addEventListener("click", () => {
+    const next = new Set(items.map((item) => item.id));
+    for (const entry of itemCheckboxes) {
+      entry.cb.checked = true;
+    }
+    applyItemSelectionUpdate(targetName, next);
+  });
+  quickBtns.appendChild(selectAllBtn);
+
+  if (items.some((item) => Boolean(item.default_selected))) {
+    const recBtn = el("button", T.selectRecommendedItems, "btn-sm");
+    recBtn.setAttribute("type", "button");
+    recBtn.disabled = frozenMode || previewBusy || batchRunning;
+    recBtn.addEventListener("click", () => {
+      const next = new Set(
+        items.filter((item) => Boolean(item.default_selected)).map((item) => item.id)
+      );
+      for (const entry of itemCheckboxes) {
+        entry.cb.checked = next.has(entry.id);
+      }
+      applyItemSelectionUpdate(targetName, next);
+    });
+    quickBtns.appendChild(recBtn);
+  }
+
+  const clearBtn = el("button", T.clearTargetItems, "btn-sm");
+  clearBtn.setAttribute("type", "button");
+  clearBtn.disabled = frozenMode || previewBusy || batchRunning;
+  clearBtn.addEventListener("click", () => {
+    for (const entry of itemCheckboxes) {
+      entry.cb.checked = false;
+    }
+    applyItemSelectionUpdate(targetName, new Set());
+  });
+  quickBtns.appendChild(clearBtn);
+
+  head.appendChild(quickBtns);
+  head.appendChild(el("span", T.itemsDefaultUnselectedNote, "muted"));
+  drawer.appendChild(head);
+
+  const selectedSet = selectionState.targetItems.get(targetName) || new Set();
+  const subRows = items.map((item) => {
+    const cbTd = document.createElement("td");
+    const cb = document.createElement("input");
+    cb.setAttribute("type", "checkbox");
+    cb.checked = selectedSet.has(item.id);
+    cb.disabled = frozenMode || previewBusy || batchRunning;
+    if (frozenMode) {
+      cb.setAttribute("title", T.frozen);
+    }
+    cb.addEventListener("change", () => {
+      const current = new Set(selectionState.targetItems.get(targetName) || []);
+      if (cb.checked) {
+        current.add(item.id);
+      } else {
+        current.delete(item.id);
+      }
+      applyItemSelectionUpdate(targetName, current);
+    });
+    cbTd.appendChild(cb);
+    itemCheckboxes.push({ id: item.id, cb });
+
+    const labelTd = document.createElement("td");
+    labelTd.appendChild(el("span", item.label || item.id));
+    if (item.detail && item.detail !== item.label) {
+      labelTd.appendChild(el("span", item.detail, "item-detail"));
+    }
+
+    const sizeTd = tdText(
+      typeof item.size_bytes === "number" ? formatBytes(item.size_bytes) : "-",
+      "num"
+    );
+
+    const warnTd = document.createElement("td");
+    if (item.running) {
+      warnTd.appendChild(el("span", T.runningBadge, "badge badge-warn"));
+    }
+    if (item.warning) {
+      warnTd.appendChild(el("span", item.warning, "warn-text"));
+    }
+
+    return [cbTd, labelTd, sizeTd, warnTd];
+  });
+
+  const subTable = buildTable([T.selectHeader, T.name, T.size, T.status], subRows);
+  subTable.setAttribute("class", "item-subtable");
+  drawer.appendChild(subTable);
+  return drawer;
+}
+
 function renderScanTable() {
   const wrap = document.getElementById("scan-table-wrap");
   if (!wrap || !lastScanData) {
@@ -906,13 +1378,20 @@ function renderScanTable() {
     return;
   }
 
+  const noticeEl = el("div", step1Notice || "", "scan-notice");
+  noticeEl.setAttribute("id", "scan-step1-notice");
+  noticeEl.setAttribute("role", "status");
+  noticeEl.hidden = !step1Notice;
+  wrap.appendChild(noticeEl);
+
   const filtered = filterScanTargets(targets, scanFilter);
   if (filtered.length === 0) {
     wrap.appendChild(el("p", T.filterEmpty, "muted"));
     return;
   }
 
-  const rows = filtered.map((t) => {
+  const entryRows = filtered.map((t) => {
+    const key = targetDomKey(t.name);
     const statusBadge = el("span", scanStatusLabel(t.status), scanStatusClass(t.status));
     const sc = document.createElement("td");
     sc.appendChild(statusBadge);
@@ -929,10 +1408,20 @@ function renderScanTable() {
       selectionState.targets.has(t.name),
       !selectable || previewBusy || batchRunning,
       selectable ? null : disabledReason,
-      (checked) => onTargetChecked(t.name, checked)
+      (checked) => onTargetChecked(t.name, checked),
+      "target-cb-" + key
     );
 
+    const nameTd = document.createElement("td");
+    nameTd.appendChild(el("span", t.name));
+    const badgeHost = document.createElement("span");
+    badgeHost.setAttribute("id", "target-badge-" + key);
+    renderTargetBadgeInto(badgeHost, t.name);
+    nameTd.appendChild(badgeHost);
+
     const actionTd = document.createElement("td");
+    const actionRow = el("div", null, "row scan-action-row");
+
     const quickBtn = el("button", T.quickPreview, "btn-sm");
     quickBtn.setAttribute("type", "button");
     quickBtn.disabled = !selectable || previewBusy || batchRunning;
@@ -943,25 +1432,80 @@ function renderScanTable() {
       if (previewBusy || batchRunning) {
         return;
       }
-      selectionState = { targets: new Set([t.name]), apps: new Set() };
+      if (MULTI_SELECT_REQUIRED_TARGETS.has(t.name) && !hasSubItemsOrThin(t.name)) {
+        step1Notice = T.itemsRequiredHint;
+        openTargetItemsDrawer(t.name, { focus: true });
+        return;
+      }
+      const preservedItems = selectionState.targetItems.get(t.name);
+      const nextTargetItems = new Map();
+      if (preservedItems && preservedItems.size > 0) {
+        nextTargetItems.set(t.name, new Set(preservedItems));
+      }
+      const nextThin =
+        t.name === "apfs-snapshot" && selectionState.apfsThin
+          ? { ...selectionState.apfsThin }
+          : null;
+      selectionState = {
+        targets: new Set([t.name]),
+        apps: new Set(),
+        targetItems: nextTargetItems,
+        apfsThin: nextThin,
+      };
+      step1Notice = "";
       await startPreviewFlow();
     });
-    actionTd.appendChild(quickBtn);
+    actionRow.appendChild(quickBtn);
 
-    return [
-      cbTd,
-      tdText(t.name),
-      tdText(formatBytes(t.size_bytes), "num"),
-      sc,
-      rc,
-      actionTd,
-    ];
+    const canExpand =
+      SELECTABLE_ITEM_TARGETS.has(t.name) &&
+      t.status !== "not found" &&
+      t.status !== "unavailable";
+    if (canExpand) {
+      const isExpanded = expandedItemTargets.has(t.name);
+      const expandBtn = el(
+        "button",
+        isExpanded ? "▾ " + T.collapseItems : "▸ " + T.expandItems,
+        "btn-sm"
+      );
+      expandBtn.setAttribute("type", "button");
+      expandBtn.setAttribute("aria-expanded", String(isExpanded));
+      expandBtn.disabled = previewBusy || batchRunning;
+      expandBtn.addEventListener("click", () => {
+        if (expandedItemTargets.has(t.name)) {
+          expandedItemTargets.delete(t.name);
+          renderScanTable();
+        } else {
+          openTargetItemsDrawer(t.name);
+        }
+      });
+      actionRow.appendChild(expandBtn);
+    }
+
+    actionTd.appendChild(actionRow);
+
+    const drawerNode =
+      canExpand && expandedItemTargets.has(t.name)
+        ? renderTargetItemsDrawer(t.name)
+        : null;
+
+    return {
+      cells: [
+        cbTd,
+        nameTd,
+        tdText(formatBytes(t.size_bytes), "num"),
+        sc,
+        rc,
+        actionTd,
+      ],
+      drawerNode,
+    };
   });
 
   wrap.appendChild(
-    buildTable(
+    buildScanTable(
       [T.selectHeader, T.name, T.size, T.status, T.risk, T.quickActionHeader],
-      rows
+      entryRows
     )
   );
 }
@@ -982,10 +1526,13 @@ function renderStaleBadge(stale) {
 
 // ---------- selection (checkboxes + bar) ----------
 
-function tdCheckbox(checked, disabled, title, onChange) {
+function tdCheckbox(checked, disabled, title, onChange, inputId) {
   const td = document.createElement("td");
   const cb = document.createElement("input");
   cb.setAttribute("type", "checkbox");
+  if (inputId) {
+    cb.setAttribute("id", inputId);
+  }
   cb.checked = checked;
   cb.disabled = disabled;
   if (title) {
@@ -1005,8 +1552,22 @@ function onTargetChecked(name, checked) {
     // 排他ルール: アプリ選択があれば解除してからターゲットを選ぶ。
     selectionState.apps.clear();
     selectionState.targets.add(name);
+    if (MULTI_SELECT_REQUIRED_TARGETS.has(name) && !hasSubItemsOrThin(name)) {
+      step1Notice = T.itemsRequiredHint;
+      renderSelectionBar();
+      renderAnalysis();
+      openTargetItemsDrawer(name);
+      return;
+    }
+    step1Notice = "";
   } else {
     selectionState.targets.delete(name);
+    selectionState.targetItems.delete(name);
+    if (name === "apfs-snapshot") {
+      selectionState.apfsThin = null;
+      apfsThinDraft.enabled = false;
+    }
+    step1Notice = "";
   }
   renderSelectionBar();
   renderScanTable();
@@ -1017,6 +1578,7 @@ function onAppChecked(name, checked) {
   if (checked) {
     // 排他ルール: hints 行 (トップ5一括) の選択を解除してからアプリを選ぶ。
     selectionState.targets.delete("hints");
+    selectionState.targetItems.delete("hints");
     selectionState.apps.add(name);
   } else {
     selectionState.apps.delete(name);
@@ -1032,6 +1594,25 @@ function selectionSize() {
   const apps = Array.isArray(data.hints_apps) ? data.hints_apps : [];
   let total = 0;
   for (const name of selectionState.targets) {
+    const subSet = selectionState.targetItems.get(name);
+    const cached = targetItemsCache.get(name);
+    if (
+      subSet &&
+      subSet.size > 0 &&
+      cached &&
+      Array.isArray(cached.items) &&
+      cached.items.length > 0
+    ) {
+      for (const item of cached.items) {
+        if (subSet.has(item.id) && typeof item.size_bytes === "number") {
+          total += item.size_bytes;
+        }
+      }
+      continue;
+    }
+    if (MULTI_SELECT_REQUIRED_TARGETS.has(name) && !hasSubItemsOrThin(name)) {
+      continue;
+    }
     const t = targets.find((x) => x.name === name);
     total += t && typeof t.size_bytes === "number" ? t.size_bytes : 0;
   }
@@ -1054,11 +1635,15 @@ function renderSelectionBar() {
     el("p", T.selectedCount + ": " + count + " / " + formatBytes(selectionSize()))
   );
 
+  const onlyUnconfiguredMulti = count > 0 && !hasReadySelection();
   const row = el("div", null, "row");
   if (count > 0 && !frozenMode) {
     const previewBtn = el("button", T.previewSelected, "primary");
     previewBtn.setAttribute("type", "button");
-    previewBtn.disabled = previewBusy || batchRunning;
+    previewBtn.disabled = previewBusy || batchRunning || onlyUnconfiguredMulti;
+    if (onlyUnconfiguredMulti) {
+      previewBtn.setAttribute("title", T.itemsRequiredHint);
+    }
     previewBtn.addEventListener("click", async () => {
       await startPreviewFlow();
     });
@@ -1071,12 +1656,24 @@ function renderSelectionBar() {
   allBtn.addEventListener("click", () => {
     const data = lastScanData || {};
     const targets = Array.isArray(data.targets) ? data.targets : [];
-    selectionState = { targets: new Set(), apps: new Set() };
+    const nextTargets = new Set();
     for (const t of targets) {
-      if (targetSelectable(t) && !frozenMode) {
-        selectionState.targets.add(t.name);
+      if (!targetSelectable(t) || frozenMode) {
+        continue;
+      }
+      if (!MULTI_SELECT_REQUIRED_TARGETS.has(t.name) || hasSubItemsOrThin(t.name)) {
+        nextTargets.add(t.name);
       }
     }
+    selectionState.targets = nextTargets;
+    selectionState.apps.clear();
+    const hasUnselectedMulti = targets.some(
+      (t) =>
+        targetSelectable(t) &&
+        MULTI_SELECT_REQUIRED_TARGETS.has(t.name) &&
+        !hasSubItemsOrThin(t.name)
+    );
+    step1Notice = hasUnselectedMulti ? T.selectAllMultiNote : "";
     renderSelectionBar();
     renderScanTable();
     renderAnalysis();
@@ -1084,9 +1681,14 @@ function renderSelectionBar() {
 
   const clearBtn = el("button", T.clearAll);
   clearBtn.setAttribute("type", "button");
-  clearBtn.disabled = count === 0 || previewBusy || batchRunning;
+  clearBtn.disabled =
+    (count === 0 && selectionState.targetItems.size === 0 && !selectionState.apfsThin) ||
+    previewBusy ||
+    batchRunning;
   clearBtn.addEventListener("click", () => {
-    selectionState = { targets: new Set(), apps: new Set() };
+    selectionState = createEmptySelectionState();
+    apfsThinDraft.enabled = false;
+    step1Notice = "";
     renderSelectionBar();
     renderScanTable();
     renderAnalysis();
@@ -1095,6 +1697,9 @@ function renderSelectionBar() {
   row.appendChild(allBtn);
   row.appendChild(clearBtn);
   bar.appendChild(row);
+  if (onlyUnconfiguredMulti) {
+    bar.appendChild(el("p", T.itemsRequiredHint, "warn-text"));
+  }
   host.appendChild(bar);
 }
 
@@ -1166,6 +1771,7 @@ function updateStep2PreviewProgress(digest) {
 function watchBatchUntilDone(batchId) {
   return new Promise((resolve, reject) => {
     let settled = false;
+    let sseDone = false;
     const myToken = previewWatchToken;
     const finish = (batch, err) => {
       if (settled) {
@@ -1239,7 +1845,12 @@ function watchBatchUntilDone(batchId) {
         if (settled || myToken !== previewWatchToken) {
           return;
         }
-        if (e && (e.code === "unauthorized" || e.code === "invalid_code")) {
+        if (
+          e &&
+          (e.code === "unauthorized" ||
+            e.code === "invalid_code" ||
+            e.status === 404)
+        ) {
           finish(null, e);
           return;
         }
@@ -1272,6 +1883,15 @@ function watchBatchUntilDone(batchId) {
           if (kind === "digest") {
             applyPreviewDigest(rawData);
           } else if (kind === "done") {
+            sseDone = true;
+            if (previewEventCtrl) {
+              try {
+                previewEventCtrl.abort();
+              } catch (_e) {
+                // Ignore abort failures.
+              }
+              previewEventCtrl = null;
+            }
             void pollBatchStatus();
           }
         },
@@ -1279,7 +1899,9 @@ function watchBatchUntilDone(batchId) {
           fallbackToPoll();
         },
         () => {
-          fallbackToPoll();
+          if (!sseDone) {
+            fallbackToPoll();
+          }
         }
       );
     } catch (_e) {
@@ -1295,8 +1917,18 @@ async function startPreviewFlow() {
   if (selectionState.targets.size === 0 && selectionState.apps.size === 0) {
     return;
   }
+  for (const name of selectionState.targets) {
+    if (MULTI_SELECT_REQUIRED_TARGETS.has(name) && !hasSubItemsOrThin(name)) {
+      step1Notice = T.itemsRequiredHint;
+      openTargetItemsDrawer(name, { focus: true });
+      renderSelectionBar();
+      return;
+    }
+  }
   stopPreviewWatch();
   const prevCandidates = lastCandidates.slice();
+  confirmedWarningIds.clear();
+  step1Notice = "";
   previewBusy = true;
   currentStep = 2;
   lastCandidates = [];
@@ -1325,7 +1957,7 @@ async function startPreviewFlow() {
     if (document.getElementById("app-view").hidden) {
       return;
     }
-    previewErrors = [{ label: T.step2, error: errorText(e) }];
+    previewErrors = [{ label: T.step2, error: errorText(e), errorSummary: null }];
     setActivityIdle(Date.now());
   } finally {
     previewBusy = false;
@@ -1339,7 +1971,16 @@ async function createSelectionPreviews() {
   batchOutcome = [];
   const items = [];
   for (const name of selectionState.targets) {
-    items.push({ target: name });
+    if (name === "apfs-snapshot" && selectionState.apfsThin) {
+      items.push({ target: "apfs-snapshot", thin: selectionState.apfsThin });
+      continue;
+    }
+    const subSet = selectionState.targetItems.get(name);
+    if (subSet && subSet.size > 0) {
+      items.push({ target: name, items: Array.from(subSet) });
+    } else {
+      items.push({ target: name });
+    }
   }
   for (const app of selectionState.apps) {
     items.push({ target: "hints", sub: app });
@@ -1362,19 +2003,37 @@ async function createSelectionPreviews() {
   for (const r of results) {
     const label = r.sub || r.target || "";
     if (r.job_id !== null && r.job_id !== undefined && r.preview) {
+      const subSet = !r.sub ? selectionState.targetItems.get(r.target) : null;
+      const itemCount = subSet ? subSet.size : 0;
+      const thin =
+        r.target === "apfs-snapshot" && !r.sub && selectionState.apfsThin
+          ? { ...selectionState.apfsThin }
+          : null;
+      const confirmationsRequired = Array.isArray(r.preview.confirmations_required)
+        ? r.preview.confirmations_required
+        : [];
       candidates.push({
         jobId: r.job_id,
         target: r.target,
         sub: r.sub || null,
         label,
+        itemCount,
+        thin,
         preview: r.preview,
+        confirmationsRequired,
       });
-    } else if (r.error) {
-      errors.push({ label, error: String(r.error) });
+    } else if (r.error || r.error_summary) {
+      errors.push({
+        label,
+        error: r.error
+          ? String(r.error)
+          : (r.error_summary && r.error_summary.message) || T.previewBatchFailed,
+        errorSummary: r.error_summary || null,
+      });
     }
   }
   if (batch.state === "error" && candidates.length === 0 && errors.length === 0) {
-    errors.push({ label: T.step2, error: T.previewBatchFailed });
+    errors.push({ label: T.step2, error: T.previewBatchFailed, errorSummary: null });
   }
   return { candidates, errors };
 }
@@ -1576,6 +2235,10 @@ function batchSummaryLines(candidates) {
   return lines;
 }
 
+function allWarningsConfirmed(reqs) {
+  return reqs.every((r) => confirmedWarningIds.has(r.id));
+}
+
 function renderStep2Card() {
   const card = document.getElementById("scan-step-2");
   if (!card) {
@@ -1650,7 +2313,16 @@ function renderStep2Card() {
     card.appendChild(el("p", T.previewAt + ": " + previewFetchedAt, "muted"));
   }
   for (const err of previewErrors) {
-    card.appendChild(el("p", err.label + " — " + err.error, "error"));
+    if (err.errorSummary) {
+      const box = el("div", null, "outcome-error");
+      box.appendChild(el("strong", err.label + " — " + err.errorSummary.message));
+      if (err.errorSummary.advice) {
+        box.appendChild(el("p", T.errorAdvicePrefix + err.errorSummary.advice, "muted"));
+      }
+      card.appendChild(box);
+    } else {
+      card.appendChild(el("p", err.label + " — " + err.error, "error"));
+    }
   }
   if (lastCandidates.length === 0) {
     if (previewErrors.length === 0) {
@@ -1682,7 +2354,17 @@ function renderStep2Card() {
     lastScanData && Array.isArray(lastScanData.hints_apps) ? lastScanData.hints_apps : [];
   const ul = document.createElement("ul");
   for (const c of lastCandidates) {
-    const label = c.sub ? c.target + " / " + c.label : c.target;
+    let label = c.sub ? c.target + " / " + c.label : c.target;
+    if (c.itemCount > 0) {
+      label +=
+        " (" +
+        T.selectedItemsCountPrefix +
+        String(c.itemCount) +
+        T.selectedItemsCountSuffix +
+        ")";
+    } else if (c.thin) {
+      label += " (thin: " + c.thin.size + ")";
+    }
     const app = c.sub ? apps.find((a) => a.name === c.sub) : null;
     let line;
     if (app && typeof app.size_bytes === "number") {
@@ -1709,13 +2391,65 @@ function renderStep2Card() {
   }
   card.appendChild(ul);
 
+  const reqs = dedupeConfirmations(lastCandidates);
   const actions = el("div", null, "row");
   const confirmBtn = el("button", T.batchConfirm, "primary");
   confirmBtn.setAttribute("type", "button");
-  confirmBtn.disabled = frozenMode || batchRunning;
+  confirmBtn.setAttribute("id", "batch-confirm-btn");
+  confirmBtn.disabled = frozenMode || batchRunning || !allWarningsConfirmed(reqs);
   confirmBtn.addEventListener("click", async () => {
     await startBatchExecution();
   });
+
+  if (reqs.length > 0) {
+    const confirmBox = el("div", null, "confirm-box");
+    confirmBox.setAttribute("id", "step2-confirmations");
+    confirmBox.appendChild(el("h4", T.confirmSectionTitle));
+    confirmBox.appendChild(el("p", T.confirmSectionNote, "muted"));
+
+    const hintEl = el("p", T.confirmRequiredHint, "warn-text");
+    hintEl.setAttribute("id", "confirm-required-hint");
+    hintEl.hidden = allWarningsConfirmed(reqs);
+
+    for (const reqItem of reqs) {
+      const itemLabel = el("label", null, "confirm-item");
+      const cb = document.createElement("input");
+      cb.setAttribute("type", "checkbox");
+      cb.setAttribute("data-warning-id", reqItem.id);
+      cb.checked = confirmedWarningIds.has(reqItem.id);
+      cb.disabled = frozenMode || batchRunning;
+      if (frozenMode) {
+        cb.setAttribute("title", T.frozen);
+      }
+      cb.addEventListener("change", () => {
+        if (cb.checked) {
+          confirmedWarningIds.add(reqItem.id);
+        } else {
+          confirmedWarningIds.delete(reqItem.id);
+        }
+        const ready = allWarningsConfirmed(reqs);
+        confirmBtn.disabled = frozenMode || batchRunning || !ready;
+        hintEl.hidden = ready;
+      });
+      itemLabel.appendChild(cb);
+
+      const content = el("div", null);
+      const titleRow = el("div", null, "row");
+      titleRow.appendChild(el("strong", reqItem.title));
+      if (reqItem.target) {
+        titleRow.appendChild(el("span", reqItem.target, "badge"));
+      }
+      content.appendChild(titleRow);
+      if (reqItem.message) {
+        content.appendChild(el("p", reqItem.message, "confirm-message"));
+      }
+      itemLabel.appendChild(content);
+      confirmBox.appendChild(itemLabel);
+    }
+
+    confirmBox.appendChild(hintEl);
+    card.appendChild(confirmBox);
+  }
 
   const cancelPreviewBtn = el("button", T.batchCancelPreview, "danger");
   cancelPreviewBtn.setAttribute("type", "button");
@@ -1726,6 +2460,7 @@ function renderStep2Card() {
     lastCandidates = [];
     previewFetchedAt = null;
     previewErrors = [];
+    confirmedWarningIds.clear();
     currentStep = 1;
     renderScanView();
   });
@@ -1740,6 +2475,9 @@ async function startBatchExecution() {
   if (candidates.length === 0 || batchRunning) {
     return;
   }
+  const approvedIds = new Set(confirmedWarningIds);
+  confirmedWarningIds.clear();
+  targetItemsCache.clear();
   batchRunning = true;
   batchOutcome = [];
   currentStep = 3;
@@ -1754,25 +2492,31 @@ async function startBatchExecution() {
   renderScanView({ focusStep: true });
 
   try {
-    const result = await runBatchConfirm(candidates, statusBox);
-    const rest = candidates.filter(
-      (c) => !result.ran.includes(c) && c !== result.stoppedAt
-    );
-    const outcome = [];
-    for (const c of result.ran) {
-      outcome.push(c.label + " — " + T.batchDone);
-    }
-    if (result.stoppedAt) {
-      outcome.push(result.stoppedAt.label + " — " + T.batchFailed);
-    }
+    const result = await runBatchConfirm(candidates, statusBox, approvedIds);
+    const completedIds = new Set(result.entries.map((entry) => entry.jobId));
+    const rest = candidates.filter((c) => !completedIds.has(c.jobId));
+    const outcome = result.entries.slice();
     for (const c of rest) {
-      outcome.push(c.label + " — " + T.batchNotRun);
+      outcome.push({
+        label: c.label,
+        target: c.target,
+        jobId: c.jobId,
+        status: "not_run",
+        freedBytes: 0,
+        skipped: 0,
+        skippedDetails: [],
+        errorSummary: null,
+        sudoCommands: [],
+        fallbackError: null,
+      });
     }
     batchOutcome = outcome;
     lastCandidates = [];
     previewFetchedAt = null;
     previewErrors = [];
-    selectionState = { targets: new Set(), apps: new Set() };
+    selectionState = createEmptySelectionState();
+    apfsThinDraft = { enabled: false, size: "1GB", urgency: 1 };
+    targetItemsCache.clear();
   } finally {
     batchRunning = false;
   }
@@ -1783,10 +2527,16 @@ async function startBatchExecution() {
 
   try {
     await req("POST", "/api/views/scan/refresh");
+    if (document.getElementById("app-view").hidden) {
+      return;
+    }
     scanRefreshPending = true;
     latestScanDigest = null;
     ensureScanWatch();
   } catch (_e) {
+    if (document.getElementById("app-view").hidden) {
+      return;
+    }
     setActivityIdle(Date.now());
   }
   renderScanView({ focusStep: true });
@@ -1814,36 +2564,154 @@ function renderStep3Card() {
     card.appendChild(el("p", T.policyEmpty, "muted"));
     return;
   }
-  const ul = document.createElement("ul");
-  for (const line of batchOutcome) {
-    ul.appendChild(el("li", line));
+
+  for (const entry of batchOutcome) {
+    const outCard = el("div", null, "outcome-card");
+    const head = el("div", null, "outcome-head");
+    const left = el("div", null, "row");
+    left.appendChild(el("strong", entry.label));
+    if (entry.status === "done") {
+      left.appendChild(el("span", jobStatusLabel("done"), jobStatusClass("done")));
+    } else if (entry.status === "failed") {
+      left.appendChild(el("span", jobStatusLabel("failed"), jobStatusClass("failed")));
+    } else {
+      left.appendChild(el("span", T.batchNotRun, "status status-skip"));
+    }
+    head.appendChild(left);
+
+    const right = el("div", null, "row");
+    if (entry.status === "done") {
+      right.appendChild(
+        el("span", T.freed + ": " + formatBytes(entry.freedBytes), "num")
+      );
+    }
+    if (entry.skipped > 0) {
+      right.appendChild(
+        el("span", T.jobSkipped + ": " + String(entry.skipped), "badge badge-warn")
+      );
+    }
+    head.appendChild(right);
+    outCard.appendChild(head);
+
+    if (entry.errorSummary) {
+      const errBox = el("div", null, "outcome-error");
+      errBox.appendChild(el("strong", T.errorSummaryTitle));
+      errBox.appendChild(el("p", entry.errorSummary.message));
+      if (entry.errorSummary.advice) {
+        errBox.appendChild(
+          el("p", T.errorAdvicePrefix + entry.errorSummary.advice, "muted")
+        );
+      }
+      outCard.appendChild(errBox);
+    } else if (entry.fallbackError) {
+      outCard.appendChild(el("p", entry.fallbackError, "error"));
+    }
+
+    if (Array.isArray(entry.skippedDetails) && entry.skippedDetails.length > 0) {
+      outCard.appendChild(el("h4", T.skippedDetailsTitle));
+      const rows = entry.skippedDetails.map((d) => {
+        const catTd = document.createElement("td");
+        catTd.appendChild(
+          el("span", skippedCategoryLabel(d.category), skippedCategoryClass(d.category))
+        );
+        const pathTd = document.createElement("td");
+        pathTd.appendChild(el("code", d.path || ""));
+        const reasonTd = tdText(d.reason || "");
+        return [catTd, pathTd, reasonTd];
+      });
+      outCard.appendChild(
+        buildTable([T.status, T.skippedPathHeader, T.reason], rows)
+      );
+    }
+
+    if (Array.isArray(entry.sudoCommands) && entry.sudoCommands.length > 0) {
+      const sudoBox = el("div", null, "sudo-box");
+      sudoBox.appendChild(el("h4", T.sudoCommandsTitle));
+      sudoBox.appendChild(el("p", T.sudoCommandsNote, "muted"));
+      for (const cmd of entry.sudoCommands) {
+        sudoBox.appendChild(buildCopyCommandRow(cmd, "row sudo-cmd-row"));
+      }
+      outCard.appendChild(sudoBox);
+    }
+
+    card.appendChild(outCard);
   }
-  card.appendChild(ul);
 }
 
-async function runBatchConfirm(candidates, statusBox) {
-  const ran = [];
+async function runBatchConfirm(candidates, statusBox, approvedIds) {
+  const entries = [];
   for (const cand of candidates) {
     const line = el("p", cand.label + " ...");
     statusBox.appendChild(line);
     setActivityDigest("clean", null, cand.label + " — " + T.jobRunning);
     try {
-      await req("POST", "/api/jobs/" + encodeURIComponent(cand.jobId) + "/confirm");
+      const reqIds = Array.isArray(cand.confirmationsRequired)
+        ? cand.confirmationsRequired.map((r) => r.id)
+        : [];
+      const body =
+        reqIds.length > 0
+          ? { confirmed_warnings: reqIds.filter((id) => approvedIds.has(id)) }
+          : {};
+      await req(
+        "POST",
+        "/api/jobs/" + encodeURIComponent(cand.jobId) + "/confirm",
+        body
+      );
       const kind = await watchJobUntilDone(cand.jobId, (frame) => {
         line.textContent = cand.label + " " + frame;
       });
-      if (kind !== "done") {
+      let jobView = null;
+      try {
+        const resp = await req("GET", "/api/jobs/" + encodeURIComponent(cand.jobId));
+        jobView = resp && resp.job ? resp.job : null;
+      } catch (_fetchErr) {
+        jobView = null;
+      }
+      const errorSummary = (jobView && jobView.error_summary) || null;
+      const skippedDetails =
+        jobView && Array.isArray(jobView.skipped_details) ? jobView.skipped_details : [];
+      const sudoCommands =
+        jobView && Array.isArray(jobView.sudo_commands) ? jobView.sudo_commands : [];
+      const freedBytes =
+        jobView && typeof jobView.freed_bytes === "number" ? jobView.freed_bytes : 0;
+      const skipped =
+        jobView && typeof jobView.skipped === "number" ? jobView.skipped : 0;
+      const ok = kind === "done" && !errorSummary;
+      entries.push({
+        label: cand.label,
+        target: cand.target,
+        jobId: cand.jobId,
+        status: ok ? "done" : "failed",
+        freedBytes,
+        skipped,
+        skippedDetails,
+        errorSummary,
+        sudoCommands,
+        fallbackError: ok ? null : errorSummary ? errorSummary.message : T.jobFailed,
+      });
+      if (!ok) {
         line.textContent = cand.label + " — " + T.batchFailed;
-        return { stoppedAt: cand, ran };
+        return { entries, stoppedAt: cand };
       }
       line.textContent = cand.label + " — " + T.batchDone;
-      ran.push(cand);
     } catch (e) {
       line.textContent = cand.label + " — " + T.batchFailed + " (" + errorText(e) + ")";
-      return { stoppedAt: cand, ran };
+      entries.push({
+        label: cand.label,
+        target: cand.target,
+        jobId: cand.jobId,
+        status: "failed",
+        freedBytes: 0,
+        skipped: 0,
+        skippedDetails: [],
+        errorSummary: null,
+        sudoCommands: [],
+        fallbackError: errorText(e),
+      });
+      return { entries, stoppedAt: cand };
     }
   }
-  return { stoppedAt: null, ran };
+  return { entries, stoppedAt: null };
 }
 
 function stopJobWatch() {
@@ -1940,24 +2808,7 @@ function commandCell(app) {
   const td = document.createElement("td");
   const commands = Array.isArray(app.commands) ? app.commands : [];
   for (const cmd of commands) {
-    const row = el("div", null, "row");
-    const code = el("code", cmd);
-    row.appendChild(code);
-    const btn = el("button", T.copy);
-    btn.setAttribute("type", "button");
-    btn.addEventListener("click", async () => {
-      const ok = await copyText(cmd);
-      btn.textContent = ok ? T.copied : T.copyFailed;
-      if (ok) {
-        window.setTimeout(() => {
-          btn.textContent = T.copy;
-        }, 2000);
-      } else {
-        selectNodeText(code);
-      }
-    });
-    row.appendChild(btn);
-    td.appendChild(row);
+    td.appendChild(buildCopyCommandRow(cmd, "row"));
   }
   return td;
 }

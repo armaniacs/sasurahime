@@ -299,4 +299,62 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn assets_include_wave2_pbi03_item_selection_confirmations_and_results() {
+        let views_js = embedded_body("/views.js").expect("/views.js");
+        for marker in [
+            "/api/targets/",
+            "/items",
+            "/confirm",
+            "/api/jobs/",
+            "confirmed_warnings",
+            "confirmations_required",
+            "skipped_details",
+            "error_summary",
+            "sudo_commands",
+            "apfs-snapshot",
+            "thin",
+        ] {
+            assert!(
+                views_js.contains(marker),
+                "views.js missing Wave 2 PBI 03 marker {marker:?}"
+            );
+        }
+
+        let flow_js = embedded_body("/flow.js").expect("/flow.js");
+        for marker in [
+            "SELECTABLE_ITEM_TARGETS",
+            "MULTI_SELECT_REQUIRED_TARGETS",
+            "dedupeConfirmations",
+            "skippedCategoryLabel",
+        ] {
+            assert!(
+                flow_js.contains(marker),
+                "flow.js missing Wave 2 PBI 03 helper {marker:?}"
+            );
+        }
+
+        let all_bodies: String = asset_bodies()
+            .into_iter()
+            .map(|(_, body)| body)
+            .collect::<Vec<_>>()
+            .join("\n");
+        for marker in [
+            "個別項目を選ぶ",
+            "個別項目を閉じる",
+            "実行前の必須確認",
+            "スキップされた項目の内訳",
+            "権限不足",
+            "使用中",
+            "ゴミ箱移動拒否",
+            "管理者権限 (sudo) が必要な手順",
+            "コピー",
+        ] {
+            assert!(
+                all_bodies.contains(marker),
+                "bundle missing Wave 2 PBI 03 UI marker {marker:?}"
+            );
+        }
+    }
 }

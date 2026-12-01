@@ -1,5 +1,27 @@
-// Guided 3-step scan flow helpers: status/risk badges, filtering, wizard bar, digest parsing.
+// Guided 3-step scan flow helpers: status/risk badges, filtering, wizard bar, digest parsing, PBI 03 helpers.
 import { T } from "./i18n.js";
+
+export const SELECTABLE_ITEM_TARGETS = new Set([
+  "library-caches",
+  "library-logs",
+  "app-support",
+  "orphan-containers",
+  "ios-backup",
+  "ollama",
+  "apfs-snapshot",
+  "xcode",
+  "hints",
+]);
+
+export const MULTI_SELECT_REQUIRED_TARGETS = new Set([
+  "library-caches",
+  "library-logs",
+  "app-support",
+  "orphan-containers",
+  "ios-backup",
+  "ollama",
+  "apfs-snapshot",
+]);
 
 const SCAN_STATUS_MAP = {
   pruneable: { label: "削除可能", cls: "status status-ok status-pruneable" },
@@ -73,6 +95,72 @@ export function riskClass(risk) {
     return RISK_MAP[key].cls;
   }
   return "risk-badge";
+}
+
+export function skippedCategoryLabel(category) {
+  switch (String(category || "")) {
+    case "permission_denied":
+      return T.skipCategoryPermission;
+    case "busy":
+      return T.skipCategoryBusy;
+    case "trash_refused":
+      return T.skipCategoryTrashRefused;
+    default:
+      return T.skipCategoryReason;
+  }
+}
+
+export function skippedCategoryClass(category) {
+  switch (String(category || "")) {
+    case "permission_denied":
+      return "status status-err";
+    case "busy":
+      return "status status-warn";
+    case "trash_refused":
+      return "status status-warn";
+    default:
+      return "status status-skip";
+  }
+}
+
+export function dedupeConfirmations(candidates) {
+  const list = Array.isArray(candidates) ? candidates : [];
+  const seen = new Set();
+  const out = [];
+  for (const cand of list) {
+    const reqs = Array.isArray(cand && cand.confirmationsRequired)
+      ? cand.confirmationsRequired
+      : Array.isArray(cand && cand.preview && cand.preview.confirmations_required)
+      ? cand.preview.confirmations_required
+      : [];
+    for (const req of reqs) {
+      if (!req || typeof req.id !== "string" || !req.id || seen.has(req.id)) {
+        continue;
+      }
+      seen.add(req.id);
+      out.push({
+        id: req.id,
+        target: String(req.target || (cand && cand.target) || ""),
+        title: String(req.title || req.id),
+        message: String(req.message || ""),
+      });
+    }
+  }
+  return out;
+}
+
+export function isValidApfsThinSize(raw) {
+  const s = String(raw || "").trim().toUpperCase();
+  const m = s.match(/^([0-9]+(?:\.[0-9]+)?)\s*(KB|MB|GB)$/);
+  if (!m) {
+    return false;
+  }
+  const v = Number(m[1]);
+  if (!Number.isFinite(v) || v <= 0) {
+    return false;
+  }
+  const mult = m[2] === "GB" ? 1e9 : m[2] === "MB" ? 1e6 : 1e3;
+  return v * mult < 1e15;
 }
 
 export function activityPhaseLabel(phase) {
