@@ -74,6 +74,12 @@ Files go to the macOS Trash by default, same as the CLI.
 - The "Notes" card below the table shows advisories for areas sasurahime does
   not clean automatically (colima, vm-swap, ...).
 
+**Cleaning from the page is self-safe:** the page knows which browser is
+displaying it (Brave, Chrome, Edge, Safari, Firefox) and never cleans
+that browser's own caches ― those rows are shown with a badge and cannot
+be selected. To clean the browser you are using, open the page from a
+different browser, or use the CLI.
+
 ---
 
 ## Try a policy before saving it

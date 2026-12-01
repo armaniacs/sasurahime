@@ -56,6 +56,12 @@ All notable changes to sasurahime will be documented in this file. The format is
   digest live, tells managed targets (routing you to the right cleaner)
   apart from unmanaged ones, previews exactly what would move to the
   Trash, and can reveal findings in Finder.
+- **Web UI: the browser showing the page keeps itself safe.** The page
+  classifies the serving browser (Brave, Chrome, Edge, Safari, Firefox)
+  and refuses to clean that browser's own caches, so confirming a clean
+  can no longer quit the browser out from under the page. Serving-browser
+  rows show a badge and cannot be selected; direct API use gets a 409
+  `serving_browser`.
 
 ### Changed
 
