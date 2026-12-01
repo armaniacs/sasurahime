@@ -1,6 +1,39 @@
 // Guided 3-step scan flow helpers: status/risk badges, filtering, wizard bar, digest parsing, PBI 03 helpers.
 import { T } from "./i18n.js";
 
+// ---------- serving browser (self-cache skip) ----------
+let servingBrowserFamily = "unknown";
+
+const FAMILY_BY_APP_NAME = {
+  "Brave Browser": "brave",
+  "Google Chrome": "chrome",
+  "Microsoft Edge": "edge",
+};
+
+const FAMILY_BY_PATH_SUFFIX = [
+  ["brave", "BraveSoftware"],
+  ["chrome", "Google/Chrome"],
+  ["edge", "Microsoft Edge"],
+];
+
+export function setServingBrowser(family) {
+  servingBrowserFamily = typeof family === "string" ? family : "unknown";
+}
+
+export function getServingBrowser() {
+  return servingBrowserFamily;
+}
+
+export function isServingFamilyAppName(name) {
+  return Boolean(name) && FAMILY_BY_APP_NAME[name] === servingBrowserFamily;
+}
+
+export function isServingFamilyPath(id) {
+  return FAMILY_BY_PATH_SUFFIX.some(
+    ([family, suffix]) => family === servingBrowserFamily && String(id).includes(suffix)
+  );
+}
+
 export const SELECTABLE_ITEM_TARGETS = new Set([
   "library-caches",
   "library-logs",

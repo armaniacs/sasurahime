@@ -1,16 +1,18 @@
 // Boot: exchange gate, cookie session resume, shutdown wiring, tab switching.
-import { exchange, resume, req, setToken, shutdown } from "./api.js";
+import { exchange, resume, req, setToken, shutdown, fetchSession } from "./api.js";
 import {
   bindGate,
   bindShutdown,
   initTabs,
   loadAll,
+  renderServingBadge,
   setFrozen,
   setMetaSummary,
   showApp,
   showGate,
   showShutdownDone,
 } from "./views.js";
+import { setServingBrowser } from "./flow.js";
 import { T } from "./i18n.js";
 
 boot();
@@ -49,6 +51,7 @@ async function tryResume() {
   try {
     await resume();
     showApp();
+    await refreshServingBrowser();
     await loadMeta();
     await loadAll();
   } catch (_e) {
@@ -61,12 +64,23 @@ async function doExchange(code) {
   try {
     await exchange(code);
     showApp();
+    await refreshServingBrowser();
     await loadMeta();
     await loadAll();
   } catch (_e) {
     setToken(null);
     showGate(T.gateInvalid);
   }
+}
+
+async function refreshServingBrowser() {
+  try {
+    const session = await fetchSession();
+    setServingBrowser(session && session.serving_browser);
+  } catch (_e) {
+    setServingBrowser("unknown");
+  }
+  renderServingBadge();
 }
 
 async function onManualCode(code) {

@@ -65,25 +65,25 @@ Feature: 対話型クリーナー・確認プロンプト・詳細結果の Web 
 ## 受け入れ基準
 
 ### 機能・UX
-- [ ] `library-caches`, `library-logs`, `app-support`, `orphan-containers`, `ios-backup`, `ollama`, `apfs-snapshot`, `xcode`, `hints` について、対象行の展開 (`▸ 個別項目を選ぶ`) からサブアイテム一覧・サイズ・補足状態（起動中など）を見てチェック選択できる
-- [ ] 選択型クリーナーを Web から実行した際、`non-TTY skipping` で空振りせず選択項目に対して `dry_run` 試算と削除が動く
-- [ ] 確認が必要な対象（`colima`、`xcode` 起動中、`apfs-snapshot` 緊急度 4、`app-support` 起動中アプリ終了）はステップ②「試算を確認」カード内に明確な警告メッセージと必須チェックボックスが表示され、チェックするまで確定ボタンが押せない（API 側でも拒否される）
-- [ ] ジョブ完了結果カードに「解放容量」だけでなく、スキップされた項目の内訳（項目名・理由：`権限不足` / `使用中` / `ゴミ箱移動拒否` / `その他理由`）が表示される
-- [ ] ジョブ失敗時、端末の `stderr` を見なくても Web 上に安全な原因カテゴリと対処案内が表示される
-- [ ] `apfs-snapshot` 等で `sudo` が必要なケースでは、実行すべきコマンド一覧とワンクリックコピーボタンが Web 結果カード内に表示される
+- [x] `library-caches`, `library-logs`, `app-support`, `orphan-containers`, `ios-backup`, `ollama`, `apfs-snapshot`, `xcode`, `hints` について、対象行の展開 (`▸ 個別項目を選ぶ`) からサブアイテム一覧・サイズ・補足状態（起動中など）を見てチェック選択できる
+- [x] 選択型クリーナーを Web から実行した際、`non-TTY skipping` で空振りせず選択項目に対して `dry_run` 試算と削除が動く
+- [x] 確認が必要な対象（`colima`、`xcode` 起動中、`apfs-snapshot` 緊急度 4、`app-support` 起動中アプリ終了）はステップ②「試算を確認」カード内に明確な警告メッセージと必須チェックボックスが表示され、チェックするまで確定ボタンが押せない（API 側でも拒否される）
+- [x] ジョブ完了結果カードに「解放容量」だけでなく、スキップされた項目の内訳（項目名・理由：`権限不足` / `使用中` / `ゴミ箱移動拒否` / `その他理由`）が表示される
+- [x] ジョブ失敗時、端末の `stderr` を見なくても Web 上に安全な原因カテゴリと対処案内が表示される
+- [x] `apfs-snapshot` 等で `sudo` が必要なケースでは、実行すべきコマンド一覧とワンクリックコピーボタンが Web 結果カード内に表示される
 
 ### Rust 設計・並行性・エラー処理
-- [ ] `Cleaner` トレイトまたは Web 連携用シーム（例: `CleanOptions` への非対話選択アイテム・事前承諾フラグの追加、または対象別アイテム列挙メソッド）を既存 CLI/TUI と単一情報源で設計し、ロジックを Web 側に複製しない
-- [ ] CLI の `--yes` / 非 TTY 安全契約（`colima` の PBI-69 無確認削除拒否、選択型クリーナーの無選択自動削除禁止）は一切変更・緩和しない。Web からのみ「Web UI 上で明示的に `items` と `confirmed_warnings` を指定した場合」に許可される
-- [ ] `CleanResult` / `JobView` に構造化された `skipped_details`・`error_summary`・`sudo_commands` を持たせる
+- [x] `Cleaner` トレイトまたは Web 連携用シーム（例: `CleanOptions` への非対話選択アイテム・事前承諾フラグの追加、または対象別アイテム列挙メソッド）を既存 CLI/TUI と単一情報源で設計し、ロジックを Web 側に複製しない
+- [x] CLI の `--yes` / 非 TTY 安全契約（`colima` の PBI-69 無確認削除拒否、選択型クリーナーの無選択自動削除禁止）は一切変更・緩和しない。Web からのみ「Web UI 上で明示的に `items` と `confirmed_warnings` を指定した場合」に許可される
+- [x] `CleanResult` / `JobView` に構造化された `skipped_details`・`error_summary`・`sudo_commands` を持たせる
 
 ### セキュリティ・プライバシー
-- [ ] `POST /api/jobs` の `items` は対象クリーナーが列挙した許可済みアイテム識別子／パスとの照合（allowlist 検証）を行い、任意パスの指定・パストラバーサルを `400 invalid_item` で拒否する
-- [ ] `error_summary` は内部スタックトレースや無関係な環境変数を露出せず、`sudo_commands` も既知フォーマット（`sudo tmutil deletelocalsnapshots <timestamp>` 検証済み形式）に限定する
-- [ ] 凍結モード (`--frozen`) では `GET /api/targets/:name/items`（読み取り）は許可し、`POST /api/jobs` 等変更系は引き続き `409 frozen_mode` で拒否する
+- [x] `POST /api/jobs` の `items` は対象クリーナーが列挙した許可済みアイテム識別子／パスとの照合（allowlist 検証）を行い、任意パスの指定・パストラバーサルを `400 invalid_item` で拒否する
+- [x] `error_summary` は内部スタックトレースや無関係な環境変数を露出せず、`sudo_commands` も既知フォーマット（`sudo tmutil deletelocalsnapshots <timestamp>` 検証済み形式）に限定する
+- [x] 凍結モード (`--frozen`) では `GET /api/targets/:name/items`（読み取り）は許可し、`POST /api/jobs` 等変更系は引き続き `409 frozen_mode` で拒否する
 
 ### アーキテクチャ・配布・ゲート
-- [ ] `cargo fmt --check`、`cargo clippy --tests -- -D warnings`、`cargo test` がパスする
+- [x] `cargo fmt --check`、`cargo clippy --tests -- -D warnings`、`cargo test` がパスする
 
 ## テスト戦略（t_wada スタイル）
 
@@ -146,8 +146,8 @@ grep -rn "SkippedEntry\|SkipCause\|CleanResult\|run_job" src/cleaner.rs src/web/
 
 ## Definition of Done
 
-- [ ] 全 BDD シナリオが自動テスト（E2E / 統合 / 単体）として実装されパスする
-- [ ] CLI `--yes` 等の既存安全テスト・ソースピンテストがすべてパスする
-- [ ] `cargo fmt --check` と `cargo clippy --tests -- -D warnings` が警告ゼロで通る
-- [ ] `cargo test` が通る
-- [ ] PBI 完了後は `.plan/archived/` へ移し一覧を更新する
+- [x] 全 BDD シナリオが自動テスト（E2E / 統合 / 単体）として実装されパスする
+- [x] CLI `--yes` 等の既存安全テスト・ソースピンテストがすべてパスする
+- [x] `cargo fmt --check` と `cargo clippy --tests -- -D warnings` が警告ゼロで通る
+- [x] `cargo test` が通る
+- [x] PBI 完了後は `.plan/archived/` へ移し一覧を更新する

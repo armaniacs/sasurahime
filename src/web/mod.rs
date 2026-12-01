@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex};
 pub mod api;
 pub mod assets;
 pub mod auth;
+pub mod browser;
 pub mod http;
 pub mod jobs;
 pub mod query;

@@ -55,28 +55,28 @@ Feature: 2秒以上無更新にならないリアルタイム処理ダイジェ�
 ## 受け入れ基準
 
 ### 機能・UX
-- [ ] ヘッダ直下に常設の「ライブアクティビティバー」を表示し、待機時は最終スキャン要約、処理時は現在のフェーズ・1 行ダイジェスト・進捗数/割合・経過秒数・直近処理項目（最大 5 件）・「最終更新: N 秒前」を表示する
-- [ ] 初回スキャンおよび `[再スキャン]` 中、対象クリーナー数に対する進捗（例: `18/51 完了・検出済み 4.2 GiB・確認中: xcode`）が 2 秒未満ごとに更新される
-- [ ] 削除ジョブの実行中、`progress_tick` に基づくファイル／ディレクトリ名要約（例: `DerivedData/App を移動中 (3/12, 1.4 GiB)`）と、外部コマンド待機中も 1.0〜1.2 秒ごとの経過時間更新が 2 秒未満ごとに画面へ届く
-- [ ] バッチ選択や重い対象の試算（`dry_run`）でも、非同期試算 API 経由で試算中の進捗ダイジェストが 2 秒未満ごとに表示される
-- [ ] SSE 接続が途切れた場合は自動で 1.0 秒間隔ポーリングへ切り替わり、画面更新が 2 秒以上停止しない
+- [x] ヘッダ直下に常設の「ライブアクティビティバー」を表示し、待機時は最終スキャン要約、処理時は現在のフェーズ・1 行ダイジェスト・進捗数/割合・経過秒数・直近処理項目（最大 5 件）・「最終更新: N 秒前」を表示する
+- [x] 初回スキャンおよび `[再スキャン]` 中、対象クリーナー数に対する進捗（例: `18/51 完了・検出済み 4.2 GiB・確認中: xcode`）が 2 秒未満ごとに更新される
+- [x] 削除ジョブの実行中、`progress_tick` に基づくファイル／ディレクトリ名要約（例: `DerivedData/App を移動中 (3/12, 1.4 GiB)`）と、外部コマンド待機中も 1.0〜1.2 秒ごとの経過時間更新が 2 秒未満ごとに画面へ届く
+- [x] バッチ選択や重い対象の試算（`dry_run`）でも、非同期試算 API 経由で試算中の進捗ダイジェストが 2 秒未満ごとに表示される
+- [x] SSE 接続が途切れた場合は自動で 1.0 秒間隔ポーリングへ切り替わり、画面更新が 2 秒以上停止しない
 
 ### Rust 設計・並行性・エラー処理
-- [ ] `ProgressDigest` 型（`phase`, `current_target`, `completed`, `total`, `bytes_so_far`, `elapsed_secs`, `summary`, `recent_items`, `seq`）を単一の進捗表現として定義する
-- [ ] `DeepSuppressReporter` の代わりに `WebProgressReporter`（`ProgressReporter` トレイト実装）を新設し、既存の CLI/TUI 側レポータに影響を与えずに Web ジョブから進捗を収集する
-- [ ] `WebProgressReporter` は高頻度 `progress_tick` をスロットリング（例: 同一ターゲット・同一秒内の更新を最新値へ集約し、節目・一定件数・時間経過でダイジェスト発行）し、`MAX_EVENTS=32` 溢れによる無意味な連投を防ぐ
-- [ ] ジョブ実行およびスキャン実行中に 1.0〜1.2 秒ごとのハートビート機構を持ち、無音区間を物理的に 1.5 秒以下に抑える
-- [ ] `server.rs` の SSE ループ間隔を 200〜250ms に短縮し、送信ごとに必ず `writer.flush()` する。サーバー停止フラグ（`stop`）が立ったら 1 秒以内に全 SSE スレッドが終了する
-- [ ] 既存の `POST /api/jobs` の同期レスポンス契約（`202` + `{ job_id, preview }`）を維持し、既存テストを破壊しない
+- [x] `ProgressDigest` 型（`phase`, `current_target`, `completed`, `total`, `bytes_so_far`, `elapsed_secs`, `summary`, `recent_items`, `seq`）を単一の進捗表現として定義する
+- [x] `DeepSuppressReporter` の代わりに `WebProgressReporter`（`ProgressReporter` トレイト実装）を新設し、既存の CLI/TUI 側レポータに影響を与えずに Web ジョブから進捗を収集する
+- [x] `WebProgressReporter` は高頻度 `progress_tick` をスロットリング（例: 同一ターゲット・同一秒内の更新を最新値へ集約し、節目・一定件数・時間経過でダイジェスト発行）し、`MAX_EVENTS=32` 溢れによる無意味な連投を防ぐ
+- [x] ジョブ実行およびスキャン実行中に 1.0〜1.2 秒ごとのハートビート機構を持ち、無音区間を物理的に 1.5 秒以下に抑える
+- [x] `server.rs` の SSE ループ間隔を 200〜250ms に短縮し、送信ごとに必ず `writer.flush()` する。サーバー停止フラグ（`stop`）が立ったら 1 秒以内に全 SSE スレッドが終了する
+- [x] 既存の `POST /api/jobs` の同期レスポンス契約（`202` + `{ job_id, preview }`）を維持し、既存テストを破壊しない
 
 ### セキュリティ・プライバシー
-- [ ] `GET /api/views/scan/events` と新規進捗系エンドポイントはすべて `Host`・`X-Sasurahime-Token` 認証を通過すること（SSE 上限 `MAX_SSE_STREAMS` の扱いも統一）
-- [ ] ダイジェストの `summary` / `recent_items` にはファイルパス全体ではなく安全な表示名（例: `file_name` やターゲットラベル）を優先し、機微情報や認証トークンを含めない
-- [ ] 静的資産検査（`innerHTML`・外部 URL・禁止ストレージ不使用）がパスする
+- [x] `GET /api/views/scan/events` と新規進捗系エンドポイントはすべて `Host`・`X-Sasurahime-Token` 認証を通過すること（SSE 上限 `MAX_SSE_STREAMS` の扱いも統一）
+- [x] ダイジェストの `summary` / `recent_items` にはファイルパス全体ではなく安全な表示名（例: `file_name` やターゲットラベル）を優先し、機微情報や認証トークンを含めない
+- [x] 静的資産検査（`innerHTML`・外部 URL・禁止ストレージ不使用）がパスする
 
 ### アーキテクチャ・配布・ゲート
-- [ ] スキャン進捗対応の際も `scanner::detect_all` の既存契約（`is_available` 1 回パス・パニック隔離）を共有し、計測ロジックを二重実装しない
-- [ ] `cargo fmt --check`、`cargo clippy --tests -- -D warnings`、`cargo test` がパスする
+- [x] スキャン進捗対応の際も `scanner::detect_all` の既存契約（`is_available` 1 回パス・パニック隔離）を共有し、計測ロジックを二重実装しない
+- [x] `cargo fmt --check`、`cargo clippy --tests -- -D warnings`、`cargo test` がパスする
 
 ## テスト戦略（t_wada スタイル）
 
@@ -143,7 +143,7 @@ grep -rn "stream_events\|MAX_SSE_STREAMS\|MAX_EVENTS" src/web/
 
 ## Definition of Done
 
-- [ ] 全 BDD シナリオが自動テスト（E2E / 統合 / 単体 / 静的資産検査）として実装されパスする
-- [ ] `cargo fmt --check` と `cargo clippy --tests -- -D warnings` が警告ゼロで通る
-- [ ] `cargo test` が通る
-- [ ] PBI 完了後は `.plan/archived/` へ移し一覧を更新する
+- [x] 全 BDD シナリオが自動テスト（E2E / 統合 / 単体 / 静的資産検査）として実装されパスする
+- [x] `cargo fmt --check` と `cargo clippy --tests -- -D warnings` が警告ゼロで通る
+- [x] `cargo test` が通る
+- [x] PBI 完了後は `.plan/archived/` へ移し一覧を更新する

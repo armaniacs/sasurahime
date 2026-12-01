@@ -70,30 +70,30 @@ Feature: 迷わない単一導線と端末不要のセッション継続・終�
 ## 受け入れ基準
 
 ### 機能・UX
-- [ ] 初回ロード時に `stale == true` の場合、自動で完了監視を開始し「スキャン実行中」状態を表示して完了時に自動再描画する
-- [ ] 主導線を **①対象を選ぶ → ②試算を確認 → ③実行・結果** の 3 ステップウィザードバーとして常設し、ステップ切替時に該当領域へ自動フォーカス／スクロールする
-- [ ] 表下の重複していた単発「削除ジョブ」フォームを廃止し、チェックボックス選択または行内クイック試算から同一の ② 試算ステップへ統合する
-- [ ] `[再スキャン]` ボタンと状態フィルタ（`削除可能のみ` / `すべて` / キーワード検索）をテーブル上部に配置する
-- [ ] スキャン状態（`削除可能` / `クリーン` / `未導入` / `権限不足` / `サイズ非計測`）とリスク（`安全` / `中程度` / `要注意` / `手動確認`）がすべて日本語ラベル・色付きバッジで表示される
-- [ ] `denied_paths` が 1 件以上ある場合、スキャン画面上部に警告バナーと「診断タブで確認する」導線を表示する
-- [ ] 「ポリシー試算」を「設定・方針試算」タブへ統合し、設定変更前の試算と保存を 1 画面で完結させる
-- [ ] リロード時に `POST /api/auth/resume` で自動復帰でき、起動時の `#exchange` コード有効期限は 180 秒とする
-- [ ] ブラウザ上の「終了する」操作（確認ステップ付き）で `POST /api/server/shutdown` を呼び出し、`--frozen` 時でもサーバーを停止できる
+- [x] 初回ロード時に `stale == true` の場合、自動で完了監視を開始し「スキャン実行中」状態を表示して完了時に自動再描画する
+- [x] 主導線を **①対象を選ぶ → ②試算を確認 → ③実行・結果** の 3 ステップウィザードバーとして常設し、ステップ切替時に該当領域へ自動フォーカス／スクロールする
+- [x] 表下の重複していた単発「削除ジョブ」フォームを廃止し、チェックボックス選択または行内クイック試算から同一の ② 試算ステップへ統合する
+- [x] `[再スキャン]` ボタンと状態フィルタ（`削除可能のみ` / `すべて` / キーワード検索）をテーブル上部に配置する
+- [x] スキャン状態（`削除可能` / `クリーン` / `未導入` / `権限不足` / `サイズ非計測`）とリスク（`安全` / `中程度` / `要注意` / `手動確認`）がすべて日本語ラベル・色付きバッジで表示される
+- [x] `denied_paths` が 1 件以上ある場合、スキャン画面上部に警告バナーと「診断タブで確認する」導線を表示する
+- [x] 「ポリシー試算」を「設定・方針試算」タブへ統合し、設定変更前の試算と保存を 1 画面で完結させる
+- [x] リロード時に `POST /api/auth/resume` で自動復帰でき、起動時の `#exchange` コード有効期限は 180 秒とする
+- [x] ブラウザ上の「終了する」操作（確認ステップ付き）で `POST /api/server/shutdown` を呼び出し、`--frozen` 時でもサーバーを停止できる
 
 ### Rust 設計・並行性・エラー処理
-- [ ] `AppState` に `stop: Arc<AtomicBool>` と `resume_secret`（CSPRNG 32 バイト）を持たせ、`server::serve` の受付ループおよびワーカー・スキャンスレッドを安全に停止できる
-- [ ] `POST /api/auth/resume` は `http.rs` の値型で検証可能にし、`tiny_http` に依存しない単体テストで検証する
+- [x] `AppState` に `stop: Arc<AtomicBool>` と `resume_secret`（CSPRNG 32 バイト）を持たせ、`server::serve` の受付ループおよびワーカー・スキャンスレッドを安全に停止できる
+- [x] `POST /api/auth/resume` は `http.rs` の値型で検証可能にし、`tiny_http` に依存しない単体テストで検証する
 
 ### セキュリティ・プライバシー
-- [ ] `SessionToken` は引き続き `api.js` の閉じた変数のみに保持し、`localStorage` / `sessionStorage` / DOM 属性 / URL クエリ / エクスポート HTML に一切出さない
-- [ ] 復帰用クッキーは `HttpOnly; SameSite=Strict; Path=/api/auth/resume` 属性を付与し、トークン値そのものではなく独立した `resume_secret` の固定時間比較で照合する
-- [ ] `POST /api/auth/resume` および `POST /api/server/shutdown` は `Host`・`Origin` 検証に加え、`resume` ではカスタムヘッダ `X-Sasurahime-Intent: resume` を必須とする
-- [ ] `innerHTML` / `outerHTML` / `insertAdjacentHTML` / 外部 URL 禁止の静的資産検査が緑のまま通る
+- [x] `SessionToken` は引き続き `api.js` の閉じた変数のみに保持し、`localStorage` / `sessionStorage` / DOM 属性 / URL クエリ / エクスポート HTML に一切出さない
+- [x] 復帰用クッキーは `HttpOnly; SameSite=Strict; Path=/api/auth/resume` 属性を付与し、トークン値そのものではなく独立した `resume_secret` の固定時間比較で照合する
+- [x] `POST /api/auth/resume` および `POST /api/server/shutdown` は `Host`・`Origin` 検証に加え、`resume` ではカスタムヘッダ `X-Sasurahime-Intent: resume` を必須とする
+- [x] `innerHTML` / `outerHTML` / `insertAdjacentHTML` / 外部 URL 禁止の静的資産検査が緑のまま通る
 
 ### アーキテクチャ・配布・ゲート
-- [ ] 新規クレート追加なし（`tiny_http` / `getrandom` / `ctrlc` のまま）
-- [ ] 新規 JS/CSS ファイルを追加する場合は `src/web/assets.rs` の `ASSET_TABLE` と `embedded_body` に登録し、`cargo package --list` に含まれる
-- [ ] `cargo fmt --check`、`cargo clippy --tests -- -D warnings`、`cargo test` がすべてパスする
+- [x] 新規クレート追加なし（`tiny_http` / `getrandom` / `ctrlc` のまま）
+- [x] 新規 JS/CSS ファイルを追加する場合は `src/web/assets.rs` の `ASSET_TABLE` と `embedded_body` に登録し、`cargo package --list` に含まれる
+- [x] `cargo fmt --check`、`cargo clippy --tests -- -D warnings`、`cargo test` がすべてパスする
 
 ## テスト戦略（t_wada スタイル）
 
@@ -167,7 +167,7 @@ grep -rn "stop\|ctrlc\|recv_timeout" src/web/server.rs src/main.rs
 
 ## Definition of Done
 
-- [ ] 全 BDD シナリオが自動テスト（E2E / 統合 / 単体 / 静的資産検査）として実装されパスする
-- [ ] `cargo fmt --check` と `cargo clippy --tests -- -D warnings` が警告ゼロで通る
-- [ ] `cargo test` および `cargo package --list` のアセット同梱確認が通る
-- [ ] PBI 完了後は `.plan/archived/` へ移し一覧を更新する
+- [x] 全 BDD シナリオが自動テスト（E2E / 統合 / 単体 / 静的資産検査）として実装されパスする
+- [x] `cargo fmt --check` と `cargo clippy --tests -- -D warnings` が警告ゼロで通る
+- [x] `cargo test` および `cargo package --list` のアセット同梱確認が通る
+- [x] PBI 完了後は `.plan/archived/` へ移し一覧を更新する

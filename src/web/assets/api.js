@@ -60,6 +60,11 @@ export async function shutdown() {
   return req("POST", "/api/server/shutdown");
 }
 
+// Session info: which browser family is currently serving this UI.
+export async function fetchSession() {
+  return req("GET", "/api/session");
+}
+
 // Authed JSON request. Throws an Error with code/status on non-2xx.
 export async function req(method, path, body) {
   const headers = { Accept: "application/json" };

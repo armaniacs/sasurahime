@@ -414,4 +414,21 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn assets_include_serving_browser_badge_and_skip_strings() {
+        let api_js = embedded_body("/api.js").expect("/api.js");
+        assert!(api_js.contains("/api/session"));
+
+        let i18n_js = embedded_body("/i18n.js").expect("/i18n.js");
+        assert!(i18n_js.contains("servingBrowserSkip"));
+        assert!(i18n_js.contains("servingBadgePrefix"));
+
+        let flow_js = embedded_body("/flow.js").expect("/flow.js");
+        assert!(flow_js.contains("isServingFamilyAppName"));
+        assert!(flow_js.contains("isServingFamilyPath"));
+
+        let index_html = embedded_body("/index.html").expect("/index.html");
+        assert!(index_html.contains("serving-browser-badge"));
+    }
 }

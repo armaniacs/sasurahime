@@ -274,6 +274,44 @@ pub fn hint_owned_paths() -> Vec<(BaseDir, &'static str)> {
 /// Render tag for a cleaner candidate that the hint cleaner also claims.
 pub const MANAGED_BY_HINTS_TAG: &str = "  [managed by hints]";
 
+/// Browser families whose cache paths sasurahime knows how to clean.
+///
+/// Single source of truth for "which cache paths / app display names belong
+/// to which browser" (see the web serving-browser skip). Cleaning these
+/// entries may quit or disrupt the running browser, so the Web UI refuses
+/// them for the browser that is currently serving the page.
+/// Add a new browser by adding rows here, and mirror the change in the web
+/// assets' flow.js family maps (FAMILY_BY_APP_NAME / FAMILY_BY_PATH_SUFFIX).
+pub(crate) const BROWSER_FAMILY_PATH_SUFFIXES: &[(&str, &[&str])] = &[
+    ("brave", &["BraveSoftware"]),
+    ("chrome", &["Google/Chrome"]),
+    ("edge", &["Microsoft Edge"]),
+];
+
+/// Browser family per hint display name (must stay in sync with the
+/// path table above).
+pub(crate) const BROWSER_FAMILY_DISPLAY_NAMES: &[(&str, &[&str])] = &[
+    ("brave", &["Brave Browser"]),
+    ("chrome", &["Google Chrome"]),
+    ("edge", &["Microsoft Edge"]),
+];
+
+/// Returns the browser family a cache path belongs to, if any.
+pub(crate) fn browser_family_for_path(path: &str) -> Option<&'static str> {
+    BROWSER_FAMILY_PATH_SUFFIXES
+        .iter()
+        .find(|(_, suffixes)| suffixes.iter().any(|suffix| path.contains(suffix)))
+        .map(|(family, _)| *family)
+}
+
+/// Returns the browser family a hint display name belongs to, if any.
+pub(crate) fn browser_family_for_hint_name(name: &str) -> Option<&'static str> {
+    BROWSER_FAMILY_DISPLAY_NAMES
+        .iter()
+        .find(|(_, names)| names.contains(&name))
+        .map(|(family, _)| *family)
+}
+
 // ─── tests ───────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -327,5 +365,37 @@ mod tests {
     #[test]
     fn managed_by_hints_tag_wording() {
         assert_eq!(MANAGED_BY_HINTS_TAG, "  [managed by hints]");
+    }
+}
+
+#[cfg(test)]
+mod family_tests {
+    use super::*;
+
+    #[test]
+    fn browser_family_maps_known_display_names() {
+        assert_eq!(browser_family_for_hint_name("Brave Browser"), Some("brave"));
+        assert_eq!(
+            browser_family_for_hint_name("Google Chrome"),
+            Some("chrome")
+        );
+        assert_eq!(browser_family_for_hint_name("Microsoft Edge"), Some("edge"));
+        assert_eq!(browser_family_for_hint_name("Homebrew"), None);
+        assert_eq!(browser_family_for_hint_name(""), None);
+    }
+
+    #[test]
+    fn browser_family_maps_cache_path_suffixes() {
+        assert_eq!(
+            browser_family_for_path("~/Library/Caches/BraveSoftware"),
+            Some("brave")
+        );
+        assert_eq!(
+            browser_family_for_path("Google/Chrome/Default/Cache_Data"),
+            Some("chrome")
+        );
+        assert_eq!(browser_family_for_path("Microsoft Edge"), Some("edge"));
+        assert_eq!(browser_family_for_path("Caches/com.apple.Safari"), None);
+        assert_eq!(browser_family_for_path("Google Chrome Canary"), None);
     }
 }
