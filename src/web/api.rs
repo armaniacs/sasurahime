@@ -3283,7 +3283,7 @@ mod tests {
         let mut req = req;
         req.body = br#"{"target":"hints","items":["Diagnostic Reports"],"dry_run":true}"#.to_vec();
         let resp = handle_api(&req, &state, 0);
-        assert_ne!(resp.status, 409);
+        assert!((200..300).contains(&resp.status));
     }
 
     #[test]
