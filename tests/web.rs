@@ -1676,6 +1676,138 @@ fn e2e_interactive_item_selection_endpoint_allowlist_and_subset_clean() {
 }
 
 #[test]
+fn e2e_ai_agents_items_defaults_and_selected_session_clean() {
+    // PBI 2026-12-02-01 Task 2: the Web UI route is one of the two
+    // explicit-selection deletion paths of the ai-agents cleaner (a
+    // non-TTY CLI clean deletes nothing). Both candidate families must
+    // surface through GET /api/targets/:name/items with the defaults
+    // contract (cache pre-selected, sessions never), and a job that
+    // selects one session must delete that unit — the jsonl AND its
+    // sibling `<uuid>/` directory — leaving everything else intact.
+    let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
+    let tmp = setup_home();
+    let enc = "-Users-yaar-Documents-proj-a";
+    let s1 = "11111111-2222-3333-4444-555555555555";
+    let s2 = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    let claude = tmp.path().join(".claude");
+    let proj = claude.join("projects").join(enc);
+    std::fs::create_dir_all(proj.join(s1)).expect("s1 sibling dir");
+    std::fs::write(proj.join(format!("{s1}.jsonl")), vec![0u8; 4096]).expect("s1 jsonl");
+    std::fs::write(proj.join(s1).join("sub.json"), b"x").expect("s1 sibling file");
+    std::fs::write(proj.join(format!("{s2}.jsonl")), vec![0u8; 4096]).expect("s2 jsonl");
+    let snapshots = claude.join("shell-snapshots");
+    std::fs::create_dir_all(&snapshots).expect("snapshots dir");
+    std::fs::write(snapshots.join("old.sh"), vec![0u8; 4096]).expect("old.sh");
+    std::fs::write(claude.join("settings.json"), b"{}").expect("settings.json");
+    let old = SystemTime::now() - Duration::from_secs(40 * 86_400);
+    for path in [
+        proj.join(format!("{s1}.jsonl")),
+        proj.join(format!("{s2}.jsonl")),
+        snapshots.join("old.sh"),
+    ] {
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .expect("open fixture")
+            .set_modified(old)
+            .expect("age fixture");
+    }
+
+    let mut server = spawn(&[], tmp);
+    let token = exchange(&server);
+
+    // GET items: both families with the defaults contract, and nothing
+    // outside the allowlist.
+    let (st, _, body) = get(server.port, "/api/targets/ai-agents/items", Some(&token));
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+    let v = json_body(&body);
+    assert_eq!(v["supports_items"], true);
+    let items = v["items"].as_array().expect("items array");
+    let s1_id = format!("projects/{enc}/{s1}");
+    let s1_item = items
+        .iter()
+        .find(|i| i["id"] == s1_id)
+        .expect("the s1 session item");
+    assert_eq!(
+        s1_item["default_selected"], false,
+        "sessions must never be pre-selected"
+    );
+    assert!(
+        s1_item["size_bytes"].as_u64().unwrap_or(0) > 0,
+        "the session item size must include the jsonl: {s1_item}"
+    );
+    let s2_item = items
+        .iter()
+        .find(|i| i["id"] == format!("projects/{enc}/{s2}"))
+        .expect("the s2 session item");
+    assert_eq!(s2_item["default_selected"], false);
+    let snap_item = items
+        .iter()
+        .find(|i| i["id"] == "shell-snapshots/old.sh")
+        .expect("the aged snapshot item");
+    assert_eq!(
+        snap_item["default_selected"], true,
+        "cache candidates are pre-selected"
+    );
+    assert!(
+        !items
+            .iter()
+            .any(|i| i["id"].as_str().is_some_and(|id| id.contains("settings"))),
+        "a file outside the allowlist must never become an item: {items:?}"
+    );
+
+    // Select only s1, confirm, and wait for the job to finish.
+    let (create_st, _, create_body) = post_json(
+        server.port,
+        "/api/jobs",
+        Some(&token),
+        format!(r#"{{"target":"ai-agents","items":["{s1_id}"],"dry_run":true}}"#).as_bytes(),
+    );
+    assert_eq!(create_st, 202, "{}", String::from_utf8_lossy(&create_body));
+    let job_id = json_body(&create_body)["job_id"].as_u64().expect("job_id");
+    let (confirm_st, _, confirm_body) = post_json(
+        server.port,
+        &format!("/api/jobs/{job_id}/confirm"),
+        Some(&token),
+        &[],
+    );
+    assert_eq!(
+        confirm_st,
+        202,
+        "{}",
+        String::from_utf8_lossy(&confirm_body)
+    );
+    poll_until(Duration::from_secs(60), Duration::from_millis(200), || {
+        let (s, _, b) = get(server.port, &format!("/api/jobs/{job_id}"), Some(&token));
+        s == 200 && json_body(&b)["job"]["state"] == "done"
+    });
+
+    assert!(
+        !proj.join(format!("{s1}.jsonl")).exists(),
+        "the selected session jsonl must be deleted"
+    );
+    assert!(
+        !proj.join(s1).exists(),
+        "the sibling dir must be deleted with the selected session"
+    );
+    assert!(
+        proj.join(format!("{s2}.jsonl")).exists(),
+        "the unselected session must survive"
+    );
+    assert!(
+        snapshots.join("old.sh").exists(),
+        "the unselected cache must survive"
+    );
+    assert!(
+        claude.join("settings.json").exists(),
+        "the allowlisted-out file must survive"
+    );
+
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
 fn e2e_apfs_thin_urgency4_confirmation_gate_and_sudo_commands() {
     use std::os::unix::fs::PermissionsExt as _;
 

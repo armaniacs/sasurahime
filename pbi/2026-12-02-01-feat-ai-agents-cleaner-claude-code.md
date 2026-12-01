@@ -57,12 +57,12 @@ Scenario: ~/.claude が存在しない
 
 ## 受け入れ基準
 
-- [ ] `sasurahime scan` / `clean` / Web UI に `ai-agents` ターゲットが現れる(既存のターゲット表示パイプラインに乗る)
-- [ ] セッション記録(`projects/**/*.jsonl` 等)は**対話選択のみ**・既定未選択・`--yes` では実行されない
-- [ ] キャッシュ系(shell-snapshots / statsig / debug 相当)は年齢ベース(既定 30 日、`[ai_agents] keep_days` で上書き可)で自動候補
-- [ ] 許可リスト外のパスは候補に上がらず、絶対に削除されない(`~/.claude.json`、`settings*.json`、認証・資格情報、todos、ide、plugins 等を含む)
-- [ ] 削除は既定でゴミ箱移動(`--permanent` で完全削除)。既存 trash 機構・uchg 対応ヘルパーを使う
-- [ ] シンボリックリンクは拒否する(app-support と同じ fail-closed)
+- [x] `sasurahime scan` / `clean` / Web UI に `ai-agents` ターゲットが現れる(既存のターゲット表示パイプラインに乗る)
+- [x] セッション記録(`projects/**/*.jsonl` 等)は**対話選択のみ**・既定未選択・`--yes` では実行されない
+- [x] キャッシュ系(shell-snapshots / statsig / debug 相当)は年齢ベース(既定 30 日、`[ai_agents] keep_days` で上書き可)で自動候補
+- [x] 許可リスト外のパスは候補に上がらず、絶対に削除されない(`~/.claude.json`、`settings*.json`、認証・資格情報、todos、ide、plugins 等を含む)
+- [x] 削除は既定でゴミ箱移動(`--permanent` で完全削除)。既存 trash 機構・uchg 対応ヘルパーを使う
+- [x] シンボリックリンクは拒否する(app-support と同じ fail-closed)
 - [ ] `cargo clippy --tests -- -D warnings` / `cargo fmt --check` / `cargo test` / `cargo build` が全緑
 - [ ] `docs/_includes/supported-en.md` と `supported-ja.md` に新セクションを追加し、ターゲット総数(表記上の「55」)を更新
 
