@@ -42,7 +42,7 @@ Scenario: キャッシュ系は年齢条件を満たすものだけ自動で候�
   Given ~/.claude/shell-snapshots に 40 日前の "old.sh" と 3 日前の "new.sh" がある
   When ユーザーが ai-agents のクリーン対話を開く
   Then old.sh は既定で選択された候補として現れる
-  And new.sh は候補に現れない (既定 keep_days = 30、境界は厳密な > 比较)
+  And new.sh は候補に現れない (既定 keep_days = 30、境界は厳密な > 比較)
 
 Scenario: --yes (無人実行) では決して動かない
   Given 削除条件を満たす残骸が存在する
@@ -59,12 +59,12 @@ Scenario: ~/.claude が存在しない
 
 - [x] `sasurahime scan` / `clean` / Web UI に `ai-agents` ターゲットが現れる(既存のターゲット表示パイプラインに乗る)
 - [x] セッション記録(`projects/**/*.jsonl` 等)は**対話選択のみ**・既定未選択・`--yes` では実行されない
-- [x] キャッシュ系(shell-snapshots / statsig / debug 相当)は年齢ベース(既定 30 日、`[ai_agents] keep_days` で上書き可)で自動候補
+- [x] キャッシュ系(`shell-snapshots/`、`backups/`、`cache/`、`paste-cache/`、`telemetry/`)は年齢ベース(既定 30 日、`[cleaner.ai-agents] older_than_days` で上書き可)で自動候補。`debug/`・`statsig/` は許可リスト外のため候補にならない
 - [x] 許可リスト外のパスは候補に上がらず、絶対に削除されない(`~/.claude.json`、`settings*.json`、認証・資格情報、todos、ide、plugins 等を含む)
 - [x] 削除は既定でゴミ箱移動(`--permanent` で完全削除)。既存 trash 機構・uchg 対応ヘルパーを使う
 - [x] シンボリックリンクは拒否する(app-support と同じ fail-closed)
-- [ ] `cargo clippy --tests -- -D warnings` / `cargo fmt --check` / `cargo test` / `cargo build` が全緑
-- [ ] `docs/_includes/supported-en.md` と `supported-ja.md` に新セクションを追加し、ターゲット総数(表記上の「55」)を更新
+- [x] `cargo clippy --tests -- -D warnings` / `cargo fmt --check` / `cargo test` / `cargo build` が全緑
+- [x] `docs/_includes/supported-en.md` と `supported-ja.md` に新セクションを追加し、ターゲット総数(表記上の「55」)を更新
 
 ## テスト戦略(t_wadaスタイル)
 
