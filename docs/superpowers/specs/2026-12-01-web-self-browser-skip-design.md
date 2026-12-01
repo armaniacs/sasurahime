@@ -10,7 +10,7 @@
 - 該当エントリは KNOWN_ENTRIES に実行中終了付きで登録済み: Brave (`src/hint/apps.rs:68`、`path_suffixes: ["BraveSoftware"]`、quit/relaunch とも "Brave Browser")、Edge (`src/hint/apps.rs:13`)、Chrome (`src/hint/apps.rs:183`)。Safari と Firefox のエントリは存在しない。
 - Web スタックはヘッダ参照の素地のみを持ち (`RawRequest.headers`、`src/web/http.rs:29` の `matching_values`)。User-Agent や Sec-CH-UA の解釈は未実装。
 - **Brave の User-Agent は Chrome と同一** (プライバシー方針で Brave トークンを送らない)。Brave/Chrome の区別には `Sec-CH-UA` の "Brave" ブランドが必要。Edge は UA の `Edg/` トークン、Safari は `Safari/` かつ `Chrome/` なし、Firefox は `Firefox/` で判別できる。
-- Web ジョブの選択形状は 3 種: ① `sub` 付き (hints のアプリ指定。UI からのバッチは常に `items.push({ target: "hints", sub: app })` のアプリ別ジョブ、`src/web/assets/views.js:2018`)、② `items` 付き (library-caches 等の個別アイテム選択)、③ 裸ターゲット (クリーナ全体。UI は送らないが API は受理する)。
+- Web ジョブの選択形状は 3 種: ① `sub` 付き (hints のアプリ指定。UI からのバッチは常に `items.push({ target: "hints", sub: app })` のアプリ別ジョブ、`src/web/assets/views.js:2042`)、② `items` 付き (library-caches 等の個別アイテム選択)、③ 裸ターゲット (クリーナ全体。UI も送る: `createSelectionPreviews` はアイテム未展開の行に対して裸 `{ target: name }` をバッチに積む、`src/web/assets/views.js:2038`)。
 - 既存の確認ゲート (`resolve_confirmations` / `confirmed_warnings`) は「実行中アプリを終了する」警告を持つが、「その警告対象＝今ページを表示しているブラウザ」という概念がない。
 
 ## 設計
@@ -36,8 +36,8 @@
 - 強制は `handle_jobs_create` / `handle_jobs_preview` / バッチ作成ハンドラのターゲット組み立て段階で、リクエスト自身のヘッダから判定したファミリーに対して行う:
   - 形状 ① (sub): `sub` の display_name のファミリーが一致 → 409 `serving_browser`。
   - 形状 ② (items): item ID をパスへ解決し `browser_family_for_path` が一致 → 409 `serving_browser`。
-  - 形状 ③ (裸ターゲット): そのターゲットの実行セットに接続中ファミリーのエントリが 1 件でも含まれる → 409 `serving_browser`。UI はこの形状を送らないため、直接 API 呼び出しと UI 状態の取りこぼしに対するバックストップ。
-- ヒット時は既存の `conflict()` ヘルパーで 409 `serving_browser` を返す (エラーボディは `frozen_mode` 等と同じ `{ "error": code }` 契約。表示文言は UI 側がコードから i18n で生成する:「このページを表示しているブラウザのため削除できません」)。バッチは 1 件でもヒットすれば全体を 409 にする (要求を黙って書き換えるより、拒否して説明する方が誤解がない)。
+  - 形状 ③ (裸ターゲット): 接続中ファミリーがそのターゲットの実行セットに入るかを、状態を持たない浅い近似で判定する → 409 `serving_browser`。ファミリーを実行セットありとみなすのは、(a) ファミリーの表がそのターゲットの項目宇宙にエントリを持つこと (hints は KNOWN_ENTRIES の表示名対応 `browser_family_for_hint_name`、library-caches と app-support は `BROWSER_FAMILY_PATH_SUFFIXES`) かつ (b) ファミリーのキャッシュルート (接尾辞の先頭パス要素。`Google/Chrome` なら `Google`) がそのターゲットの基底ディレクトリ下に存在すること (`Path::try_exists` のみ。ファミリー数回の stat で、`selectable_items` の走査もサイズ計算も行わない)。ルートが存在しても実キャッシュが閾値未満の場合は拒否される。つまりこの近似は真の実行セットより広い (保守側: 誤って成立させるより拒否側に倒す)。表にエントリのないファミリー (Safari / Firefox) は実行セットに入り得ず、409 にならない。UI もこの形状を送る (ドロワー未展開のキャリア行で `createSelectionPreviews` が裸 `{ target: name }` を送る) ため、この判定は UI からの通常操作に直結する。手動 API 呼び出しと古い画面状態に対するバックストップでもある。
+- ヒット時は既存の `conflict()` ヘルパーで 409 `serving_browser` を返す (エラーボディは `src/web/http.rs` の `error_response` が全エラーで共通のネスト契約 `{"error":{"code":"serving_browser","message":"serving_browser"}}`。http.rs のテストがこの形状を pin する。表示文言は UI 側がコードから i18n で生成する:「このページを表示しているブラウザのため削除できません」)。バッチは 1 件でもヒットすれば全体を 409 にする (要求を黙って書き換えるより、拒否して説明する方が誤解がない)。
 - 接続中ファミリーのエントリは confirmations_required の「実行中アプリを終了します」警告にそもそも到達しない (ジョブが組み立てられないため)。
 
 ### 4. UI
@@ -58,7 +58,7 @@
 
 - 判定不能 (Unknown) はエラーにしない。現行どおりスキップなしで通す。
 - ヘッダの多重度・引用形式の揺れは `matching_values` 流の寛容なパースで吸収し、解釈失敗は Unknown へ落とす。
-- 409 `serving_browser` は既存の `conflict()` ヘルパーで返し、エラー契約 (`error` キー + 補足フィールド) は `already_running` / `frozen_mode` の形式に合わせる。
+- 409 `serving_browser` は既存の `conflict()` ヘルパーで返す。エラーボディは `error_response` のネスト契約 `{"error":{"code":...,"message":...}}` に従い、`already_running` / `frozen_mode` と同型。
 
 ### 変更しないもの
 
