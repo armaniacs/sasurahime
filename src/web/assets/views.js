@@ -1348,8 +1348,11 @@ function renderTargetItemsDrawer(targetName) {
     recBtn.setAttribute("type", "button");
     recBtn.disabled = frozenMode || previewBusy || batchRunning;
     recBtn.addEventListener("click", () => {
+      const disabledIds = new Set(itemCheckboxes.filter((e) => e.cb.disabled).map((e) => e.id));
       const next = new Set(
-        items.filter((item) => Boolean(item.default_selected)).map((item) => item.id)
+        items
+          .filter((it) => Boolean(it.default_selected) && !disabledIds.has(it.id))
+          .map((it) => it.id)
       );
       for (const entry of itemCheckboxes) {
         entry.cb.checked = next.has(entry.id);

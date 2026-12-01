@@ -463,5 +463,6 @@ mod tests {
         assert!(views_js.contains(r#"err.code === "serving_browser""#));
         assert!(views_js.contains("T.servingBrowserDenied"));
         assert!(views_js.contains("if (entry.cb.disabled)"));
+        assert!(views_js.contains("disabledIds.has(it.id)"));
     }
 }
