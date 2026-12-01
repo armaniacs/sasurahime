@@ -280,7 +280,8 @@ pub const MANAGED_BY_HINTS_TAG: &str = "  [managed by hints]";
 /// to which browser" (see the web serving-browser skip). Cleaning these
 /// entries may quit or disrupt the running browser, so the Web UI refuses
 /// them for the browser that is currently serving the page.
-/// Add a new browser by adding rows here — nowhere else.
+/// Add a new browser by adding rows here, and mirror the change in the web
+/// assets' flow.js family maps (FAMILY_BY_APP_NAME / FAMILY_BY_PATH_SUFFIX).
 pub(crate) const BROWSER_FAMILY_PATH_SUFFIXES: &[(&str, &[&str])] = &[
     ("brave", &["BraveSoftware"]),
     ("chrome", &["Google/Chrome"]),

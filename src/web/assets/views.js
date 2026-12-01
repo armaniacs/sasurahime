@@ -1366,7 +1366,7 @@ function renderTargetItemsDrawer(targetName) {
 
   const selectedSet = selectionState.targetItems.get(targetName) || new Set();
   const subRows = items.map((item) => {
-    const selfBrowser = isServingFamilyPath(item.id);
+    const selfBrowser = isServingFamilyPath(item.id) || isServingFamilyAppName(item.id);
     const cbTd = document.createElement("td");
     const cb = document.createElement("input");
     cb.setAttribute("type", "checkbox");

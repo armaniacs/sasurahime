@@ -2015,9 +2015,10 @@ fn serving_family_hits(
         return browser_family_for_hint_name(sub) == Some(family);
     }
     if let Some(items) = items {
-        return items
-            .iter()
-            .any(|id| browser_family_for_path(id) == Some(family));
+        return items.iter().any(|id| {
+            browser_family_for_path(id) == Some(family)
+                || browser_family_for_hint_name(id) == Some(family)
+        });
     }
     // Bare whole-cleaner job: refuse the known carriers outright. The Web UI
     // never sends this shape; this is the API backstop (conservative by
@@ -3228,6 +3229,59 @@ mod tests {
             8471,
             &token,
         );
+        let resp = handle_api(&req, &state, 0);
+        assert_ne!(resp.status, 409);
+    }
+
+    #[test]
+    fn jobs_reject_the_serving_browsers_hint_items() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        // 形状②の items ID は hints の selectable_items 由来の display_name 形:
+        // ガードが items をパス形状としてしか見ないと "Brave Browser" が
+        // 素通りする。検証を通すには実ファイルが閾値を超えて列挙される
+        // 必要があるため、tests/web.rs と同じ 65 MB シードで temp HOME を
+        // 用意する (tests/hints.rs の 80 MB 先例と同型)。
+        let caches = tmp.path().join("Library/Caches");
+        std::fs::create_dir_all(caches.join("BraveSoftware")).unwrap();
+        std::fs::write(
+            caches.join("BraveSoftware/data.bin"),
+            vec![0u8; 65 * 1024 * 1024],
+        )
+        .unwrap();
+        std::fs::create_dir_all(tmp.path().join("Library/Logs/DiagnosticReports")).unwrap();
+        std::fs::write(
+            tmp.path().join("Library/Logs/DiagnosticReports/data.bin"),
+            vec![0u8; 2 * 1024 * 1024],
+        )
+        .unwrap();
+
+        let mut deps = test_deps_in(&tmp);
+        deps.target_list = vec![("hints".to_string(), "Known app hints".to_string())];
+        deps.clean_by_name =
+            Arc::new(|_, _, _, _| Ok(crate::cleaner::CleanResult::freed("hints", 0, false)));
+        let home = tmp.path().to_path_buf();
+        deps.list_cleaners = Arc::new(move || {
+            vec![Box::new(crate::hint::KnownAppHintsCleaner::new(
+                &home,
+                Box::new(crate::test_helpers::MockRunner::new()),
+            )) as Box<dyn crate::cleaner::Cleaner>]
+        });
+        let state = test_state_with_deps(deps);
+        let token = state.token.hex();
+        let brave = [("Sec-CH-UA", "\"Brave\";v=\"1.83\"")];
+
+        // display_name 形 ID の items は serving browser 自身の行に届く
+        let req = request_with_headers(HttpMethod::Post, "/api/jobs", 8471, &token, &brave);
+        let mut req = req;
+        req.body = br#"{"target":"hints","items":["Brave Browser"],"dry_run":true}"#.to_vec();
+        let resp = handle_api(&req, &state, 0);
+        assert_eq!(resp.status, 409);
+        assert!(String::from_utf8_lossy(&resp.body).contains("serving_browser"));
+
+        // ブラウザでない表示名 (同じ setup で列挙される行) は通る
+        let req = request_with_headers(HttpMethod::Post, "/api/jobs", 8471, &token, &brave);
+        let mut req = req;
+        req.body = br#"{"target":"hints","items":["Diagnostic Reports"],"dry_run":true}"#.to_vec();
         let resp = handle_api(&req, &state, 0);
         assert_ne!(resp.status, 409);
     }
