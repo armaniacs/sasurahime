@@ -1863,7 +1863,13 @@ fn handle_jobs_create(req: &RawRequest, state: &AppState) -> RawResponse {
             return resp;
         }
     }
-    if let Err(resp) = ensure_not_serving_browser(req, &target, sub.as_deref(), items.as_deref()) {
+    if let Err(resp) = ensure_not_serving_browser(
+        req,
+        &target,
+        sub.as_deref(),
+        items.as_deref(),
+        &state.deps.home,
+    ) {
         return resp;
     }
     match req_bool(&value, "dry_run") {
@@ -2005,6 +2011,7 @@ fn serving_family_hits(
     target: &str,
     sub: Option<&str>,
     items: Option<&[String]>,
+    home: &Path,
 ) -> bool {
     use crate::hint::apps::{browser_family_for_hint_name, browser_family_for_path};
     let family = family.as_str();
@@ -2020,11 +2027,46 @@ fn serving_family_hits(
                 || browser_family_for_hint_name(id) == Some(family)
         });
     }
-    // Bare whole-cleaner job: refuse the known carriers outright. The Web UI
-    // never sends this shape; this is the API backstop (conservative by
-    // design — a whole-clean of these targets would touch the serving
-    // browser's caches).
-    BROWSER_FAMILY_CARRIER_TARGETS.contains(&target)
+    if !BROWSER_FAMILY_CARRIER_TARGETS.contains(&target) {
+        return false;
+    }
+    // Bare whole-cleaner job: approximate the run set statelessly. The
+    // family counts as present iff its tables still claim an entry in the
+    // target's item universe AND one of its cache roots exists on disk --
+    // a handful of stat calls, never a selectable_items walk and no size
+    // computation, so a root that only holds below-threshold debris still
+    // refuses the job. The approximation is therefore wider than the true
+    // run set (conservative: a false refusal beats touching the serving
+    // browser's caches). Families without table entries (Safari, Firefox)
+    // and unreadable paths fail open.
+    bare_run_set_contains(family, target, home)
+}
+
+/// The bare-target run set approximation: where the family's cache roots
+/// live for `target` and whether any of them exists. Roots come from the
+/// existing tables, resolved against the same home the cleaners use:
+/// hints maps the family over the KNOWN_ENTRIES display names (each entry
+/// keeps its own base dir), library-caches / app-support take the path
+/// suffix table's vendor root under the target's base dir.
+fn bare_run_set_contains(family: &str, target: &str, home: &Path) -> bool {
+    use crate::hint::apps::{browser_family_cache_root, browser_family_hint_roots};
+    use crate::hint::BaseDir;
+    let roots = match target {
+        "hints" => browser_family_hint_roots(family),
+        "library-caches" => browser_family_cache_root(family)
+            .map(|root| vec![(BaseDir::Caches, root)])
+            .unwrap_or_default(),
+        "app-support" => browser_family_cache_root(family)
+            .map(|root| vec![(BaseDir::AppSupport, root)])
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    roots.iter().any(|(base, root)| {
+        crate::hint::base_path(home, *base)
+            .join(root)
+            .try_exists()
+            .unwrap_or(false)
+    })
 }
 
 fn ensure_not_serving_browser(
@@ -2032,9 +2074,10 @@ fn ensure_not_serving_browser(
     target: &str,
     sub: Option<&str>,
     items: Option<&[String]>,
+    home: &Path,
 ) -> Result<(), RawResponse> {
     let family = crate::web::browser::classify_browser(&req.headers);
-    if serving_family_hits(family, target, sub, items) {
+    if serving_family_hits(family, target, sub, items, home) {
         return Err(conflict("serving_browser"));
     }
     Ok(())
@@ -2100,7 +2143,13 @@ fn handle_jobs_preview(req: &RawRequest, state: &AppState) -> RawResponse {
             return resp;
         }
     }
-    if let Err(resp) = ensure_not_serving_browser(req, &target, sub.as_deref(), items.as_deref()) {
+    if let Err(resp) = ensure_not_serving_browser(
+        req,
+        &target,
+        sub.as_deref(),
+        items.as_deref(),
+        &state.deps.home,
+    ) {
         return resp;
     }
     let confirmations =
@@ -2290,6 +2339,7 @@ fn handle_batches_create(req: &RawRequest, state: &AppState) -> RawResponse {
             &item.target,
             item.sub.as_deref(),
             item.items.as_deref(),
+            &state.deps.home,
         ) {
             return resp;
         }
@@ -3208,12 +3258,8 @@ mod tests {
         assert_eq!(resp.status, 409);
         assert!(String::from_utf8_lossy(&resp.body).contains("serving_browser"));
 
-        // 形状③: 裸ターゲット (UI は送らないが API は受理する)
-        let req = request_with_headers(HttpMethod::Post, "/api/jobs", 8471, &token, &brave);
-        let mut req = req;
-        req.body = br#"{"target":"hints","dry_run":true}"#.to_vec();
-        let resp = handle_api(&req, &state, 0);
-        assert_eq!(resp.status, 409);
+        // 形状③ (裸ターゲット) は実 run set 近似に移った:
+        // bare_jobs_* の 2 テストが 409 / 成立の両側を pin する。
 
         // 接続中でないファミリーは通る
         let req = request_with_headers(HttpMethod::Post, "/api/jobs", 8471, &token, &brave);
@@ -3284,6 +3330,133 @@ mod tests {
         req.body = br#"{"target":"hints","items":["Diagnostic Reports"],"dry_run":true}"#.to_vec();
         let resp = handle_api(&req, &state, 0);
         assert!((200..300).contains(&resp.status));
+    }
+
+    fn bare_target_deps_in(dir: &tempfile::TempDir) -> WebDeps {
+        // 裸ターゲットの 3 キャリアを検証可能にする target_list。
+        let mut deps = test_deps_in(dir);
+        deps.target_list = vec![
+            ("hints".to_string(), "Known app hints".to_string()),
+            ("library-caches".to_string(), "App caches".to_string()),
+            ("app-support".to_string(), "App support".to_string()),
+        ];
+        deps.clean_by_name =
+            Arc::new(|_, _, _, _| Ok(crate::cleaner::CleanResult::freed("hints", 0, false)));
+        deps
+    }
+
+    #[test]
+    fn bare_jobs_pass_when_the_serving_family_has_no_cache_root() {
+        // PBI 02: 裸ターゲットはキャリア一括拒否ではなく実 run set の近似
+        // で判定する。表にエントリのない Safari や、キャッシュルートが存在
+        // しない Brave の裸ジョブは 409 にならない (誤 409 の修正)。
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_state_with_deps(bare_target_deps_in(&tmp));
+        let token = state.token.hex();
+        let safari = [(
+            "User-Agent",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15",
+        )];
+        let brave = [("Sec-CH-UA", "\"Brave\";v=\"1.83\"")];
+
+        // Safari: hints の既知エントリに Safari ファミリーが無い -> 成立
+        let req = request_with_headers(HttpMethod::Post, "/api/jobs", 8471, &token, &safari);
+        let mut req = req;
+        req.body = br#"{"target":"hints","dry_run":true}"#.to_vec();
+        let resp = handle_api(&req, &state, 0);
+        assert_ne!(resp.status, 409);
+
+        // Brave: キャッシュルートが存在しない -> 裸 library-caches は成立
+        // (修正前はキャリア一括で 409 だった誤拒否)
+        let req = request_with_headers(HttpMethod::Post, "/api/jobs", 8471, &token, &brave);
+        let mut req = req;
+        req.body = br#"{"target":"library-caches","dry_run":true}"#.to_vec();
+        let resp = handle_api(&req, &state, 0);
+        assert_ne!(resp.status, 409);
+
+        // Brave: 裸 hints もルートが無ければ成立
+        let req = request_with_headers(HttpMethod::Post, "/api/jobs", 8471, &token, &brave);
+        let mut req = req;
+        req.body = br#"{"target":"hints","dry_run":true}"#.to_vec();
+        let resp = handle_api(&req, &state, 0);
+        assert_ne!(resp.status, 409);
+
+        // Brave: 裸 app-support も同様に成立
+        let req = request_with_headers(HttpMethod::Post, "/api/jobs", 8471, &token, &brave);
+        let mut req = req;
+        req.body = br#"{"target":"app-support","dry_run":true}"#.to_vec();
+        let resp = handle_api(&req, &state, 0);
+        assert_ne!(resp.status, 409);
+
+        // Unknown ヘッダの裸ターゲットは何も拒否されない (fail-open)
+        let req = post(
+            "/api/jobs",
+            br#"{"target":"hints","dry_run":true}"#.to_vec(),
+            8471,
+            &token,
+        );
+        let resp = handle_api(&req, &state, 0);
+        assert_ne!(resp.status, 409);
+    }
+
+    #[test]
+    fn bare_jobs_still_reject_when_the_serving_family_cache_root_exists() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        // 存在確認は閾値を超える中身を要求しない: 空ディレクトリのシードで
+        // ルートありとみなす (浅い近似の pin)。
+        std::fs::create_dir_all(tmp.path().join("Library/Caches/BraveSoftware")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("Library/Application Support/BraveSoftware"))
+            .unwrap();
+
+        let state = test_state_with_deps(bare_target_deps_in(&tmp));
+        let token = state.token.hex();
+        let brave = [("Sec-CH-UA", "\"Brave\";v=\"1.83\"")];
+        let chrome = [(
+            "Sec-CH-UA",
+            "\"Chromium\";v=\"131\", \"Google Chrome\";v=\"131\"",
+        )];
+        let safari = [(
+            "User-Agent",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15",
+        )];
+
+        // Brave: 裸 hints は既知エントリのルート (Caches/BraveSoftware) が
+        // 存在するので 409
+        let req = request_with_headers(HttpMethod::Post, "/api/jobs", 8471, &token, &brave);
+        let mut req = req;
+        req.body = br#"{"target":"hints","dry_run":true}"#.to_vec();
+        let resp = handle_api(&req, &state, 0);
+        assert_eq!(resp.status, 409);
+        assert!(String::from_utf8_lossy(&resp.body).contains("serving_browser"));
+
+        // Brave: 裸 library-caches も 409
+        let req = request_with_headers(HttpMethod::Post, "/api/jobs", 8471, &token, &brave);
+        let mut req = req;
+        req.body = br#"{"target":"library-caches","dry_run":true}"#.to_vec();
+        let resp = handle_api(&req, &state, 0);
+        assert_eq!(resp.status, 409);
+
+        // Brave: 裸 app-support も 409
+        let req = request_with_headers(HttpMethod::Post, "/api/jobs", 8471, &token, &brave);
+        let mut req = req;
+        req.body = br#"{"target":"app-support","dry_run":true}"#.to_vec();
+        let resp = handle_api(&req, &state, 0);
+        assert_eq!(resp.status, 409);
+
+        // Chrome: library-caches 側の Chrome ルート (Caches/Google) は無い
+        // ので裸 library-caches は成立 (キャッシュ無しの誤 409 を防ぐ)
+        let req = request_with_headers(HttpMethod::Post, "/api/jobs", 8471, &token, &chrome);
+        let mut req = req;
+        req.body = br#"{"target":"library-caches","dry_run":true}"#.to_vec();
+        let resp = handle_api(&req, &state, 0);
+        assert_ne!(resp.status, 409);
+
+        // Safari: BraveSoftware が存在しても Safari は表に無いので成立
+        let req = request_with_headers(HttpMethod::Post, "/api/jobs", 8471, &token, &safari);
+        let mut req = req;
+        req.body = br#"{"target":"hints","dry_run":true}"#.to_vec();
+        let resp = handle_api(&req, &state, 0);
+        assert_ne!(resp.status, 409);
     }
 
     #[test]

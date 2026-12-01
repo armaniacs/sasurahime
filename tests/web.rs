@@ -2294,3 +2294,32 @@ fn batches_reject_the_serving_browsers_app_over_tcp() {
     let _ = server.child.kill();
     let _ = server.child.wait();
 }
+
+#[test]
+fn jobs_accept_a_serving_safaris_bare_hints_job_over_tcp() {
+    let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
+    let tmp = setup_home();
+    // PBI 02: Safari は hints の既知エントリに無いファミリーなので、裸
+    // {"target":"hints"} のジョブは 409 にならず成立する (誤 409 の修正を
+    // wire レベルで pin)。Safari の識別は UA で行う (Safari は Sec-CH-UA
+    // を送らない、spec の分類表どおり)。
+    let mut server = spawn(&[], tmp);
+    let token = exchange(&server);
+    let safari = [(
+        "User-Agent",
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15",
+    )];
+    let (status, _, body) = request_h(
+        server.port,
+        "POST",
+        "/api/jobs",
+        Some(&token),
+        &safari,
+        br#"{"target":"hints","dry_run":true}"#,
+    );
+    assert_eq!(status, 202, "{}", String::from_utf8_lossy(&body));
+    assert!(json_body(&body)["job_id"].as_u64().is_some());
+
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}

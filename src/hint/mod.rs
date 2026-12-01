@@ -55,7 +55,11 @@ impl PromptReader for StdinPrompt {
 }
 
 /// Returns the resolved base directory path for a given `BaseDir` variant.
-fn base_path(home: &Path, base: BaseDir) -> PathBuf {
+///
+/// `pub(crate)`: the web serving-browser guard reuses this resolution (not
+/// a second copy) when it checks a family's cache-root existence against
+/// the same home the hint / library-caches / app-support cleaners use.
+pub(crate) fn base_path(home: &Path, base: BaseDir) -> PathBuf {
     match base {
         BaseDir::Caches => home.join("Library/Caches"),
         BaseDir::AppSupport => home.join("Library/Application Support"),

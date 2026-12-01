@@ -312,6 +312,43 @@ pub(crate) fn browser_family_for_hint_name(name: &str) -> Option<&'static str> {
         .map(|(family, _)| *family)
 }
 
+/// The vendor root of a cache path suffix: its first path component
+/// (`Google/Chrome` -> `Google`). A family owns everything below this
+/// root, so the bare carrier-target approximation checks the root's
+/// existence instead of walking the full suffix.
+fn family_root_of(suffix: &str) -> &str {
+    suffix.split('/').next().unwrap_or(suffix)
+}
+
+/// The family's cache roots as the bare `hints` run set sees them:
+/// (base dir, vendor root) pairs of the non-skip KNOWN_ENTRIES rows whose
+/// display name maps to the family. Empty for families with no hint entry
+/// (Safari / Firefox): such a family can never enter a bare run set, so a
+/// bare carrier job is never refused on its behalf.
+pub(crate) fn browser_family_hint_roots(family: &str) -> Vec<(BaseDir, &'static str)> {
+    KNOWN_ENTRIES
+        .iter()
+        .filter(|e| !e.skip && browser_family_for_hint_name(e.display_name) == Some(family))
+        .flat_map(|e| {
+            e.path_suffixes
+                .iter()
+                .map(move |s| (e.base_dir, family_root_of(s)))
+        })
+        .collect()
+}
+
+/// The family's vendor root from the path suffix table: the table side of
+/// the bare `library-caches` / `app-support` run set approximation. None
+/// for families with no path suffixes.
+pub(crate) fn browser_family_cache_root(family: &str) -> Option<&'static str> {
+    BROWSER_FAMILY_PATH_SUFFIXES
+        .iter()
+        .find(|(f, _)| *f == family)?
+        .1
+        .first()
+        .map(|suffix| family_root_of(suffix))
+}
+
 // ─── tests ───────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -397,5 +434,41 @@ mod family_tests {
         assert_eq!(browser_family_for_path("Microsoft Edge"), Some("edge"));
         assert_eq!(browser_family_for_path("Caches/com.apple.Safari"), None);
         assert_eq!(browser_family_for_path("Google Chrome Canary"), None);
+    }
+
+    #[test]
+    fn browser_family_hint_roots_map_the_families_known_entries() {
+        // The bare `hints` run set's table side: each family's non-skip
+        // KNOWN_ENTRIES rows, reduced to their vendor root (first path
+        // component) with the entry's own base dir kept.
+        assert_eq!(
+            browser_family_hint_roots("brave"),
+            vec![(BaseDir::Caches, "BraveSoftware")]
+        );
+        assert_eq!(
+            browser_family_hint_roots("chrome"),
+            vec![(BaseDir::AppSupport, "Google")]
+        );
+        assert_eq!(
+            browser_family_hint_roots("edge"),
+            vec![(BaseDir::Caches, "Microsoft Edge")]
+        );
+    }
+
+    #[test]
+    fn browser_family_hint_roots_are_empty_without_table_entries() {
+        // Safari / Firefox have no KNOWN_ENTRIES row: they can never enter
+        // a bare run set, so a bare carrier job is never refused for them.
+        assert!(browser_family_hint_roots("safari").is_empty());
+        assert!(browser_family_hint_roots("firefox").is_empty());
+        assert!(browser_family_hint_roots("unknown").is_empty());
+    }
+
+    #[test]
+    fn browser_family_cache_root_takes_the_suffix_tables_first_component() {
+        assert_eq!(browser_family_cache_root("brave"), Some("BraveSoftware"));
+        assert_eq!(browser_family_cache_root("chrome"), Some("Google"));
+        assert_eq!(browser_family_cache_root("edge"), Some("Microsoft Edge"));
+        assert_eq!(browser_family_cache_root("safari"), None);
     }
 }
