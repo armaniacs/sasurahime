@@ -2384,13 +2384,13 @@ function renderStep2Card() {
   for (const err of previewErrors) {
     if (err.errorSummary) {
       const box = el("div", null, "outcome-error");
-      box.appendChild(el("strong", err.label + " — " + err.errorSummary.message));
+      box.appendChild(el("strong", err.label + " ― " + err.errorSummary.message));
       if (err.errorSummary.advice) {
         box.appendChild(el("p", T.errorAdvicePrefix + err.errorSummary.advice, "muted"));
       }
       card.appendChild(box);
     } else {
-      card.appendChild(el("p", err.label + " — " + err.error, "error"));
+      card.appendChild(el("p", err.label + " ― " + err.error, "error"));
     }
   }
   if (lastCandidates.length === 0) {
@@ -2439,7 +2439,7 @@ function renderStep2Card() {
     if (app && typeof app.size_bytes === "number") {
       line =
         label +
-        " — " +
+        " ― " +
         T.scannedSize +
         ": " +
         formatBytes(app.size_bytes) +
@@ -2454,7 +2454,7 @@ function renderStep2Card() {
       if (typeof c.preview.skipped === "number") {
         parts.push(T.jobSkipped + ": " + String(c.preview.skipped));
       }
-      line = parts.length > 0 ? label + " — " + parts.join(" / ") : label;
+      line = parts.length > 0 ? label + " ― " + parts.join(" / ") : label;
     }
     ul.appendChild(el("li", line));
   }
@@ -2712,7 +2712,7 @@ async function runBatchConfirm(candidates, statusBox, approvedIds) {
   for (const cand of candidates) {
     const line = el("p", cand.label + " ...");
     statusBox.appendChild(line);
-    setActivityDigest("clean", null, cand.label + " — " + T.jobRunning);
+    setActivityDigest("clean", null, cand.label + " ― " + T.jobRunning);
     try {
       const reqIds = Array.isArray(cand.confirmationsRequired)
         ? cand.confirmationsRequired.map((r) => r.id)
@@ -2766,12 +2766,12 @@ async function runBatchConfirm(candidates, statusBox, approvedIds) {
           fetchError || (ok ? null : errorSummary ? errorSummary.message : T.jobFailed),
       });
       if (!ok) {
-        line.textContent = cand.label + " — " + T.batchFailed;
+        line.textContent = cand.label + " ― " + T.batchFailed;
         return { entries, stoppedAt: cand };
       }
-      line.textContent = cand.label + " — " + T.batchDone;
+      line.textContent = cand.label + " ― " + T.batchDone;
     } catch (e) {
-      line.textContent = cand.label + " — " + T.batchFailed + " (" + errorText(e) + ")";
+      line.textContent = cand.label + " ― " + T.batchFailed + " (" + errorText(e) + ")";
       entries.push({
         label: cand.label,
         target: cand.target,
@@ -3781,7 +3781,7 @@ function renderExplorePreviewCard(parent, busy) {
       const li = document.createElement("li");
       li.appendChild(el("code", item.display_path || ""));
       li.appendChild(
-        document.createTextNode(" — " + formatBytes(item.size_bytes || 0))
+        document.createTextNode(" ― " + formatBytes(item.size_bytes || 0))
       );
       ul.appendChild(li);
     }
