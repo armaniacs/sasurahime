@@ -27,9 +27,8 @@
 
 ### 2. 対応表: `src/hint/apps.rs` を単一情報源に
 
-- `HintEntry` に `browser_family: Option<&'static str>` を追加し、既存 3 エントリに付与 (Brave=`"brave"`, Chrome=`"chrome"`, Edge=`"edge"`)。他は `None`。
-- ファミリー→キャッシュパス接尾辞の対応も同じく 1 箇所に: `pub(crate) fn browser_family_for_path(path: &str) -> Option<&'static str>`。library-caches の item ID 解決や app-support 許可リスト判定から呼べる形にする (`BraveSoftware` → brave 等)。
-- 将来ブラウザ (例: Safari や Firefox のキャッシュエントリ、Vivaldi 等) を追加する編集箇所はここ 1 箇所。
+- `HintEntry` 構造体は触らず、`apps.rs` 内にファミリー対応表を置く: ファミリー→キャッシュパス接尾辞のテーブルと、ファミリー→display_name のテーブル、および純粋関数 `browser_family_for_path(path)` / `browser_family_for_hint_name(name)` (既存 3 ファミリー: brave=`BraveSoftware`/`Brave Browser`, chrome=`Google/Chrome`/`Google Chrome`, edge=`Microsoft Edge`/`Microsoft Edge`)。
+- item ID・パス・アプリ名のどれからでも同じ表で判定でき、将来ブラウザ (例: Safari や Firefox のキャッシュエントリ、Vivaldi 等) を追加する編集箇所はここ 1 箇所。25 件の `HintEntry` リテラル全部にフィールドを足すより差分が小さく、追加忘れも表を見れば分かる。
 
 ### 3. 適用: ジョブ組み立て時のヒット判定と 409
 
@@ -38,7 +37,7 @@
   - 形状 ① (sub): `sub` の display_name のファミリーが一致 → 409 `serving_browser`。
   - 形状 ② (items): item ID をパスへ解決し `browser_family_for_path` が一致 → 409 `serving_browser`。
   - 形状 ③ (裸ターゲット): そのターゲットの実行セットに接続中ファミリーのエントリが 1 件でも含まれる → 409 `serving_browser`。UI はこの形状を送らないため、直接 API 呼び出しと UI 状態の取りこぼしに対するバックストップ。
-- ヒット時の 409 ボディは `{ "error": "serving_browser", "browser": "<display_name>" }` 形式とし、UI は「このページを表示している Brave Browser のため削除できません」と表示する。バッチは 1 件でもヒットすれば全体を 409 にする (要求を黙って書き換えるより、拒否して説明する方が誤解がない)。
+- ヒット時は既存の `conflict()` ヘルパーで 409 `serving_browser` を返す (エラーボディは `frozen_mode` 等と同じ `{ "error": code }` 契約。表示文言は UI 側がコードから i18n で生成する:「このページを表示しているブラウザのため削除できません」)。バッチは 1 件でもヒットすれば全体を 409 にする (要求を黙って書き換えるより、拒否して説明する方が誤解がない)。
 - 接続中ファミリーのエントリは confirmations_required の「実行中アプリを終了します」警告にそもそも到達しない (ジョブが組み立てられないため)。
 
 ### 4. UI
