@@ -51,23 +51,23 @@ Feature: 管理外ディレクトリの探索と安全削除の Web 完結
 ## 受け入れ基準
 
 ### 機能・UX
-- [ ] 「探索」タブ上部に探索対象ルート選択（例: `ホーム (~)` / `~/Library` / `~/Library/Caches` 等、許可済みプリセット）と `[探索を開始する]` ボタンを配置する
-- [ ] 探索スキャン中、2 秒以上更新が止まらないよう `GET /api/explore/events`（＋フォールバック `GET /api/explore/results` ステータス）で「探索中: `<dir>` (N 件目・発見合計 X GiB・経過 Ts)」のダイジェストを表示する
-- [ ] 探索結果テーブルで、`MANAGED_PATTERNS` に一致する行には対応ターゲット名バッジと `[スキャンタブで開く]` 導線を出し、管理対象外の行には `[Finderで開く]` とチェック選択（プレビュー → 確認してゴミ箱へ移動）を提供する
-- [ ] 既存の静的 `MANAGED_PATTERNS` 対応表は折りたたみ／補助セクションとして残し、初心者にも「何が自動管理されているか」が分かるようにする
+- [x] 「探索」タブ上部に探索対象ルート選択（例: `ホーム (~)` / `~/Library` / `~/Library/Caches` 等、許可済みプリセット）と `[探索を開始する]` ボタンを配置する
+- [x] 探索スキャン中、2 秒以上更新が止まらないよう `GET /api/explore/events`（＋フォールバック `GET /api/explore/results` ステータス）で「探索中: `<dir>` (N 件目・発見合計 X GiB・経過 Ts)」のダイジェストを表示する
+- [x] 探索結果テーブルで、`MANAGED_PATTERNS` に一致する行には対応ターゲット名バッジと `[スキャンタブで開く]` 導線を出し、管理対象外の行には `[Finderで開く]` とチェック選択（プレビュー → 確認してゴミ箱へ移動）を提供する
+- [x] 既存の静的 `MANAGED_PATTERNS` 対応表は折りたたみ／補助セクションとして残し、初心者にも「何が自動管理されているか」が分かるようにする
 
 ### Rust 設計・並行性・エラー処理
-- [ ] `src/explorer.rs` の探索走査関数（`ExploreEntry` 生成）を進捗コールバック対応で抽出し、CLI `explore` と Web `/api/explore/*` で同一ロジックを共有する（二重実装禁止）
-- [ ] 重複探索の同時起動は `409 already_running` で拒否し、探索中の別タブ読み取りはワーカープールをブロックしない
-- [ ] 削除実行時は `history::append_history` 等既存記録契約との整合性を保つ
+- [x] `src/explorer.rs` の探索走査関数（`ExploreEntry` 生成）を進捗コールバック対応で抽出し、CLI `explore` と Web `/api/explore/*` で同一ロジックを共有する（二重実装禁止）
+- [x] 重複探索の同時起動は `409 already_running` で拒否し、探索中の別タブ読み取りはワーカープールをブロックしない
+- [x] 削除実行時は `history::append_history` 等既存記録契約との整合性を保つ
 
 ### セキュリティ・プライバシー
-- [ ] `POST /api/explore/scan` / `clean` / `reveal` の対象パスは、直近の探索結果に列挙された、かつ `safety::is_safe_delete_target` を満たすホーム配下パスのみに限定する（任意パス指定や `..` トラバーサル・`~/` 自身や `/System` 等保護対象は `400` で厳格に拒否）
-- [ ] `--frozen` モードでは探索スキャン（読み取り）は許可し、削除（`POST /api/explore/clean`）は `409 frozen_mode` で拒否する
-- [ ] `POST /api/explore/reveal`（Finder 表示）も探索済みホーム配下パスの許可リスト検証を通した上で、`CommandRunner` 経由で `open -R` を呼ぶ（テスト時はモック可能にする）
+- [x] `POST /api/explore/scan` / `clean` / `reveal` の対象パスは、直近の探索結果に列挙された、かつ `safety::is_safe_delete_target` を満たすホーム配下パスのみに限定する（任意パス指定や `..` トラバーサル・`~/` 自身や `/System` 等保護対象は `400` で厳格に拒否）
+- [x] `--frozen` モードでは探索スキャン（読み取り）は許可し、削除（`POST /api/explore/clean`）は `409 frozen_mode` で拒否する
+- [x] `POST /api/explore/reveal`（Finder 表示）も探索済みホーム配下パスの許可リスト検証を通した上で、`CommandRunner` 経由で `open -R` を呼ぶ（テスト時はモック可能にする）
 
 ### アーキテクチャ・配布・ゲート
-- [ ] `cargo fmt --check`、`cargo clippy --tests -- -D warnings`、`cargo test` がパスする
+- [x] `cargo fmt --check`、`cargo clippy --tests -- -D warnings`、`cargo test` がパスする
 
 ## テスト戦略（t_wada スタイル）
 
@@ -129,7 +129,7 @@ grep -rn "pub fn " src/safety.rs
 
 ## Definition of Done
 
-- [ ] 全 BDD シナリオが自動テスト（E2E / 統合 / 単体）として実装されパスする
-- [ ] `cargo fmt --check` と `cargo clippy --tests -- -D warnings` が警告ゼロで通る
-- [ ] `cargo test` が通る
-- [ ] PBI 完了後は `.plan/archived/` へ移し一覧を更新する
+- [x] 全 BDD シナリオが自動テスト（E2E / 統合 / 単体）として実装されパスする
+- [x] `cargo fmt --check` と `cargo clippy --tests -- -D warnings` が警告ゼロで通る
+- [x] `cargo test` が通る
+- [x] PBI 完了後は `.plan/archived/` へ移し一覧を更新する
