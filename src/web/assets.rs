@@ -427,6 +427,30 @@ mod tests {
         let flow_js = embedded_body("/flow.js").expect("/flow.js");
         assert!(flow_js.contains("isServingFamilyAppName"));
         assert!(flow_js.contains("isServingFamilyPath"));
+        // The flow.js family maps are manually synced with the Rust tables in
+        // src/hint/apps.rs, so pin every table value here: a dropped row would
+        // silently stop the serving-browser skip from matching. Contains-only
+        // checks: order and formatting stay unpinned.
+        for &(family, suffixes) in crate::hint::apps::BROWSER_FAMILY_PATH_SUFFIXES {
+            assert!(
+                flow_js.contains(family),
+                "flow.js missing serving-browser family id {family:?}"
+            );
+            for suffix in suffixes {
+                assert!(
+                    flow_js.contains(suffix),
+                    "flow.js missing serving-browser path suffix {suffix:?}"
+                );
+            }
+        }
+        for &(_, names) in crate::hint::apps::BROWSER_FAMILY_DISPLAY_NAMES {
+            for name in names {
+                assert!(
+                    flow_js.contains(name),
+                    "flow.js missing serving-browser display name {name:?}"
+                );
+            }
+        }
 
         let index_html = embedded_body("/index.html").expect("/index.html");
         assert!(index_html.contains("serving-browser-badge"));
