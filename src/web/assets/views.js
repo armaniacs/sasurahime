@@ -29,6 +29,9 @@ import {
   filterScanTargets,
   buildWizardBar,
   focusStepCard,
+  getServingBrowser,
+  isServingFamilyAppName,
+  isServingFamilyPath,
 } from "./flow.js";
 
 function createEmptySelectionState() {
@@ -210,6 +213,21 @@ export function showShutdownDone() {
   document.getElementById("shutdown-confirm").classList.add("banner-hidden");
   document.getElementById("frozen-banner").classList.add("banner-hidden");
   document.getElementById("shutdown-view").hidden = false;
+}
+
+export function renderServingBadge() {
+  const badge = document.getElementById("serving-browser-badge");
+  if (!badge) {
+    return;
+  }
+  const family = getServingBrowser();
+  if (family === "unknown" || !T.servingFamily[family]) {
+    badge.classList.add("badge-hidden");
+    badge.textContent = "";
+    return;
+  }
+  badge.classList.remove("badge-hidden");
+  badge.textContent = T.servingBadgePrefix + T.servingFamily[family];
 }
 
 export function setFrozen(frozen) {
@@ -1348,12 +1366,15 @@ function renderTargetItemsDrawer(targetName) {
 
   const selectedSet = selectionState.targetItems.get(targetName) || new Set();
   const subRows = items.map((item) => {
+    const selfBrowser = isServingFamilyPath(item.id);
     const cbTd = document.createElement("td");
     const cb = document.createElement("input");
     cb.setAttribute("type", "checkbox");
     cb.checked = selectedSet.has(item.id);
-    cb.disabled = frozenMode || previewBusy || batchRunning;
-    if (frozenMode) {
+    cb.disabled = frozenMode || previewBusy || batchRunning || selfBrowser;
+    if (selfBrowser) {
+      cb.setAttribute("title", T.servingBrowserSkip);
+    } else if (frozenMode) {
       cb.setAttribute("title", T.frozen);
     }
     cb.addEventListener("change", () => {
@@ -1370,6 +1391,9 @@ function renderTargetItemsDrawer(targetName) {
 
     const labelTd = document.createElement("td");
     labelTd.appendChild(el("span", item.label || item.id));
+    if (selfBrowser) {
+      labelTd.appendChild(el("span", T.servingBrowserBadge, "badge"));
+    }
     if (item.detail && item.detail !== item.label) {
       labelTd.appendChild(el("span", item.detail, "item-detail"));
     }
@@ -2818,23 +2842,22 @@ function renderHintAppsCard(wrap, data) {
   card.appendChild(el("p", T.hintsOverlapNote, "muted"));
   if (expandedHints) {
     const rows = apps.map((a) => {
+      const selfBrowser = isServingFamilyAppName(a.name);
       const cbTd = tdCheckbox(
         selectionState.apps.has(a.name),
-        frozenMode,
-        frozenMode ? T.frozen : T.appSelectable,
+        frozenMode || selfBrowser,
+        selfBrowser ? T.servingBrowserSkip : frozenMode ? T.frozen : T.appSelectable,
         (checked) => onAppChecked(a.name, checked)
       );
       const runningTd = document.createElement("td");
       if (a.running) {
         runningTd.appendChild(el("span", T.runningBadge, "badge badge-warn"));
       }
-      return [
-        cbTd,
-        tdText(a.name),
-        tdText(formatBytes(a.size_bytes), "num"),
-        runningTd,
-        commandCell(a),
-      ];
+      const nameTd = tdText(a.name);
+      if (selfBrowser) {
+        nameTd.appendChild(el("span", T.servingBrowserBadge, "badge"));
+      }
+      return [cbTd, nameTd, tdText(formatBytes(a.size_bytes), "num"), runningTd, commandCell(a)];
     });
     card.appendChild(
       buildTable([T.selectHeader, T.name, T.size, T.runningHeader, T.commandsHeader], rows)
