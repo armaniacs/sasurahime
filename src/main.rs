@@ -339,7 +339,7 @@ define_cleaners! {
     AppSupport : "app-support" => "Cache dirs of known apps in ~/Library/Application Support (interactive)";
     (|home, _config| cleaners::app_support::AppSupportCleaner::new(home, Box::new(SystemCommandRunner))),
 
-    AiAgents : "ai-agents" => "Claude Codeの残骸(~/.claude)のセッション記録とキャッシュ";
+    AiAgents : "ai-agents" => "Claude Code leftovers in ~/.claude - old sessions (interactive) and caches";
     (|home, config| cleaners::ai_agents::AiAgentsCleaner::new(home, Box::new(SystemCommandRunner)).with_config(config)),
 
     ;

@@ -10,7 +10,7 @@
 //!   are age-based auto-candidates, pre-selected in the choice UI.
 //!
 //! Everything else under `~/.claude` (settings, credentials, skills, plugins,
-//! hooks, file-history, ide, ...) is outside the allowlist and fail-closed
+//! hooks, file-history, ide, statsig, ...) is outside the allowlist and fail-closed
 //! rejected: the allowlist below is the definition of deletable, not a
 //! blocklist. Symlinks are refused at every component (the
 //! `app_support::resolve_allowed` pattern); deletions ride the shared seam
@@ -50,7 +50,7 @@ const CLAUDE_ROOT: &str = ".claude";
 // every other root file, the user-installed `skills/` `plugins/` `commands/`
 // `hooks/` `teams/` trees and the restore/runtime state trees
 // (`file-history/`, `ide/`, `jobs/`, `session-env/`, `sessions/`, `state/`,
-// `statusline/`, `downloads/`, `debug/`, `.kilocode/`) match no shape.
+// `statusline/`, `downloads/`, `debug/`, `statsig/`, `.kilocode/`) match no shape.
 
 /// Cache directories removed wholesale once their newest content is older
 /// than keep_days. Claude Code regenerates all of them automatically.
@@ -541,7 +541,7 @@ impl AiAgentsCleaner {
         }
         if dry_run {
             println!(
-                "[{NAME}] dry-run: {} session(s), {} cache entrie(s)",
+                "[{NAME}] dry-run: {} sessions, {} cache entries",
                 sessions.len(),
                 caches.len()
             );
@@ -766,6 +766,7 @@ mod tests {
             "statusline/sl".into(),
             "downloads/d".into(),
             "debug/d".into(),
+            "statsig/s".into(),
             ".kilocode/k".into(),
         ];
         // Session-shaped non-candidates, each in its own encoded dir so the
