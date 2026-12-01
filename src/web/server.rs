@@ -27,6 +27,7 @@ fn now_secs() -> u64 {
 enum SseKind {
     Job(u64),
     Scan,
+    Explore,
     Batch(u64),
 }
 
@@ -36,6 +37,9 @@ fn sse_kind_for(method: &HttpMethod, path: &str) -> Option<SseKind> {
     }
     if path == "/api/views/scan/events" {
         return Some(SseKind::Scan);
+    }
+    if path == "/api/explore/events" {
+        return Some(SseKind::Explore);
     }
     if let Some(id) = api::job_id_from(path, "/events") {
         return Some(SseKind::Job(id));
@@ -248,6 +252,72 @@ fn stream_events(
                 std::thread::sleep(SSE_POLL_INTERVAL);
             }
         }
+        SseKind::Explore => {
+            let (first_active, first_run_start, first_total, first_len) = {
+                let Ok(ex) = state.explore.lock() else {
+                    return;
+                };
+                (
+                    ex.active,
+                    ex.run_start_seq,
+                    ex.total_events,
+                    ex.events.len(),
+                )
+            };
+            let mut sent = if first_active {
+                first_run_start
+            } else {
+                let Ok(ex) = state.explore.lock() else {
+                    return;
+                };
+                if ex.active || ex.total_events != first_total {
+                    ex.run_start_seq
+                        .max(ex.total_events.saturating_sub(ex.events.len() as u64))
+                } else if first_total > 0 {
+                    first_run_start.max(first_total.saturating_sub(first_len as u64))
+                } else {
+                    let done = api::format_event("done", "{}");
+                    let _ = writer.write_all(done.as_bytes());
+                    let _ = writer.flush();
+                    return;
+                }
+            };
+            loop {
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                let (active, total_events, tail_chunk) = match state.explore.lock() {
+                    Ok(ex) => {
+                        let chunk = if ex.total_events > sent {
+                            let pending = (ex.total_events - sent) as usize;
+                            let start = ex.events.len().saturating_sub(pending);
+                            let mut buf = String::new();
+                            for ev in ex.events.iter().skip(start) {
+                                buf.push_str(ev);
+                            }
+                            Some(buf)
+                        } else {
+                            None
+                        };
+                        (ex.active, ex.total_events, chunk)
+                    }
+                    Err(_) => return,
+                };
+                if let Some(chunk) = tail_chunk {
+                    if writer.write_all(chunk.as_bytes()).is_err() {
+                        return;
+                    }
+                    if writer.flush().is_err() {
+                        return;
+                    }
+                    sent = total_events;
+                }
+                if !active && sent >= total_events {
+                    return;
+                }
+                std::thread::sleep(SSE_POLL_INTERVAL);
+            }
+        }
     }
 }
 
@@ -273,6 +343,11 @@ fn spawn_async_post_worker(state: &Arc<AppState>, route_path: &str, body: &[u8])
                 std::thread::spawn(move || api::run_batch(&worker_state, id));
             }
         }
+        return;
+    }
+    if route_path == "/api/explore/scan" {
+        let worker_state = Arc::clone(state);
+        std::thread::spawn(move || api::run_explore_scan(&worker_state));
     }
 }
 
@@ -353,8 +428,8 @@ fn handle_connection(
         }
         _ => {
             write_response(req, &resp);
-            // WHY spawn here: confirm / preview / batch only mark state; the
-            // server owns AppState for the process lifetime, so the worker
+            // WHY spawn here: confirm / preview / batch / explore only mark state;
+            // the server owns AppState for the process lifetime, so the worker
             // thread borrows it with no address round-trip.
             if is_post && resp.status == 202 {
                 spawn_async_post_worker(state, &route_path, &resp.body);
@@ -510,6 +585,7 @@ mod tests {
                 ("brew".to_string(), "Brew cache".to_string()),
             ],
             hint_runner: Arc::new(crate::test_helpers::MockRunner::new()),
+            explore_runner: Arc::new(crate::test_helpers::MockRunner::new()),
             config_path: dir.path().join("config.toml"),
         };
         let token = crate::web::auth::generate_token();
@@ -527,6 +603,7 @@ mod tests {
             }),
             jobs: Mutex::new(crate::web::jobs::JobRegistry::default()),
             scan_progress: Mutex::new(crate::web::jobs::ScanStreamState::default()),
+            explore: Mutex::new(crate::web::jobs::ExploreStreamState::default()),
             batches: Mutex::new(crate::web::jobs::BatchRegistry::default()),
             config_lock: Mutex::new(()),
             token,
@@ -687,6 +764,81 @@ mod tests {
     }
 
     #[test]
+    fn explore_sse_delivers_digest_within_1500ms_and_stops_on_signal() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_state_with_clean(
+            &tmp,
+            Arc::new(|_, _, _, _| Ok(crate::cleaner::CleanResult::empty("uv"))),
+        );
+        let token = state.token.test_hex();
+        let (port_tx, port_rx) = std::sync::mpsc::channel();
+        let server_state = Arc::clone(&state);
+        let server_handle =
+            std::thread::spawn(move || serve_inner(server_state, false, Some(port_tx)).unwrap());
+        let port = port_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Simulate an active explore scan that pushes a digest within 300ms and holds until stop.
+        {
+            let mut ex = state.explore.lock().unwrap();
+            ex.start_run("caches");
+        }
+        let digest_state = Arc::clone(&state);
+        let pusher = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            let mut collector = crate::web::jobs::DigestCollector::new("explore", "caches");
+            let d = collector.record_init("caches", 4, Duration::from_millis(250));
+            if let Ok(mut ex) = digest_state.explore.lock() {
+                ex.push_digest(d);
+            }
+        });
+
+        let start = Instant::now();
+        let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let req = format!(
+            "GET /api/explore/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Sasurahime-Token: {token}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap();
+            assert!(n > 0, "unexpected EOF in headers");
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+        }
+
+        let elapsed = loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap();
+            assert!(n > 0, "stream ended before digest");
+            if line.trim() == "event: digest" {
+                break start.elapsed();
+            }
+        };
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "explore digest exceeded 1.5s: {elapsed:?}"
+        );
+
+        let stop_start = Instant::now();
+        state.stop.store(true, Ordering::SeqCst);
+        let mut rest = String::new();
+        let _ = reader.read_to_string(&mut rest);
+        assert!(
+            stop_start.elapsed() < Duration::from_secs(1),
+            "SSE stream must close within 1s after state.stop"
+        );
+        pusher.join().unwrap();
+        server_handle.join().unwrap();
+    }
+
+    #[test]
     fn sse_max_streams_applies_across_job_scan_and_batch_routes() {
         let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
         let gate_worker = Arc::clone(&gate);
@@ -741,23 +893,28 @@ mod tests {
             open_streams.push(reader);
         }
 
-        // 5th SSE stream on /api/views/scan/events must get 429 too_many_streams
-        let mut extra = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
-        extra
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let req = format!(
-            "GET /api/views/scan/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Sasurahime-Token: {token}\r\nConnection: close\r\n\r\n"
-        );
-        extra.write_all(req.as_bytes()).unwrap();
-        let mut extra_buf = Vec::new();
-        extra.read_to_end(&mut extra_buf).unwrap();
-        let text = String::from_utf8_lossy(&extra_buf);
-        assert!(text.contains("429"), "expected 429, got: {text}");
-        assert!(
-            text.contains("too_many_streams"),
-            "expected too_many_streams: {text}"
-        );
+        // 5th SSE stream on /api/views/scan/events or /api/explore/events must get 429 too_many_streams
+        for extra_route in ["/api/views/scan/events", "/api/explore/events"] {
+            let mut extra = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+            extra
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let req = format!(
+                "GET {extra_route} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Sasurahime-Token: {token}\r\nConnection: close\r\n\r\n"
+            );
+            extra.write_all(req.as_bytes()).unwrap();
+            let mut extra_buf = Vec::new();
+            extra.read_to_end(&mut extra_buf).unwrap();
+            let text = String::from_utf8_lossy(&extra_buf);
+            assert!(
+                text.contains("429"),
+                "expected 429 on {extra_route}, got: {text}"
+            );
+            assert!(
+                text.contains("too_many_streams"),
+                "expected too_many_streams on {extra_route}: {text}"
+            );
+        }
 
         // Release blocked cleaner and drop streams
         {

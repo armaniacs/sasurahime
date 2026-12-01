@@ -5,7 +5,7 @@
 //! window consumed by SSE. `confirm` is the only Preview -> Running edge.
 
 use std::collections::{HashSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::cleaner::ConfirmationRequirement;
@@ -176,10 +176,19 @@ impl DigestCollector {
                     format!("{} を掃除中 (経過 {elapsed_secs}秒)", self.target)
                 }
             }
-            _ => format!(
-                "探索中: {} ({}/{}・経過 {elapsed_secs}秒)",
-                self.target, self.completed, self.total
-            ),
+            _ => {
+                if self.total > 0 {
+                    format!(
+                        "探索中: {} ({}/{}・発見合計 {size}・経過 {elapsed_secs}秒)",
+                        self.target, self.completed, self.total
+                    )
+                } else {
+                    format!(
+                        "探索中: {} (発見合計 {size}・経過 {elapsed_secs}秒)",
+                        self.target
+                    )
+                }
+            }
         }
     }
 
@@ -805,6 +814,93 @@ impl ScanStreamState {
         })
         .to_string();
         self.push_event(format_event("done", &payload));
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub struct ExploreItemView {
+    /// Sanitized display path inside home (`~/...`) — canonical UI & API identifier.
+    pub display_path: String,
+    #[serde(skip)]
+    pub abs_path: PathBuf,
+    pub size_bytes: u64,
+    pub managed_target: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub struct ExploreCleanPreviewItem {
+    pub display_path: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct ExploreStreamState {
+    pub active: bool,
+    pub clean_active: bool,
+    pub preset: String,
+    pub latest_digest: Option<ProgressDigest>,
+    pub events: VecDeque<String>,
+    pub total_events: u64,
+    pub run_id: u64,
+    pub run_start_seq: u64,
+    pub computed_at_secs: Option<u64>,
+    pub managed: Vec<ExploreItemView>,
+    pub unmanaged: Vec<ExploreItemView>,
+}
+
+impl ExploreStreamState {
+    pub fn start_run(&mut self, preset: &str) -> u64 {
+        self.active = true;
+        self.preset = preset.to_string();
+        self.run_id += 1;
+        self.run_start_seq = self.total_events;
+        self.latest_digest = None;
+        self.run_id
+    }
+
+    pub fn push_event(&mut self, frame: String) {
+        if self.events.len() >= MAX_EVENTS {
+            self.events.pop_front();
+        }
+        self.events.push_back(frame);
+        self.total_events += 1;
+    }
+
+    pub fn push_digest(&mut self, digest: ProgressDigest) {
+        let json = serde_json::to_string(&digest).unwrap_or_else(|_| "{}".to_string());
+        self.latest_digest = Some(digest);
+        self.push_event(format_event("digest", &json));
+    }
+
+    pub fn finish_run(
+        &mut self,
+        managed: Vec<ExploreItemView>,
+        unmanaged: Vec<ExploreItemView>,
+        computed_at_secs: u64,
+    ) {
+        let managed_count = managed.len();
+        let unmanaged_count = unmanaged.len();
+        let total_bytes = managed
+            .iter()
+            .chain(unmanaged.iter())
+            .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+        self.managed = managed;
+        self.unmanaged = unmanaged;
+        self.computed_at_secs = Some(computed_at_secs);
+        self.active = false;
+        let payload = serde_json::json!({
+            "preset": self.preset,
+            "managed_count": managed_count,
+            "unmanaged_count": unmanaged_count,
+            "total_bytes": total_bytes,
+        })
+        .to_string();
+        self.push_event(format_event("done", &payload));
+    }
+
+    pub fn remove_unmanaged_paths(&mut self, removed_abs_paths: &HashSet<PathBuf>) {
+        self.unmanaged
+            .retain(|item| !removed_abs_paths.contains(&item.abs_path));
     }
 }
 
@@ -1448,5 +1544,51 @@ mod tests {
         let serialized = serde_json::to_string(&view).unwrap();
         assert!(!serialized.contains("apfs_thin"));
         assert!(!serialized.contains("confirmed_warnings"));
+    }
+
+    #[test]
+    fn explore_stream_state_tracks_runs_caps_events_and_skips_abs_path() {
+        let mut ex = ExploreStreamState::default();
+        assert_eq!(ex.start_run("default"), 1);
+        assert!(ex.active);
+        assert_eq!(ex.preset, "default");
+
+        let mut c = DigestCollector::new("explore", "default");
+        for i in 1..=35 {
+            if let Some(d) = c.record_snapshot_tick(
+                &format!("dir-{i}"),
+                i,
+                35,
+                (i * 1024) as u64,
+                Duration::from_secs(i as u64),
+            ) {
+                ex.push_digest(d);
+            }
+        }
+        let managed = vec![ExploreItemView {
+            display_path: "~/.cache/uv".to_string(),
+            abs_path: PathBuf::from("/Users/alice/.cache/uv"),
+            size_bytes: 1024,
+            managed_target: Some("uv".to_string()),
+        }];
+        let unmanaged = vec![ExploreItemView {
+            display_path: "~/.cache/huge".to_string(),
+            abs_path: PathBuf::from("/Users/alice/.cache/huge"),
+            size_bytes: 4096,
+            managed_target: None,
+        }];
+        ex.finish_run(managed, unmanaged, 1700000000);
+        assert!(!ex.active);
+        assert!(ex.events.len() <= MAX_EVENTS);
+        assert!(ex.events.back().unwrap().starts_with("event: done\n"));
+
+        let serialized = serde_json::to_string(&ex.unmanaged).unwrap();
+        assert!(!serialized.contains("/Users/alice"));
+        assert!(serialized.contains("~/.cache/huge"));
+
+        let mut removed = HashSet::new();
+        removed.insert(PathBuf::from("/Users/alice/.cache/huge"));
+        ex.remove_unmanaged_paths(&removed);
+        assert!(ex.unmanaged.is_empty());
     }
 }

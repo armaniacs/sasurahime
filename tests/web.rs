@@ -1844,3 +1844,337 @@ fn e2e_permission_denied_skip_reports_sanitized_skipped_details() {
     let _ = server.child.kill();
     let _ = server.child.wait();
 }
+
+#[test]
+fn e2e_explore_scan_sse_results_preview_clean_reveal_and_history_isolation() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
+    let tmp = setup_home();
+    let caches = tmp.path().join(".cache");
+    let uv_dir = caches.join("uv");
+    let huge_unmanaged = caches.join("huge-unmanaged");
+    let small_unmanaged = caches.join("small-unmanaged");
+    std::fs::create_dir_all(&uv_dir).expect("uv dir");
+    std::fs::create_dir_all(&huge_unmanaged).expect("huge unmanaged dir");
+    std::fs::create_dir_all(&small_unmanaged).expect("small unmanaged dir");
+    std::fs::write(uv_dir.join("pkg.bin"), vec![b'u'; 2048]).expect("uv file");
+    std::fs::write(huge_unmanaged.join("huge.bin"), vec![b'h'; 16384]).expect("huge file");
+    std::fs::write(small_unmanaged.join("small.bin"), vec![b's'; 4096]).expect("small file");
+
+    let stub_bin = tmp.path().join("stub-bin");
+    std::fs::create_dir_all(&stub_bin).expect("stub bin");
+    let open_log = tmp.path().join("open_calls.log");
+    let open_path = stub_bin.join("open");
+    std::fs::write(
+        &open_path,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+            open_log.display()
+        ),
+    )
+    .expect("write stub open");
+    std::fs::set_permissions(&open_path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod open");
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let custom_path = format!("{}:{orig_path}", stub_bin.display());
+
+    let mut server = spawn_with_env(&[], tmp, &[("PATH", &custom_path)]);
+    let token = exchange(&server);
+
+    // Unauthenticated explore endpoints must return 401
+    assert_eq!(get(server.port, "/api/explore/results", None).0, 401);
+    assert_eq!(get(server.port, "/api/explore/events", None).0, 401);
+    assert_eq!(
+        post_json(server.port, "/api/explore/scan", None, b"{}").0,
+        401
+    );
+    assert_eq!(
+        post_json(
+            server.port,
+            "/api/explore/clean",
+            None,
+            br#"{"paths":["~/.cache/huge-unmanaged"],"dry_run":true}"#
+        )
+        .0,
+        401
+    );
+    assert_eq!(
+        post_json(
+            server.port,
+            "/api/explore/reveal",
+            None,
+            br#"{"path":"~/.cache/huge-unmanaged"}"#
+        )
+        .0,
+        401
+    );
+
+    // Start explore scan
+    let (scan_st, _, scan_body) = post_json(
+        server.port,
+        "/api/explore/scan",
+        Some(&token),
+        br#"{"preset":"caches"}"#,
+    );
+    assert_eq!(scan_st, 202, "{}", String::from_utf8_lossy(&scan_body));
+    assert_eq!(json_body(&scan_body)["accepted"], true);
+    assert_eq!(json_body(&scan_body)["preset"], "caches");
+
+    // Stream /api/explore/events to done
+    let raw = format!(
+        "GET /api/explore/events HTTP/1.1\r\nHost: 127.0.0.1:{0}\r\nX-Sasurahime-Token: {token}\r\nConnection: close\r\n\r\n",
+        server.port
+    );
+    let mut stream =
+        TcpStream::connect(format!("127.0.0.1:{}", server.port)).expect("explore events connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .expect("read timeout");
+    stream
+        .write_all(raw.as_bytes())
+        .expect("explore events req");
+    let mut out = Vec::new();
+    stream.read_to_end(&mut out).expect("explore events read");
+    let sse_text = String::from_utf8_lossy(&out);
+    assert!(sse_text.contains("200 OK"), "{sse_text}");
+    assert!(
+        sse_text.to_ascii_lowercase().contains("text/event-stream"),
+        "{sse_text}"
+    );
+    assert!(sse_text.contains("event: digest"), "{sse_text}");
+    assert!(sse_text.contains(r#""phase":"explore""#), "{sse_text}");
+    assert!(sse_text.contains("event: done"), "{sse_text}");
+    assert!(
+        !sse_text.contains("/var/folders") && !sse_text.contains("/tmp/"),
+        "explore SSE leaked raw temp path: {sse_text}"
+    );
+
+    // Fetch results: sorted size-desc, managed_target tagged, display_path sanitized
+    let (res_st, _, res_body) = get(server.port, "/api/explore/results", Some(&token));
+    assert_eq!(res_st, 200);
+    let res_text = String::from_utf8_lossy(&res_body);
+    assert!(
+        !res_text.contains("/var/folders") && !res_text.contains("/tmp/"),
+        "explore results leaked raw temp path: {res_text}"
+    );
+    let rv = json_body(&res_body);
+    assert_eq!(rv["active"], false);
+    assert_eq!(rv["preset"], "caches");
+    assert_eq!(rv["managed"][0]["display_path"], "~/.cache/uv");
+    assert_eq!(rv["managed"][0]["managed_target"], "uv");
+    let unmanaged = rv["unmanaged"].as_array().expect("unmanaged array");
+    assert_eq!(unmanaged.len(), 2);
+    assert_eq!(unmanaged[0]["display_path"], "~/.cache/huge-unmanaged");
+    assert_eq!(unmanaged[1]["display_path"], "~/.cache/small-unmanaged");
+    assert!(unmanaged[0]["managed_target"].is_null());
+    assert!(
+        unmanaged[0]["size_bytes"].as_u64().unwrap()
+            >= unmanaged[1]["size_bytes"].as_u64().unwrap()
+    );
+
+    // Reveal calls stubbed open -R without launching Finder
+    let (rev_st, _, rev_body) = post_json(
+        server.port,
+        "/api/explore/reveal",
+        Some(&token),
+        br#"{"path":"~/.cache/huge-unmanaged"}"#,
+    );
+    assert_eq!(rev_st, 200, "{}", String::from_utf8_lossy(&rev_body));
+    assert_eq!(json_body(&rev_body)["revealed"], true);
+    let logged = std::fs::read_to_string(&open_log).expect("open calls log");
+    assert!(logged.contains("-R "), "{logged}");
+    assert!(logged.contains("huge-unmanaged"), "{logged}");
+
+    // Dry-run preview does not delete
+    let (dry_st, _, dry_body) = post_json(
+        server.port,
+        "/api/explore/clean",
+        Some(&token),
+        br#"{"paths":["~/.cache/huge-unmanaged"],"dry_run":true}"#,
+    );
+    assert_eq!(dry_st, 200, "{}", String::from_utf8_lossy(&dry_body));
+    let dv = json_body(&dry_body);
+    assert_eq!(dv["dry_run"], true);
+    assert!(dv["total_bytes"].as_u64().unwrap() >= 16384);
+    assert!(huge_unmanaged.exists());
+
+    // Actual clean deletes unmanaged, preserves managed & unselected, updates results & history
+    let (clean_st, _, clean_body) = post_json(
+        server.port,
+        "/api/explore/clean",
+        Some(&token),
+        br#"{"paths":["~/.cache/huge-unmanaged"],"dry_run":false}"#,
+    );
+    assert_eq!(clean_st, 200, "{}", String::from_utf8_lossy(&clean_body));
+    let cv = json_body(&clean_body);
+    assert_eq!(cv["dry_run"], false);
+    assert!(cv["freed_bytes"].as_u64().unwrap() >= 16384);
+    assert_eq!(cv["uses_trash"], false);
+    assert_eq!(cv["skipped_count"], 0);
+    assert!(!huge_unmanaged.exists());
+    assert!(uv_dir.exists());
+    assert!(small_unmanaged.exists());
+
+    let (after_st, _, after_body) = get(server.port, "/api/explore/results", Some(&token));
+    assert_eq!(after_st, 200);
+    assert!(json_body(&after_body)["unmanaged"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|item| item["display_path"] != "~/.cache/huge-unmanaged"));
+
+    let (hist_st, _, hist_body) = get(server.port, "/api/views/history", Some(&token));
+    assert_eq!(hist_st, 200);
+    let hv = json_body(&hist_body);
+    let entries = hv["entries"].as_array().expect("history entries");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["cleaner"], "explore");
+    assert_eq!(entries[0]["freed_bytes"], cv["freed_bytes"]);
+    assert_eq!(entries[0]["moved_to_trash"], false);
+
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn e2e_explore_frozen_mode_allows_scan_results_reveal_and_rejects_clean() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
+    let tmp = setup_home();
+    let unmanaged = tmp.path().join(".cache/frozen-unmanaged");
+    std::fs::create_dir_all(&unmanaged).expect("unmanaged dir");
+    std::fs::write(unmanaged.join("blob.bin"), vec![b'f'; 4096]).expect("blob");
+
+    let stub_bin = tmp.path().join("stub-bin");
+    std::fs::create_dir_all(&stub_bin).expect("stub bin");
+    let open_path = stub_bin.join("open");
+    std::fs::write(&open_path, "#!/bin/sh\nexit 0\n").expect("write stub open");
+    std::fs::set_permissions(&open_path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod open");
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let custom_path = format!("{}:{orig_path}", stub_bin.display());
+
+    let mut server = spawn_with_env(&["--frozen"], tmp, &[("PATH", &custom_path)]);
+    let token = exchange(&server);
+
+    let (scan_st, _, _) = post_json(
+        server.port,
+        "/api/explore/scan",
+        Some(&token),
+        br#"{"preset":"caches"}"#,
+    );
+    assert_eq!(scan_st, 202);
+    poll_until(Duration::from_secs(30), Duration::from_millis(100), || {
+        let (s, _, b) = get(server.port, "/api/explore/results", Some(&token));
+        if s != 200 {
+            return false;
+        }
+        let v = json_body(&b);
+        v["active"] == false && v["computed_at_secs"].is_u64()
+    });
+
+    let (rev_st, _, rev_body) = post_json(
+        server.port,
+        "/api/explore/reveal",
+        Some(&token),
+        br#"{"path":"~/.cache/frozen-unmanaged"}"#,
+    );
+    assert_eq!(rev_st, 200, "{}", String::from_utf8_lossy(&rev_body));
+
+    let (clean_st, _, clean_body) = post_json(
+        server.port,
+        "/api/explore/clean",
+        Some(&token),
+        br#"{"paths":["~/.cache/frozen-unmanaged"],"dry_run":false}"#,
+    );
+    assert_eq!(clean_st, 409);
+    assert_eq!(json_body(&clean_body)["error"]["code"], "frozen_mode");
+    assert!(unmanaged.exists());
+
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn e2e_explore_clean_rejects_unsafe_unexplored_and_managed_paths() {
+    let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
+    let tmp = setup_home();
+    let caches = tmp.path().join(".cache");
+    let uv_dir = caches.join("uv");
+    let unmanaged = caches.join("safe-unmanaged");
+    let secret = tmp.path().join("Documents/keep");
+    std::fs::create_dir_all(&uv_dir).expect("uv dir");
+    std::fs::create_dir_all(&unmanaged).expect("unmanaged dir");
+    std::fs::create_dir_all(&secret).expect("secret dir");
+    std::fs::write(uv_dir.join("pkg.bin"), vec![b'u'; 1024]).expect("uv");
+    std::fs::write(unmanaged.join("a.bin"), vec![b'a'; 2048]).expect("unmanaged");
+    std::fs::write(secret.join("note.txt"), b"keep").expect("secret");
+    std::os::unix::fs::symlink(&secret, caches.join("evil-link")).expect("symlink");
+
+    let home_str = tmp.path().to_string_lossy().to_string();
+    let mut server = spawn(&[], tmp);
+    let token = exchange(&server);
+
+    let (scan_st, _, _) = post_json(
+        server.port,
+        "/api/explore/scan",
+        Some(&token),
+        br#"{"preset":"caches"}"#,
+    );
+    assert_eq!(scan_st, 202);
+    poll_until(Duration::from_secs(30), Duration::from_millis(100), || {
+        let (s, _, b) = get(server.port, "/api/explore/results", Some(&token));
+        if s != 200 {
+            return false;
+        }
+        let v = json_body(&b);
+        v["active"] == false && v["computed_at_secs"].is_u64()
+    });
+
+    for bad_path in [
+        "../etc".to_string(),
+        "/System".to_string(),
+        "/".to_string(),
+        "~".to_string(),
+        home_str,
+        "~/.cache/uv".to_string(),
+        "~/.cache/evil-link".to_string(),
+    ] {
+        let payload = serde_json::json!({"paths": [bad_path], "dry_run": false});
+        let (st, _, body) = post_json(
+            server.port,
+            "/api/explore/clean",
+            Some(&token),
+            &serde_json::to_vec(&payload).unwrap(),
+        );
+        assert_eq!(
+            st,
+            400,
+            "for {bad_path}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(
+            json_body(&body)["error"]["code"],
+            "unsafe_path",
+            "for {bad_path}"
+        );
+    }
+
+    let (nf_st, _, nf_body) = post_json(
+        server.port,
+        "/api/explore/clean",
+        Some(&token),
+        br#"{"paths":["~/.cache/not-explored"],"dry_run":false}"#,
+    );
+    assert_eq!(nf_st, 400);
+    assert_eq!(json_body(&nf_body)["error"]["code"], "not_found");
+
+    assert!(uv_dir.exists());
+    assert!(unmanaged.exists());
+    assert!(secret.join("note.txt").exists());
+
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}

@@ -1924,6 +1924,7 @@ fn run_web_flow(
         })),
         target_list,
         hint_runner: Arc::new(sasurahime::command::SystemCommandRunner),
+        explore_runner: Arc::new(sasurahime::command::SystemCommandRunner),
         config_path,
     };
     let token = sasurahime::web::auth::generate_token();
@@ -1944,6 +1945,7 @@ fn run_web_flow(
         }),
         jobs: Mutex::new(sasurahime::web::jobs::JobRegistry::default()),
         scan_progress: Mutex::new(sasurahime::web::jobs::ScanStreamState::default()),
+        explore: Mutex::new(sasurahime::web::jobs::ExploreStreamState::default()),
         batches: Mutex::new(sasurahime::web::jobs::BatchRegistry::default()),
         config_lock: Mutex::new(()),
     });

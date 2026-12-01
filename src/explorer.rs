@@ -119,6 +119,17 @@ pub fn default_roots(home: &Path) -> Vec<PathBuf> {
     ]
 }
 
+/// Maps a Web explore preset name to its root directories under `home`.
+pub(crate) fn preset_roots(home: &Path, preset: &str) -> Option<Vec<PathBuf>> {
+    match preset {
+        "default" => Some(default_roots(home)),
+        "home" => Some(vec![home.to_path_buf()]),
+        "library" => Some(vec![home.join("Library")]),
+        "caches" => Some(vec![home.join("Library/Caches"), home.join(".cache")]),
+        _ => None,
+    }
+}
+
 /// Returns `Some(clean_target)` if `path` matches a managed pattern, else `None`.
 fn is_managed(path: &Path, home: &Path) -> Option<&'static str> {
     for pat in MANAGED_PATTERNS {
@@ -144,28 +155,49 @@ fn is_managed(path: &Path, home: &Path) -> Option<&'static str> {
     None
 }
 
-/// Collects all first-level entries across `roots`. Skips missing roots and empty dirs silently.
-fn collect_entries(roots: &[PathBuf], home: &Path) -> Vec<ExploreEntry> {
-    let mut entries = Vec::new();
+/// Collects all first-level entries across `roots`, invoking `on_entry` after
+/// measuring each candidate entry. Skips missing roots and empty dirs silently.
+pub(crate) fn collect_entries_with_progress<F>(
+    roots: &[PathBuf],
+    home: &Path,
+    mut on_entry: F,
+) -> Vec<ExploreEntry>
+where
+    F: FnMut(&Path, u64, usize, usize, u64),
+{
+    let mut candidates = Vec::new();
     for root in roots {
         let Ok(rd) = std::fs::read_dir(root) else {
             continue;
         };
         for entry in rd.flatten() {
-            let path = entry.path();
-            let size = dir_size(&path);
-            if size == 0 {
-                continue;
-            }
-            let managed = is_managed(&path, home);
-            entries.push(ExploreEntry {
-                path,
-                size,
-                managed,
-            });
+            candidates.push(entry.path());
         }
     }
+    let total = candidates.len();
+    let mut total_bytes: u64 = 0;
+    let mut entries = Vec::new();
+    for (idx, path) in candidates.into_iter().enumerate() {
+        let size = dir_size(&path);
+        total_bytes = total_bytes.saturating_add(size);
+        on_entry(&path, size, idx + 1, total, total_bytes);
+        if size == 0 {
+            continue;
+        }
+        let managed = is_managed(&path, home);
+        entries.push(ExploreEntry {
+            path,
+            size,
+            managed,
+        });
+    }
     entries
+}
+
+/// Collects all first-level entries across `roots`. Skips missing roots and empty dirs silently.
+#[cfg(test)]
+fn collect_entries(roots: &[PathBuf], home: &Path) -> Vec<ExploreEntry> {
+    collect_entries_with_progress(roots, home, |_, _, _, _, _| {})
 }
 
 /// Sorts `entries` by size descending and truncates to `top` if `Some`.
@@ -177,18 +209,31 @@ fn apply_top(mut entries: Vec<ExploreEntry>, top: Option<usize>) -> Vec<ExploreE
     entries
 }
 
+/// Core: collect, classify, split with per-entry progress callback.
+/// Returns `(managed_entries, unmanaged_entries)`, each sorted by size desc with `top` applied.
+pub(crate) fn explore_results_with_progress<F>(
+    home: &Path,
+    opts: &ExploreOptions,
+    on_entry: F,
+) -> (Vec<ExploreEntry>, Vec<ExploreEntry>)
+where
+    F: FnMut(&Path, u64, usize, usize, u64),
+{
+    let all = collect_entries_with_progress(&opts.roots, home, on_entry);
+    let (managed_raw, unmanaged_raw): (Vec<_>, Vec<_>) =
+        all.into_iter().partition(|e| e.managed.is_some());
+    let managed = apply_top(managed_raw, opts.top);
+    let unmanaged = apply_top(unmanaged_raw, opts.top);
+    (managed, unmanaged)
+}
+
 /// Core: collect, classify, split. Pure except for filesystem reads.
 /// Returns `(managed_entries, unmanaged_entries)`, each sorted by size desc with `top` applied.
 pub(crate) fn explore_results(
     home: &Path,
     opts: &ExploreOptions,
 ) -> (Vec<ExploreEntry>, Vec<ExploreEntry>) {
-    let all = collect_entries(&opts.roots, home);
-    let (managed_raw, unmanaged_raw): (Vec<_>, Vec<_>) =
-        all.into_iter().partition(|e| e.managed.is_some());
-    let managed = apply_top(managed_raw, opts.top);
-    let unmanaged = apply_top(unmanaged_raw, opts.top);
-    (managed, unmanaged)
+    explore_results_with_progress(home, opts, |_, _, _, _, _| {})
 }
 
 fn display_path(path: &Path, home: &Path) -> String {
@@ -197,6 +242,10 @@ fn display_path(path: &Path, home: &Path) -> String {
     } else {
         path.display().to_string()
     }
+}
+
+pub(crate) fn display_path_for(path: &Path, home: &Path) -> String {
+    display_path(path, home)
 }
 
 fn print_managed_table(entries: &[ExploreEntry], home: &Path) {
@@ -445,6 +494,32 @@ mod tests {
         assert_eq!(roots.len(), 4);
     }
 
+    #[test]
+    fn preset_roots_maps_known_presets_and_rejects_unknown() {
+        let home = PathBuf::from("/Users/test");
+        assert_eq!(preset_roots(&home, "default"), Some(default_roots(&home)));
+        assert_eq!(preset_roots(&home, "home"), Some(vec![home.clone()]));
+        assert_eq!(
+            preset_roots(&home, "library"),
+            Some(vec![home.join("Library")])
+        );
+        assert_eq!(
+            preset_roots(&home, "caches"),
+            Some(vec![home.join("Library/Caches"), home.join(".cache")])
+        );
+        assert_eq!(preset_roots(&home, "../etc"), None);
+        assert_eq!(preset_roots(&home, "unknown"), None);
+    }
+
+    #[test]
+    fn display_path_for_replaces_home_prefix_with_tilde() {
+        let home = PathBuf::from("/Users/alice");
+        assert_eq!(
+            display_path_for(&home.join(".cache/uv"), &home),
+            "~/.cache/uv"
+        );
+    }
+
     // ── Cycle 3: collect_entries ───────────────────────────────────────────
 
     #[test]
@@ -465,6 +540,40 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].path, app_dir);
         assert!(entries[0].size > 0);
+    }
+
+    #[test]
+    fn collect_entries_with_progress_reports_monotonic_counts_and_matches_collect_entries() {
+        let home = TempDir::new().unwrap();
+        let cache = home.path().join(".cache");
+        let a = cache.join("alpha");
+        let b = cache.join("beta");
+        let empty = cache.join("empty");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::create_dir_all(&empty).unwrap();
+        fs::write(a.join("a.bin"), vec![1u8; 4096]).unwrap();
+        fs::write(b.join("b.bin"), vec![2u8; 8192]).unwrap();
+
+        let mut ticks = Vec::new();
+        let with_prog = collect_entries_with_progress(
+            std::slice::from_ref(&cache),
+            home.path(),
+            |path, size, completed, total, total_bytes| {
+                ticks.push((path.to_path_buf(), size, completed, total, total_bytes));
+            },
+        );
+        let plain = collect_entries(&[cache], home.path());
+
+        assert_eq!(ticks.len(), 3);
+        for (idx, tick) in ticks.iter().enumerate() {
+            assert_eq!(tick.2, idx + 1);
+            assert_eq!(tick.3, 3);
+        }
+        assert!(ticks[2].4 >= ticks[1].4 && ticks[1].4 >= ticks[0].4);
+        assert_eq!(with_prog.len(), plain.len());
+        let expected_sum: u64 = plain.iter().map(|e| e.size).sum();
+        assert_eq!(ticks.last().unwrap().4, expected_sum);
     }
 
     #[test]

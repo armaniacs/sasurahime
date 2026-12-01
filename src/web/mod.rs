@@ -84,6 +84,9 @@ pub struct WebDeps {
     /// Runs the pgrep calls behind `collect_hints`. Injected so Web tests
     /// never spawn real processes.
     pub hint_runner: Arc<dyn crate::command::CommandRunner + Send + Sync>,
+    /// Runs `open -R` behind `POST /api/explore/reveal`. Injected so Web
+    /// tests never spawn real Finder windows.
+    pub explore_runner: Arc<dyn crate::command::CommandRunner + Send + Sync>,
     pub config_path: PathBuf,
 }
 
@@ -120,6 +123,7 @@ pub struct AppState {
     pub snapshot: Mutex<ScanSnapshot>,
     pub jobs: Mutex<jobs::JobRegistry>,
     pub scan_progress: Mutex<jobs::ScanStreamState>,
+    pub explore: Mutex<jobs::ExploreStreamState>,
     pub batches: Mutex<jobs::BatchRegistry>,
     pub config_lock: Mutex<()>,
 }
@@ -206,6 +210,7 @@ mod tests {
             clean_with_options: None,
             target_list: vec![("uv".to_string(), "Uv cache".to_string())],
             hint_runner: Arc::new(crate::test_helpers::MockRunner::new()),
+            explore_runner: Arc::new(crate::test_helpers::MockRunner::new()),
             config_path: dir.path().join("config.toml"),
         }
     }
@@ -226,6 +231,7 @@ mod tests {
             }),
             jobs: Mutex::new(jobs::JobRegistry::default()),
             scan_progress: Mutex::new(jobs::ScanStreamState::default()),
+            explore: Mutex::new(jobs::ExploreStreamState::default()),
             batches: Mutex::new(jobs::BatchRegistry::default()),
             config_lock: Mutex::new(()),
             token,
