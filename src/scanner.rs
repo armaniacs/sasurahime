@@ -4,6 +4,10 @@ use comfy_table::presets::{ASCII_FULL, UTF8_FULL};
 use comfy_table::Table;
 use rayon::prelude::*;
 
+/// The one hints-overlap note: the CLI scan table and the Web snapshot print
+/// the same sentence, so the text lives here and drifts nowhere.
+pub const HINTS_OVERLAP_NOTE: &str = "Known app hints (shown above) overlap the app-support / library-caches rows and are excluded from the total; log dirs below the 100 MB log threshold are counted only in the hints row.";
+
 /// The one measured-bytes decision: a row's bytes are measurable exactly when
 /// its status is `Pruneable`. Every byte-count consumer (the size sort, the
 /// table's counted column, the JSON `size_bytes`/`estimable` pair and both
@@ -166,18 +170,46 @@ pub(crate) fn scan_json_document(
 /// per cleaner as `NotFound`. The one detect interface; parallel/progress
 /// mechanics move behind it.
 pub fn detect_all(cleaners: &[Box<dyn Cleaner>]) -> (Vec<ScanResult>, Vec<usize>) {
+    detect_all_with_progress(cleaners, |_, _, _, _| {})
+}
+
+/// Runs detect on every available cleaner while invoking `on_progress` after
+/// each cleaner finishes with `(cleaner_name, completed_count, total_available, measured_total_bytes)`.
+/// Shares the exact single `is_available` pass, `rayon` parallel iteration,
+/// `counts_toward_total` exclusion (`hints`), and per-cleaner panic isolation
+/// with [`detect_all`].
+/// Performs the single `is_available` pass over `cleaners` and returns the
+/// indices of available cleaners in registration order.
+pub fn available_cleaners(cleaners: &[Box<dyn Cleaner>]) -> Vec<usize> {
+    (0..cleaners.len())
+        .filter(|&i| cleaners[i].is_available())
+        .collect()
+}
+
+/// Runs detect on the pre-selected `available` cleaner indices while invoking
+/// `on_progress` after each cleaner finishes with
+/// `(cleaner_name, completed_count, total_available, measured_total_bytes)`.
+pub fn detect_selected_with_progress<F>(
+    cleaners: &[Box<dyn Cleaner>],
+    available: &[usize],
+    on_progress: F,
+) -> Vec<ScanResult>
+where
+    F: Fn(&str, usize, usize, u64) + Sync,
+{
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
     let total = cleaners.len();
     let mut results: Vec<ScanResult> = (0..total)
         .map(|i| ScanResult::new(cleaners[i].name(), ScanStatus::NotFound))
         .collect();
 
-    // The one `is_available` pass per call: detect_all owns it and returns the
-    // indices, so no caller ever re-filters.
-    let available: Vec<usize> = (0..total).filter(|&i| cleaners[i].is_available()).collect();
-
     if !available.is_empty() {
+        let total_available = available.len();
+        let completed = AtomicUsize::new(0);
+        let measured_total_bytes = AtomicU64::new(0);
         let scanned: Vec<(usize, ScanResult)> =
-            crate::progress::with_parallel_scan(available.len(), |pb| {
+            crate::progress::with_parallel_scan(total_available, |pb| {
                 available
                     .par_iter()
                     .map(|&i| {
@@ -195,6 +227,17 @@ pub fn detect_all(cleaners: &[Box<dyn Cleaner>]) -> (Vec<ScanResult>, Vec<usize>
                         .unwrap_or_else(|_| {
                             ScanResult::new(cleaners[i].name(), ScanStatus::NotFound)
                         });
+                        let total_bytes = if counts_toward_total(&r) {
+                            if let Some(b) = measured_bytes(&r) {
+                                measured_total_bytes.fetch_add(b, Ordering::SeqCst) + b
+                            } else {
+                                measured_total_bytes.load(Ordering::SeqCst)
+                            }
+                        } else {
+                            measured_total_bytes.load(Ordering::SeqCst)
+                        };
+                        let done = completed.fetch_add(1, Ordering::SeqCst) + 1;
+                        on_progress(cleaners[i].name(), done, total_available, total_bytes);
                         pb.inc(1);
                         (i, r)
                     })
@@ -205,6 +248,25 @@ pub fn detect_all(cleaners: &[Box<dyn Cleaner>]) -> (Vec<ScanResult>, Vec<usize>
         }
     }
 
+    results
+}
+
+/// Runs detect on every available cleaner while invoking `on_progress` after
+/// each cleaner finishes with `(cleaner_name, completed_count, total_available, measured_total_bytes)`.
+/// Shares the exact single `is_available` pass, `rayon` parallel iteration,
+/// `counts_toward_total` exclusion (`hints`), and per-cleaner panic isolation
+/// with [`detect_all`].
+pub fn detect_all_with_progress<F>(
+    cleaners: &[Box<dyn Cleaner>],
+    on_progress: F,
+) -> (Vec<ScanResult>, Vec<usize>)
+where
+    F: Fn(&str, usize, usize, u64) + Sync,
+{
+    // The one `is_available` pass per call: detect_all owns it and returns the
+    // indices, so no caller ever re-filters.
+    let available = available_cleaners(cleaners);
+    let results = detect_selected_with_progress(cleaners, &available, on_progress);
     (results, available)
 }
 
@@ -276,9 +338,7 @@ pub fn run_scan(cleaners: &[Box<dyn Cleaner>], home: &std::path::Path) {
         .iter()
         .any(|r| r.name == "hints" && matches!(r.status, ScanStatus::Pruneable(_)));
     if hints_row_shown {
-        println!(
-            "\nKnown app hints (shown above) overlap the app-support / library-caches rows and are excluded from the total; log dirs below the 100 MB log threshold are counted only in the hints row."
-        );
+        println!("\n{HINTS_OVERLAP_NOTE}");
     }
 
     if unavailable > 0 {
@@ -642,5 +702,46 @@ mod tests {
             1,
             "is_available must be evaluated in exactly one pass per run_scan call"
         );
+    }
+
+    #[test]
+    fn detect_all_with_progress_reports_available_cleaners_and_measured_bytes() {
+        use std::sync::{Arc, Mutex};
+        type ProgressEvent = (String, usize, usize, u64);
+        let events: Arc<Mutex<Vec<ProgressEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        let cleaners: Vec<Box<dyn Cleaner>> = vec![
+            Box::new(StubCleaner {
+                name: "alpha",
+                status: ScanStatus::Pruneable(100),
+                available: true,
+            }),
+            Box::new(StubCleaner {
+                name: "hints",
+                status: ScanStatus::Pruneable(9999),
+                available: true,
+            }),
+            Box::new(StubCleaner {
+                name: "hidden",
+                status: ScanStatus::Pruneable(500),
+                available: false,
+            }),
+        ];
+        let (_results, available) =
+            detect_all_with_progress(&cleaners, |name, done, total, bytes| {
+                events_cb
+                    .lock()
+                    .unwrap()
+                    .push((name.to_string(), done, total, bytes));
+            });
+        assert_eq!(available, vec![0, 1]);
+        let recorded = events.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        let mut dones: Vec<usize> = recorded.iter().map(|e| e.1).collect();
+        dones.sort();
+        assert_eq!(dones, vec![1, 2]);
+        assert!(recorded.iter().all(|e| e.2 == 2));
+        // hints is excluded from measured_total_bytes via counts_toward_total
+        assert_eq!(recorded.iter().map(|e| e.3).max(), Some(100));
     }
 }

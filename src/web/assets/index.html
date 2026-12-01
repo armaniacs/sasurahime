@@ -12,8 +12,19 @@
 <div class="topbar-meta">
 <span id="stale-badge" class="badge badge-hidden">更新あり</span>
 <span id="meta-summary" class="meta-summary"></span>
+<button id="shutdown-btn" type="button" class="danger" hidden>終了する</button>
 </div>
 </header>
+<div id="shutdown-confirm" class="banner banner-warn banner-hidden" role="dialog" aria-label="サーバー終了の確認">
+<div class="banner-row">
+<span>サーバーを終了しますか？終了後はこのタブから再接続できなくなります。</span>
+<div class="row">
+<button id="shutdown-confirm-btn" type="button" class="danger">停止を確定する</button>
+<button id="shutdown-cancel-btn" type="button">キャンセル</button>
+</div>
+</div>
+<p id="shutdown-error" class="error" role="alert"></p>
+</div>
 <div id="frozen-banner" class="banner banner-hidden" role="status"></div>
 
 <section id="gate-view" class="gate" hidden>
@@ -28,18 +39,24 @@
 <p class="gate-help">コードが無効と表示された場合は、端末で起動コマンドを終了し、もう一度起動し直して新しいコードで接続してください。</p>
 </section>
 
+<section id="shutdown-view" class="gate" hidden>
+<h2>サーバーを終了しました</h2>
+<p>サーバーを終了しました。このタブを閉じても大丈夫です。</p>
+</section>
+
 <div id="app-view" hidden>
+<section id="activity-bar" class="activity-bar" aria-live="polite" aria-label="ライブアクティビティ"></section>
 <nav class="tabs" aria-label="表示切り替え">
-<button type="button" class="tab-button" data-tab="scan">スキャン</button>
+<button type="button" class="tab-button" data-tab="scan">スキャン・掃除</button>
 <button type="button" class="tab-button" data-tab="targets">ターゲット</button>
-<button type="button" class="tab-button" data-tab="history">履歴</button>
+<button type="button" class="tab-button" data-tab="history">履歴・書き出し</button>
 <button type="button" class="tab-button" data-tab="doctor">診断</button>
 <button type="button" class="tab-button" data-tab="explore">探索</button>
-<button type="button" class="tab-button" data-tab="config">設定</button>
+<button type="button" class="tab-button" data-tab="config">設定・方針試算</button>
 </nav>
 <main>
 <section id="panel-scan" class="panel" data-panel="scan">
-<h2>スキャン結果</h2>
+<h2>スキャン・掃除</h2>
 <div id="scan-root"></div>
 </section>
 <section id="panel-targets" class="panel" data-panel="targets" hidden>
@@ -47,7 +64,7 @@
 <div id="targets-root"></div>
 </section>
 <section id="panel-history" class="panel" data-panel="history" hidden>
-<h2>履歴</h2>
+<h2>履歴・書き出し</h2>
 <div id="history-root"></div>
 </section>
 <section id="panel-doctor" class="panel" data-panel="doctor" hidden>
@@ -55,11 +72,11 @@
 <div id="doctor-root"></div>
 </section>
 <section id="panel-explore" class="panel" data-panel="explore" hidden>
-<h2>探索マップ</h2>
+<h2>探索</h2>
 <div id="explore-root"></div>
 </section>
 <section id="panel-config" class="panel" data-panel="config" hidden>
-<h2>設定</h2>
+<h2>設定・方針試算</h2>
 <div id="config-root"></div>
 </section>
 </main>

@@ -13,11 +13,19 @@ const CONFIG_FIELDS: &[&str] = &[
     "exclude",
 ];
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::sync::atomic::Ordering;
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use super::{AppState, ScanSnapshot, WebDeps};
+pub use super::jobs::format_event;
+use super::jobs::{
+    safe_display_name, BatchItemResult, BatchItemSpec, DigestCollector, ErrorSummary,
+    ExploreCleanPreviewItem, ExploreItemView, PreviewSummary, ProgressDigest, SkippedDetail,
+};
+use super::{invoke_clean, AppState, ScanSnapshot, WebCleanParams, WebDeps};
+use crate::cleaner::{Cleaner, ConfirmationRequirement, DeleteError, SkipCause, SkippedEntry};
 use crate::web::http::{self, HttpMethod, RawRequest, RawResponse, WebError};
 
 fn err(status: u16, code: &str, message: &str) -> RawResponse {
@@ -134,12 +142,25 @@ pub(crate) fn job_id_from(path: &str, suffix: &str) -> Option<u64> {
     id_part.parse::<u64>().ok()
 }
 
-pub fn format_event(kind: &str, data: &str) -> String {
-    let single: String = data
-        .chars()
-        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
-        .collect();
-    format!("event: {kind}\ndata: {single}\n\n")
+pub(crate) fn batch_id_from(path: &str, suffix: &str) -> Option<u64> {
+    let rest = path.strip_prefix("/api/batches/")?;
+    let id_part = if suffix.is_empty() {
+        rest
+    } else {
+        rest.strip_suffix(suffix)?
+    };
+    if id_part.is_empty() || id_part.contains('/') {
+        return None;
+    }
+    id_part.parse::<u64>().ok()
+}
+
+pub(crate) fn target_items_name_from(path: &str) -> Option<&str> {
+    let name = path.strip_prefix("/api/targets/")?.strip_suffix("/items")?;
+    if name.is_empty() || name.contains('/') {
+        return None;
+    }
+    Some(name)
 }
 
 pub fn config_version(path: &Path) -> u64 {
@@ -168,11 +189,15 @@ pub fn config_version(path: &Path) -> u64 {
     hash
 }
 
-fn snapshot_items(snapshot: &ScanSnapshot) -> Vec<serde_json::Value> {
-    match serde_json::from_str::<serde_json::Value>(&snapshot.targets_json) {
+fn snapshot_array(raw: &str) -> Vec<serde_json::Value> {
+    match serde_json::from_str::<serde_json::Value>(raw) {
         Ok(serde_json::Value::Array(items)) => items,
         _ => Vec::new(),
     }
+}
+
+fn snapshot_items(snapshot: &ScanSnapshot) -> Vec<serde_json::Value> {
+    snapshot_array(&snapshot.targets_json)
 }
 
 fn snapshot_size_map(snapshot: &ScanSnapshot) -> std::collections::HashMap<String, u64> {
@@ -186,11 +211,229 @@ fn snapshot_size_map(snapshot: &ScanSnapshot) -> std::collections::HashMap<Strin
     map
 }
 
+struct HeartbeatSignal {
+    stopped: Mutex<bool>,
+    cvar: Condvar,
+}
+
+impl HeartbeatSignal {
+    fn new() -> Self {
+        Self {
+            stopped: Mutex::new(false),
+            cvar: Condvar::new(),
+        }
+    }
+}
+
+struct ScopedHeartbeatGuard<'scope, 'env> {
+    signal: &'env HeartbeatSignal,
+    handle: Option<std::thread::ScopedJoinHandle<'scope, ()>>,
+}
+
+impl Drop for ScopedHeartbeatGuard<'_, '_> {
+    fn drop(&mut self) {
+        if let Ok(mut stopped) = self.signal.stopped.lock() {
+            *stopped = true;
+            self.signal.cvar.notify_all();
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn spawn_scoped_heartbeat<'scope, 'env, F>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    signal: &'env HeartbeatSignal,
+    collector: &'env Mutex<DigestCollector>,
+    stop: &'env std::sync::atomic::AtomicBool,
+    start: Instant,
+    on_digest: F,
+) -> ScopedHeartbeatGuard<'scope, 'env>
+where
+    F: Fn(ProgressDigest) + Send + 'scope,
+{
+    let handle = scope.spawn(move || loop {
+        {
+            let Ok(guard) = signal.stopped.lock() else {
+                break;
+            };
+            if *guard || stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let (guard, _) = match signal.cvar.wait_timeout(guard, Duration::from_millis(200)) {
+                Ok(pair) => pair,
+                Err(_) => break,
+            };
+            if *guard || stop.load(Ordering::SeqCst) {
+                break;
+            }
+        }
+        let maybe_digest = collector
+            .lock()
+            .ok()
+            .and_then(|mut c| c.record_heartbeat(start.elapsed()));
+        if let Some(digest) = maybe_digest {
+            on_digest(digest);
+        }
+    });
+    ScopedHeartbeatGuard {
+        signal,
+        handle: Some(handle),
+    }
+}
+
+pub struct WebProgressReporter<'a> {
+    state: &'a AppState,
+    job_id: u64,
+    collector: &'a Mutex<DigestCollector>,
+    start: Instant,
+}
+
+impl<'a> WebProgressReporter<'a> {
+    pub fn new(
+        state: &'a AppState,
+        job_id: u64,
+        collector: &'a Mutex<DigestCollector>,
+        start: Instant,
+    ) -> Self {
+        Self {
+            state,
+            job_id,
+            collector,
+            start,
+        }
+    }
+}
+
+impl crate::progress::ProgressReporter for WebProgressReporter<'_> {
+    fn show_spinner(&self) -> bool {
+        false
+    }
+
+    fn progress_init(&self, label: &str, total: usize) {
+        let digest = self
+            .collector
+            .lock()
+            .ok()
+            .map(|mut c| c.record_init(label, total, self.start.elapsed()));
+        if let Some(d) = digest {
+            if let Ok(mut jobs) = self.state.jobs.lock() {
+                jobs.push_digest(self.job_id, d);
+            }
+        }
+    }
+
+    fn progress_tick(&self, path: &Path, current: usize, size_bytes: u64) {
+        let name = safe_display_name(path);
+        let maybe_digest = self
+            .collector
+            .lock()
+            .ok()
+            .and_then(|mut c| c.record_tick(&name, current, size_bytes, self.start.elapsed()));
+        if let Some(d) = maybe_digest {
+            if let Ok(mut jobs) = self.state.jobs.lock() {
+                jobs.push_digest(self.job_id, d);
+            }
+        }
+    }
+
+    fn progress_finish(&self) {}
+}
+
+struct BatchProgressReporter<'a> {
+    state: &'a AppState,
+    batch_id: u64,
+    collector: &'a Mutex<DigestCollector>,
+    start: Instant,
+}
+
+impl crate::progress::ProgressReporter for BatchProgressReporter<'_> {
+    fn show_spinner(&self) -> bool {
+        false
+    }
+
+    fn progress_init(&self, _label: &str, _total: usize) {}
+
+    fn progress_tick(&self, path: &Path, _current: usize, size_bytes: u64) {
+        let name = safe_display_name(path);
+        let maybe_digest = self
+            .collector
+            .lock()
+            .ok()
+            .and_then(|mut c| c.record_sub_tick(&name, size_bytes, self.start.elapsed()));
+        if let Some(d) = maybe_digest {
+            if let Ok(mut batches) = self.state.batches.lock() {
+                batches.push_digest(self.batch_id, d);
+            }
+        }
+    }
+
+    fn progress_finish(&self) {}
+}
+
 pub fn refresh_snapshot(deps: &WebDeps, now_secs: u64) -> ScanSnapshot {
     let cleaners = (deps.list_cleaners)();
     let (results, available) = crate::scanner::detect_all(&cleaners);
+    build_snapshot(deps, &cleaners, &results, &available, now_secs)
+}
+
+pub fn refresh_snapshot_with_progress(state: &AppState, now_secs: u64) {
+    let cleaners = (state.deps.list_cleaners)();
+    let available = crate::scanner::available_cleaners(&cleaners);
+    let start = Instant::now();
+    let collector = Mutex::new(DigestCollector::new("scan", "scan"));
+    if let Ok(mut sp) = state.scan_progress.lock() {
+        sp.start_run();
+        if let Ok(mut c) = collector.lock() {
+            let init = c.record_init("scan", available.len(), Duration::ZERO);
+            sp.push_digest(init);
+        }
+    }
+    let signal = HeartbeatSignal::new();
+    let results = std::thread::scope(|scope| {
+        let hb = spawn_scoped_heartbeat(scope, &signal, &collector, &state.stop, start, |digest| {
+            if let Ok(mut sp) = state.scan_progress.lock() {
+                sp.push_digest(digest);
+            }
+        });
+        let outcome = crate::scanner::detect_selected_with_progress(
+            &cleaners,
+            &available,
+            |name, completed, total, total_bytes| {
+                let maybe_digest = collector.lock().ok().and_then(|mut c| {
+                    c.record_snapshot_tick(name, completed, total, total_bytes, start.elapsed())
+                });
+                if let Some(digest) = maybe_digest {
+                    if let Ok(mut sp) = state.scan_progress.lock() {
+                        sp.push_digest(digest);
+                    }
+                }
+            },
+        );
+        drop(hb);
+        outcome
+    });
+    let fresh = build_snapshot(&state.deps, &cleaners, &results, &available, now_secs);
+    let total_bytes = fresh.total_reclaimable_bytes;
+    let count = available.len();
+    if let Ok(mut guard) = state.snapshot.lock() {
+        *guard = fresh;
+    }
+    if let Ok(mut sp) = state.scan_progress.lock() {
+        sp.finish_run(total_bytes, count);
+    }
+}
+
+fn build_snapshot(
+    deps: &WebDeps,
+    cleaners: &[Box<dyn crate::cleaner::Cleaner>],
+    results: &[crate::cleaner::ScanResult],
+    available: &[usize],
+    now_secs: u64,
+) -> ScanSnapshot {
     let mut risks = std::collections::HashMap::new();
-    for &i in &available {
+    for &i in available {
         risks.insert(cleaners[i].name(), cleaners[i].risk());
     }
     let denied = crate::doctor::denied_paths(&deps.home);
@@ -232,8 +475,43 @@ pub fn refresh_snapshot(deps: &WebDeps, now_secs: u64) -> ScanSnapshot {
         .get("total_reclaimable_bytes")
         .and_then(|t| t.as_u64())
         .unwrap_or(total);
+    let advisories: Vec<serde_json::Value> = available
+        .iter()
+        .filter_map(|&i| {
+            cleaners[i]
+                .advisory()
+                .map(|note| serde_json::json!({"target": cleaners[i].name(), "note": note}))
+        })
+        .collect();
+    // CLI の scanner.rs と同一条件・同一文言: hints 行が Pruneable のときだけ
+    // 重複注意文を載せる。文言は scanner::HINTS_OVERLAP_NOTE の一括所有。
+    let hints_row_shown = rows
+        .iter()
+        .any(|r| r.name == "hints" && matches!(r.status, crate::cleaner::ScanStatus::Pruneable(_)));
+    let notes: Vec<String> = if hints_row_shown {
+        vec![crate::scanner::HINTS_OVERLAP_NOTE.to_string()]
+    } else {
+        Vec::new()
+    };
+    // CLI の Tip セクションと同一集合 (閾値以上・top5)。detect() 内の集計で
+    // 捨てられているのと同じデータを、Web では表示のために保持する。
+    let hints_apps: Vec<serde_json::Value> =
+        crate::hint::collect_hints(&deps.home, deps.hint_runner.as_ref())
+            .iter()
+            .map(|h| {
+                serde_json::json!({
+                    "name": h.entry.display_name,
+                    "size_bytes": h.size_bytes,
+                    "running": h.running,
+                    "commands": h.entry.commands,
+                })
+            })
+            .collect();
     ScanSnapshot {
         targets_json,
+        advisories_json: serde_json::to_string(&advisories).unwrap_or_else(|_| "[]".to_string()),
+        notes_json: serde_json::to_string(&notes).unwrap_or_else(|_| "[]".to_string()),
+        hints_apps_json: serde_json::to_string(&hints_apps).unwrap_or_else(|_| "[]".to_string()),
         total_reclaimable_bytes: total_bytes,
         computed_at_secs: now_secs,
         stale: false,
@@ -327,12 +605,58 @@ fn snapshot_html(snapshot: &ScanSnapshot) -> String {
             "<tr><td>{name}</td><td>{size}</td><td>{status}</td><td>{risk}</td></tr>"
         ));
     }
+    let mut sections = String::new();
+    let advisories = snapshot_array(&snapshot.advisories_json);
+    if !advisories.is_empty() {
+        sections.push_str("<h2>Notes</h2><ul>");
+        for a in &advisories {
+            let target = escape_html(a.get("target").and_then(|t| t.as_str()).unwrap_or(""));
+            let note = escape_html(a.get("note").and_then(|n| n.as_str()).unwrap_or(""));
+            sections.push_str(&format!("<li><strong>{target}</strong>: {note}</li>"));
+        }
+        sections.push_str("</ul>");
+    }
+    let apps = snapshot_array(&snapshot.hints_apps_json);
+    if !apps.is_empty() {
+        sections.push_str(
+            "<h2>Known app hints</h2><table><thead><tr><th>Name</th><th>Size</th>\
+             <th>Running</th><th>Commands</th></tr></thead><tbody>",
+        );
+        for a in &apps {
+            let name = escape_html(a.get("name").and_then(|n| n.as_str()).unwrap_or(""));
+            let size = a
+                .get("size_bytes")
+                .and_then(|s| s.as_u64())
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let running = if a.get("running").and_then(|r| r.as_bool()).unwrap_or(false) {
+                "yes"
+            } else {
+                "no"
+            };
+            let cmds = a
+                .get("commands")
+                .and_then(|c| c.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|c| c.as_str())
+                        .map(escape_html)
+                        .collect::<Vec<_>>()
+                        .join("<br>")
+                })
+                .unwrap_or_default();
+            sections.push_str(&format!(
+                "<tr><td>{name}</td><td>{size}</td><td>{running}</td><td>{cmds}</td></tr>"
+            ));
+        }
+        sections.push_str("</tbody></table>");
+    }
     format!(
         "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
 <title>Snapshot</title><style>table{{border-collapse:collapse}}td,th{{border:1px solid #999;padding:4px 8px}}</style></head>\
 <body><h1>Snapshot</h1><p>Total reclaimable: {} bytes</p>\
 <table><thead><tr><th>Name</th><th>Size</th><th>Status</th><th>Risk</th></tr></thead>\
-<tbody>{rows}</tbody></table></body></html>",
+<tbody>{rows}</tbody></table>{sections}</body></html>",
         snapshot.total_reclaimable_bytes
     )
 }
@@ -359,9 +683,28 @@ fn handle_exchange(req: &RawRequest, state: &AppState, now_secs: u64) -> RawResp
         Err(e) => return e,
     };
     match store.consume(code, now_secs) {
-        Ok(token) => http::json(200, &serde_json::json!({"token": token.hex()})),
+        Ok(token) => {
+            let mut resp = http::json(200, &serde_json::json!({"token": token.hex()}));
+            resp.headers
+                .push(crate::web::auth::resume_set_cookie_header(
+                    &state.resume_secret,
+                ));
+            resp
+        }
         Err(e) => http::error_response(e, false),
     }
+}
+
+fn handle_resume(req: &RawRequest, state: &AppState) -> RawResponse {
+    if let Err(err) = crate::web::auth::check_resume(&req.headers, &state.resume_secret) {
+        return http::error_response(err, false);
+    }
+    http::json(200, &serde_json::json!({"token": state.token.hex()}))
+}
+
+fn handle_server_shutdown(state: &AppState) -> RawResponse {
+    state.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    http::json(200, &serde_json::json!({"shutting_down": true}))
 }
 
 fn handle_views_scan(state: &AppState) -> RawResponse {
@@ -377,8 +720,40 @@ fn handle_views_scan(state: &AppState) -> RawResponse {
             "total_reclaimable_bytes": snapshot.total_reclaimable_bytes,
             "computed_at_secs": snapshot.computed_at_secs,
             "stale": snapshot.stale,
+            "advisories": snapshot_array(&snapshot.advisories_json),
+            "notes": snapshot_array(&snapshot.notes_json),
+            "hints_apps": snapshot_array(&snapshot.hints_apps_json),
         }),
     )
+}
+
+fn handle_views_scan_status(state: &AppState) -> RawResponse {
+    let stale = match lock_or_500(state.snapshot.lock()) {
+        Ok(g) => g.stale,
+        Err(e) => return e,
+    };
+    let (scanning, digest) = match lock_or_500(state.scan_progress.lock()) {
+        Ok(sp) => (sp.active, sp.latest_digest.clone()),
+        Err(e) => return e,
+    };
+    http::json(
+        200,
+        &serde_json::json!({
+            "scanning": scanning,
+            "stale": stale,
+            "digest": digest,
+        }),
+    )
+}
+
+fn handle_views_scan_events(state: &AppState) -> RawResponse {
+    match lock_or_500(state.scan_progress.lock()) {
+        Ok(sp) => {
+            let body: String = sp.events.iter().cloned().collect();
+            http::text(200, body, "text/event-stream")
+        }
+        Err(e) => e,
+    }
 }
 
 fn handle_views_targets(state: &AppState) -> RawResponse {
@@ -435,6 +810,530 @@ fn handle_views_explore_map() -> RawResponse {
     http::json(200, &serde_json::json!({"patterns": patterns}))
 }
 
+fn current_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn to_explore_item_views(
+    entries: Vec<crate::explorer::ExploreEntry>,
+    home: &Path,
+) -> Vec<ExploreItemView> {
+    entries
+        .into_iter()
+        .map(|entry| ExploreItemView {
+            display_path: crate::explorer::display_path_for(&entry.path, home),
+            abs_path: entry.path,
+            size_bytes: entry.size,
+            managed_target: entry.managed.map(str::to_string),
+        })
+        .collect()
+}
+
+fn resolve_explore_candidate_path(raw: &str, home: &Path) -> Result<PathBuf, RawResponse> {
+    if raw.is_empty() || raw.contains('\0') || raw.contains("..") {
+        return Err(bad_request("unsafe_path", "unsafe path"));
+    }
+    if raw == "~" || raw == "~/" || raw == "/" {
+        return Err(bad_request("unsafe_path", "unsafe path"));
+    }
+    let candidate = if let Some(rel) = raw.strip_prefix("~/") {
+        let rel_path = Path::new(rel);
+        if rel.is_empty()
+            || rel_path.is_absolute()
+            || rel_path
+                .components()
+                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(bad_request("unsafe_path", "unsafe path"));
+        }
+        home.join(rel_path)
+    } else {
+        let p = Path::new(raw);
+        if !p.is_absolute() {
+            return Err(bad_request("unsafe_path", "unsafe path"));
+        }
+        p.to_path_buf()
+    };
+    let home_canon = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    if candidate == home || candidate == home_canon {
+        return Err(bad_request("unsafe_path", "unsafe path"));
+    }
+    if !candidate.starts_with(home) && !candidate.starts_with(&home_canon) {
+        return Err(bad_request("unsafe_path", "unsafe path"));
+    }
+    if !crate::safety::is_safe_delete_target(&candidate) {
+        return Err(bad_request("unsafe_path", "unsafe path"));
+    }
+    let scope_base = if candidate.starts_with(home) {
+        home
+    } else {
+        &home_canon
+    };
+    if matches!(
+        crate::safety::symlink_scope(scope_base, &candidate),
+        crate::safety::SymlinkScope::Rejected
+    ) {
+        return Err(bad_request("unsafe_path", "unsafe path"));
+    }
+    if let Ok(canon) = std::fs::canonicalize(&candidate) {
+        if canon == home_canon
+            || !canon.starts_with(&home_canon)
+            || !crate::safety::is_safe_delete_target(&canon)
+        {
+            return Err(bad_request("unsafe_path", "unsafe path"));
+        }
+    }
+    Ok(candidate)
+}
+
+fn handle_explore_scan(req: &RawRequest, state: &AppState) -> RawResponse {
+    let preset = if req.body.iter().all(|b| b.is_ascii_whitespace()) {
+        "default".to_string()
+    } else {
+        let value = match json_body(req) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        if !value.is_object() {
+            return bad_request("invalid_body", "invalid body");
+        }
+        match value.get("preset") {
+            None | Some(serde_json::Value::Null) => "default".to_string(),
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(_) => return bad_request("invalid_body", "invalid body"),
+        }
+    };
+    if crate::explorer::preset_roots(&state.deps.home, &preset).is_none() {
+        return bad_request("invalid_body", "invalid preset");
+    }
+    let mut ex = match lock_or_500(state.explore.lock()) {
+        Ok(g) => g,
+        Err(e) => return e,
+    };
+    if ex.active || ex.clean_active {
+        return conflict("already_running");
+    }
+    ex.start_run(&preset);
+    let mut collector = DigestCollector::new("explore", &preset);
+    let init = collector.record_init(&preset, 0, Duration::ZERO);
+    ex.push_digest(init);
+    http::json(
+        202,
+        &serde_json::json!({
+            "accepted": true,
+            "preset": preset,
+        }),
+    )
+}
+
+pub fn run_explore_scan(state: &AppState) {
+    let preset = match state.explore.lock() {
+        Ok(ex) => {
+            if !ex.active {
+                return;
+            }
+            ex.preset.clone()
+        }
+        Err(_) => return,
+    };
+    struct ExploreScanGuard<'a>(&'a AppState);
+    impl Drop for ExploreScanGuard<'_> {
+        fn drop(&mut self) {
+            if let Ok(mut ex) = self.0.explore.lock() {
+                ex.active = false;
+            }
+        }
+    }
+    let _guard = ExploreScanGuard(state);
+
+    let roots = crate::explorer::preset_roots(&state.deps.home, &preset)
+        .unwrap_or_else(|| crate::explorer::default_roots(&state.deps.home));
+    let opts = crate::explorer::ExploreOptions {
+        roots,
+        top: None,
+        dry_run: false,
+    };
+    let start = Instant::now();
+    let collector = Mutex::new(DigestCollector::new("explore", &preset));
+    if let Ok(mut c) = collector.lock() {
+        let _ = c.record_init(&preset, 0, Duration::ZERO);
+    }
+    let signal = HeartbeatSignal::new();
+    let (managed_raw, unmanaged_raw) = std::thread::scope(|scope| {
+        let hb = spawn_scoped_heartbeat(scope, &signal, &collector, &state.stop, start, |digest| {
+            if let Ok(mut ex) = state.explore.lock() {
+                ex.push_digest(digest);
+            }
+        });
+        let outcome = crate::explorer::explore_results_with_progress(
+            &state.deps.home,
+            &opts,
+            |path, _size, completed, total, total_bytes| {
+                let name = safe_display_name(path);
+                let maybe_digest = collector.lock().ok().and_then(|mut c| {
+                    c.record_snapshot_tick(&name, completed, total, total_bytes, start.elapsed())
+                });
+                if let Some(digest) = maybe_digest {
+                    if let Ok(mut ex) = state.explore.lock() {
+                        ex.push_digest(digest);
+                    }
+                }
+            },
+        );
+        drop(hb);
+        outcome
+    });
+    let managed = to_explore_item_views(managed_raw, &state.deps.home);
+    let unmanaged = to_explore_item_views(unmanaged_raw, &state.deps.home);
+    if let Ok(mut ex) = state.explore.lock() {
+        ex.finish_run(managed, unmanaged, current_unix_secs());
+    }
+}
+
+fn handle_explore_events(state: &AppState) -> RawResponse {
+    match lock_or_500(state.explore.lock()) {
+        Ok(ex) => {
+            let body: String = ex.events.iter().cloned().collect();
+            http::text(200, body, "text/event-stream")
+        }
+        Err(e) => e,
+    }
+}
+
+fn handle_explore_results(state: &AppState) -> RawResponse {
+    match lock_or_500(state.explore.lock()) {
+        Ok(ex) => http::json(
+            200,
+            &serde_json::json!({
+                "active": ex.active,
+                "clean_active": ex.clean_active,
+                "preset": ex.preset,
+                "computed_at_secs": ex.computed_at_secs,
+                "digest": ex.latest_digest,
+                "managed": ex.managed,
+                "unmanaged": ex.unmanaged,
+            }),
+        ),
+        Err(e) => e,
+    }
+}
+
+fn handle_explore_clean(req: &RawRequest, state: &AppState) -> RawResponse {
+    if state.deps.frozen {
+        return conflict("frozen_mode");
+    }
+    let value = match json_body(req) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if !value.is_object() {
+        return bad_request("invalid_body", "invalid body");
+    }
+    let dry_run = match req_bool(&value, "dry_run") {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
+    let raw_paths = match value.get("paths").and_then(|v| v.as_array()) {
+        Some(arr) if !arr.is_empty() && arr.len() <= 200 => arr,
+        _ => return bad_request("invalid_body", "invalid body"),
+    };
+    let mut seen = HashSet::with_capacity(raw_paths.len());
+    let mut requested = Vec::with_capacity(raw_paths.len());
+    for entry in raw_paths {
+        let Some(s) = entry.as_str() else {
+            return bad_request("invalid_body", "invalid body");
+        };
+        if s.is_empty() || s.len() > 4096 {
+            return bad_request("unsafe_path", "unsafe path");
+        }
+        let candidate = match resolve_explore_candidate_path(s, &state.deps.home) {
+            Ok(c) => c,
+            Err(resp) => return resp,
+        };
+        if seen.insert(candidate.clone()) {
+            requested.push((s.to_string(), candidate));
+        }
+    }
+
+    let matched: Vec<ExploreItemView> = {
+        let mut ex = match lock_or_500(state.explore.lock()) {
+            Ok(g) => g,
+            Err(e) => return e,
+        };
+        if ex.active || ex.clean_active {
+            return conflict("already_running");
+        }
+        let mut items = Vec::with_capacity(requested.len());
+        for (raw, candidate) in &requested {
+            if ex
+                .managed
+                .iter()
+                .any(|m| &m.display_path == raw || &m.abs_path == candidate)
+            {
+                return bad_request(
+                    "unsafe_path",
+                    "managed paths must be cleaned via their dedicated target",
+                );
+            }
+            let Some(found) = ex
+                .unmanaged
+                .iter()
+                .find(|u| &u.display_path == raw || &u.abs_path == candidate)
+            else {
+                return bad_request("not_found", "path not in latest explore results");
+            };
+            items.push(found.clone());
+        }
+        if !dry_run {
+            ex.clean_active = true;
+        }
+        items
+    };
+
+    struct CleanActiveGuard<'a>(&'a AppState);
+    impl Drop for CleanActiveGuard<'_> {
+        fn drop(&mut self) {
+            if let Ok(mut ex) = self.0.explore.lock() {
+                ex.clean_active = false;
+            }
+        }
+    }
+    let _clean_guard = if !dry_run {
+        Some(CleanActiveGuard(state))
+    } else {
+        None
+    };
+
+    let home_canon =
+        std::fs::canonicalize(&state.deps.home).unwrap_or_else(|_| state.deps.home.to_path_buf());
+    for item in &matched {
+        let scope_base = if item.abs_path.starts_with(&state.deps.home) {
+            &state.deps.home
+        } else {
+            &home_canon
+        };
+        if item.abs_path == state.deps.home
+            || item.abs_path == home_canon
+            || !crate::safety::is_safe_delete_target(&item.abs_path)
+            || matches!(
+                crate::safety::symlink_scope(scope_base, &item.abs_path),
+                crate::safety::SymlinkScope::Rejected
+            )
+        {
+            return bad_request("unsafe_path", "unsafe path");
+        }
+    }
+
+    if dry_run {
+        let mut total_bytes: u64 = 0;
+        let mut items_out = Vec::with_capacity(matched.len());
+        for item in &matched {
+            let size = crate::format::dir_size(&item.abs_path);
+            total_bytes = total_bytes.saturating_add(size);
+            items_out.push(ExploreCleanPreviewItem {
+                display_path: item.display_path.clone(),
+                size_bytes: size,
+            });
+        }
+        return http::json(
+            200,
+            &serde_json::json!({
+                "dry_run": true,
+                "total_bytes": total_bytes,
+                "items": items_out,
+            }),
+        );
+    }
+
+    let trash_mode = if fresh_config(state).trash_mode {
+        crate::trash::TrashMode::Trash
+    } else {
+        crate::trash::TrashMode::Permanent
+    };
+    let delete_items: Vec<(PathBuf, u64)> = matched
+        .iter()
+        .map(|item| {
+            let size = crate::format::dir_size(&item.abs_path);
+            (item.abs_path.clone(), size)
+        })
+        .collect();
+
+    struct ExploreCleanReporter<'a> {
+        state: &'a AppState,
+        collector: &'a Mutex<DigestCollector>,
+        start: Instant,
+    }
+    impl crate::progress::ProgressReporter for ExploreCleanReporter<'_> {
+        fn show_spinner(&self) -> bool {
+            false
+        }
+        fn progress_init(&self, label: &str, total: usize) {
+            let digest = self
+                .collector
+                .lock()
+                .ok()
+                .map(|mut c| c.record_init(label, total, self.start.elapsed()));
+            if let Some(d) = digest {
+                if let Ok(mut ex) = self.state.explore.lock() {
+                    ex.push_digest(d);
+                }
+            }
+        }
+        fn progress_tick(&self, path: &Path, current: usize, size_bytes: u64) {
+            let name = safe_display_name(path);
+            let maybe_digest =
+                self.collector.lock().ok().and_then(|mut c| {
+                    c.record_tick(&name, current, size_bytes, self.start.elapsed())
+                });
+            if let Some(d) = maybe_digest {
+                if let Ok(mut ex) = self.state.explore.lock() {
+                    ex.push_digest(d);
+                }
+            }
+        }
+        fn progress_finish(&self) {}
+    }
+
+    let start = Instant::now();
+    let collector = Mutex::new(DigestCollector::new("clean", "explore"));
+    let signal = HeartbeatSignal::new();
+    let runner = crate::command::SystemCommandRunner;
+    let clean_result = std::thread::scope(|scope| {
+        let hb = spawn_scoped_heartbeat(scope, &signal, &collector, &state.stop, start, |digest| {
+            if let Ok(mut ex) = state.explore.lock() {
+                ex.push_digest(digest);
+            }
+        });
+        let reporter = ExploreCleanReporter {
+            state,
+            collector: &collector,
+            start,
+        };
+        let res = crate::trash::delete_ledger(
+            "explore",
+            &reporter,
+            &delete_items,
+            crate::trash::seam_delete(&runner, trash_mode),
+        );
+        drop(hb);
+        res
+    });
+
+    let skipped_details = build_skipped_details(&clean_result.skipped, &state.deps.home);
+    if clean_result.bytes_freed > 0 {
+        let history_entry = crate::history::HistoryEntry {
+            timestamp: crate::history::current_timestamp_rfc3339(),
+            cleaner: "explore".to_string(),
+            freed_bytes: clean_result.bytes_freed,
+            skipped_count: clean_result.skipped.len(),
+            moved_to_trash: clean_result.uses_trash,
+        };
+        let history_dir = crate::history::default_history_dir(&state.deps.home);
+        if let Err(e) = crate::history::append_history(&history_entry, &history_dir) {
+            eprintln!("[web] failed to record explore history: {e:#}");
+        }
+    }
+
+    let skipped_set: HashSet<PathBuf> = clean_result
+        .skipped
+        .iter()
+        .map(|s| s.path.clone())
+        .collect();
+    let removed_set: HashSet<PathBuf> = matched
+        .iter()
+        .filter(|item| !skipped_set.contains(&item.abs_path))
+        .map(|item| item.abs_path.clone())
+        .collect();
+    let cleaned_paths: Vec<String> = matched
+        .iter()
+        .filter(|item| removed_set.contains(&item.abs_path))
+        .map(|item| item.display_path.clone())
+        .collect();
+
+    if let Ok(mut ex) = state.explore.lock() {
+        ex.remove_unmanaged_paths(&removed_set);
+        ex.clean_active = false;
+    }
+
+    http::json(
+        200,
+        &serde_json::json!({
+            "dry_run": false,
+            "freed_bytes": clean_result.bytes_freed,
+            "uses_trash": clean_result.uses_trash,
+            "skipped_count": clean_result.skipped.len(),
+            "skipped_details": skipped_details,
+            "cleaned_paths": cleaned_paths,
+        }),
+    )
+}
+
+fn handle_explore_reveal(req: &RawRequest, state: &AppState) -> RawResponse {
+    let value = match json_body(req) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if !value.is_object() {
+        return bad_request("invalid_body", "invalid body");
+    }
+    let raw_path = match req_str(&value, "path") {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let candidate = match resolve_explore_candidate_path(raw_path, &state.deps.home) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let matched = {
+        let ex = match lock_or_500(state.explore.lock()) {
+            Ok(g) => g,
+            Err(e) => return e,
+        };
+        ex.managed
+            .iter()
+            .chain(ex.unmanaged.iter())
+            .find(|item| item.display_path == raw_path || item.abs_path == candidate)
+            .cloned()
+    };
+    let Some(item) = matched else {
+        return not_found("not_found", "path not in latest explore results");
+    };
+    let home_canon =
+        std::fs::canonicalize(&state.deps.home).unwrap_or_else(|_| state.deps.home.to_path_buf());
+    let scope_base = if item.abs_path.starts_with(&state.deps.home) {
+        &state.deps.home
+    } else {
+        &home_canon
+    };
+    if (!item.abs_path.starts_with(&state.deps.home) && !item.abs_path.starts_with(&home_canon))
+        || matches!(
+            crate::safety::symlink_scope(scope_base, &item.abs_path),
+            crate::safety::SymlinkScope::Rejected
+        )
+    {
+        return bad_request("unsafe_path", "unsafe path");
+    }
+    if !item.abs_path.exists() {
+        return not_found("not_found", "path does not exist");
+    }
+    match crate::command::open_reveal(state.deps.explore_runner.as_ref(), &item.abs_path) {
+        Ok(()) => http::json(
+            200,
+            &serde_json::json!({
+                "revealed": true,
+                "path": item.display_path,
+            }),
+        ),
+        Err(e) => {
+            eprintln!("[web] explore reveal failed: {e:#}");
+            http::error_response(WebError::Internal, false)
+        }
+    }
+}
+
 fn fresh_config(state: &AppState) -> crate::config::Config {
     // WHY re-read here: PUT /api/config writes the file but AppState keeps
     // the startup copy; views and later cleans must see the saved values
@@ -489,6 +1388,7 @@ fn handle_policy_preview(req: &RawRequest, state: &AppState) -> RawResponse {
         older_than_days,
         larger_than_mb,
         trash_mode: state.deps.trash_mode,
+        ..Default::default()
     };
     let cleaners = (state.deps.list_cleaners)();
     let selection = crate::unattended::UnattendedPolicy::Auto.select(&cleaners, &opts);
@@ -519,6 +1419,414 @@ fn handle_policy_preview(req: &RawRequest, state: &AppState) -> RawResponse {
     )
 }
 
+/// The one sub-target validation. The source of valid names is the target's
+/// own resolution seam — NOT `sub_targets()`, which is top5-truncated for
+/// hints and would reject names the clean seam resolves statically (dig 項目 9).
+fn sub_is_valid(target: &str, sub: &str, deps: &WebDeps) -> bool {
+    if target == "hints" {
+        return crate::hint::is_known_hint_name(sub);
+    }
+    let cleaners = (deps.list_cleaners)();
+    cleaners
+        .iter()
+        .find(|c| c.name() == target)
+        .map(|c| c.sub_targets().iter().any(|(name, _)| *name == sub))
+        .unwrap_or(false)
+}
+
+fn handle_targets_items(path: &str, state: &AppState) -> RawResponse {
+    let Some(name) = target_items_name_from(path) else {
+        return http::error_response(WebError::NotFound, false);
+    };
+    if !crate::web::is_web_job_supported_target(name) {
+        return bad_request("unsupported_target", "unsupported target");
+    }
+    if !state.deps.target_list.iter().any(|(n, _)| n == name) {
+        return not_found("unknown_target", "unknown target");
+    }
+    let cleaners = (state.deps.list_cleaners)();
+    let Some(cleaner) = cleaners.iter().find(|c| c.name() == name) else {
+        return not_found("unknown_target", "unknown target");
+    };
+    if !cleaner.supports_item_selection() {
+        return bad_request(
+            "items_not_supported",
+            "target does not support item selection",
+        );
+    }
+    match cleaner.selectable_items() {
+        Ok(items) => http::json(
+            200,
+            &serde_json::json!({
+                "target": name,
+                "supports_items": true,
+                "items": items,
+            }),
+        ),
+        Err(_) => http::error_response(WebError::Internal, false),
+    }
+}
+
+fn parse_items_field(value: &serde_json::Value) -> Result<Option<Vec<String>>, RawResponse> {
+    match value.get("items") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Array(arr)) => {
+            if arr.is_empty() || arr.len() > 500 {
+                return Err(bad_request("invalid_body", "invalid body"));
+            }
+            let mut seen = HashSet::with_capacity(arr.len());
+            let mut out = Vec::with_capacity(arr.len());
+            for entry in arr {
+                let Some(s) = entry.as_str() else {
+                    return Err(bad_request("invalid_body", "invalid body"));
+                };
+                if s.is_empty() {
+                    return Err(bad_request("invalid_body", "invalid body"));
+                }
+                if seen.insert(s.to_string()) {
+                    out.push(s.to_string());
+                }
+            }
+            Ok(Some(out))
+        }
+        Some(_) => Err(bad_request("invalid_body", "invalid body")),
+    }
+}
+
+fn parse_thin_field(
+    target: &str,
+    value: &serde_json::Value,
+) -> Result<Option<(u64, u32)>, RawResponse> {
+    let Some(thin_val) = value.get("thin") else {
+        return Ok(None);
+    };
+    if thin_val.is_null() {
+        return Ok(None);
+    }
+    if target != "apfs-snapshot" {
+        return Err(bad_request("invalid_body", "invalid body"));
+    }
+    let Some(obj) = thin_val.as_object() else {
+        return Err(bad_request("invalid_body", "invalid body"));
+    };
+    let Some(size_str) = obj.get("size").and_then(|v| v.as_str()) else {
+        return Err(bad_request("invalid_body", "invalid body"));
+    };
+    let Some(target_bytes) = crate::cleaners::apfs_snapshot::parse_size_decimal(size_str) else {
+        return Err(bad_request("invalid_body", "invalid body"));
+    };
+    let Some(urgency_u64) = obj.get("urgency").and_then(|v| v.as_u64()) else {
+        return Err(bad_request("invalid_body", "invalid body"));
+    };
+    let Ok(urgency) = u32::try_from(urgency_u64) else {
+        return Err(bad_request("invalid_body", "invalid body"));
+    };
+    if !crate::cleaners::apfs_snapshot::validate_urgency(urgency) {
+        return Err(bad_request("invalid_body", "invalid body"));
+    }
+    Ok(Some((target_bytes, urgency)))
+}
+
+fn ensure_mutually_exclusive_options(
+    sub: Option<&str>,
+    items: Option<&[String]>,
+    thin: Option<(u64, u32)>,
+) -> Result<(), RawResponse> {
+    let count =
+        usize::from(sub.is_some()) + usize::from(items.is_some()) + usize::from(thin.is_some());
+    if count > 1 {
+        return Err(bad_request(
+            "invalid_body",
+            "specify sub, items, or thin, not multiple",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_selected_items(
+    target: &str,
+    items: &[String],
+    deps: &WebDeps,
+) -> Result<(), RawResponse> {
+    for id in items {
+        if id.contains("..") || id.contains('\0') {
+            return Err(bad_request("invalid_item", "invalid or unlisted item"));
+        }
+    }
+    let cleaners = (deps.list_cleaners)();
+    let Some(cleaner) = cleaners.iter().find(|c| c.name() == target) else {
+        return Err(not_found("unknown_target", "unknown target"));
+    };
+    if !cleaner.supports_item_selection() {
+        return Err(bad_request(
+            "items_not_supported",
+            "target does not support item selection",
+        ));
+    }
+    let allowed_items = cleaner
+        .selectable_items()
+        .map_err(|_| http::error_response(WebError::Internal, false))?;
+    let allowed: HashSet<&str> = allowed_items.iter().map(|i| i.id.as_str()).collect();
+    for id in items {
+        if !allowed.contains(id.as_str()) {
+            return Err(bad_request("invalid_item", "invalid or unlisted item"));
+        }
+    }
+    Ok(())
+}
+
+fn resolve_confirmations(
+    target: &str,
+    sub: Option<&str>,
+    selected_items: Option<&[String]>,
+    apfs_thin: Option<(u64, u32)>,
+    deps: &WebDeps,
+) -> Vec<ConfirmationRequirement> {
+    let raw = if target == "apfs-snapshot" {
+        if let Some((target_bytes, urgency)) = apfs_thin {
+            let cleaner = crate::cleaners::apfs_snapshot::ApfsSnapshotCleaner::new(Box::new(
+                crate::command::SystemCommandRunner,
+            ))
+            .with_mode(crate::cleaners::apfs_snapshot::SnapshotMode::Thin {
+                target_bytes,
+                urgency,
+            });
+            cleaner.web_confirmations(selected_items, sub)
+        } else {
+            let cleaners = (deps.list_cleaners)();
+            cleaners
+                .iter()
+                .find(|c| c.name() == target)
+                .map(|c| c.web_confirmations(selected_items, sub))
+                .unwrap_or_default()
+        }
+    } else {
+        let cleaners = (deps.list_cleaners)();
+        cleaners
+            .iter()
+            .find(|c| c.name() == target)
+            .map(|c| c.web_confirmations(selected_items, sub))
+            .unwrap_or_default()
+    };
+    let mut seen = HashSet::with_capacity(raw.len());
+    let mut deduped = Vec::with_capacity(raw.len());
+    for req in raw {
+        if seen.insert(req.id.clone()) {
+            deduped.push(req);
+        }
+    }
+    deduped
+}
+
+fn sanitize_skipped_path(path: &Path, home: &Path) -> String {
+    if let Ok(rel) = path.strip_prefix(home) {
+        if rel.as_os_str().is_empty() {
+            return "~".to_string();
+        }
+        return format!("~/{}", rel.display());
+    }
+    if !home.as_os_str().is_empty() {
+        if let (Ok(pc), Ok(hc)) = (std::fs::canonicalize(path), std::fs::canonicalize(home)) {
+            if let Ok(rel) = pc.strip_prefix(&hc) {
+                if rel.as_os_str().is_empty() {
+                    return "~".to_string();
+                }
+                return format!("~/{}", rel.display());
+            }
+        }
+    }
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    if crate::cleaners::apfs_snapshot::is_valid_snapshot_date(trimmed) {
+        return trimmed.to_string();
+    }
+    safe_display_name(path)
+}
+
+fn sanitize_reason_text(reason: &str, home: &Path) -> String {
+    let mut text = reason.replace(['\n', '\r'], " ");
+    let home_str = home.to_string_lossy();
+    if !home_str.is_empty() {
+        text = text.replace(home_str.as_ref(), "~");
+        if let Ok(hc) = std::fs::canonicalize(home) {
+            let hc_str = hc.to_string_lossy();
+            if !hc_str.is_empty() {
+                text = text.replace(hc_str.as_ref(), "~");
+            }
+        }
+    }
+    let sensitive_prefixes = [
+        "/Users/",
+        "/var/folders/",
+        "/private/var/",
+        "/private/tmp/",
+        "/tmp/",
+    ];
+    let sanitized_words: Vec<String> = text
+        .split_whitespace()
+        .map(|word| {
+            let trimmed_start = word.trim_start_matches(['"', '\'', '(']);
+            let prefix_len = word.len() - trimmed_start.len();
+            let leading = &word[..prefix_len];
+            let trimmed_end = trimmed_start.trim_end_matches(['"', '\'', ')', ':', ',', '.']);
+            let suffix_start = trimmed_end.len();
+            let trailing = &trimmed_start[suffix_start..];
+            if sensitive_prefixes
+                .iter()
+                .any(|p| trimmed_end.starts_with(p))
+            {
+                let base = safe_display_name(Path::new(trimmed_end));
+                format!("{leading}{base}{trailing}")
+            } else {
+                word.to_string()
+            }
+        })
+        .collect();
+    sanitized_words.join(" ")
+}
+
+fn build_skipped_details(entries: &[SkippedEntry], home: &Path) -> Vec<SkippedDetail> {
+    entries
+        .iter()
+        .map(|entry| {
+            let path = sanitize_skipped_path(&entry.path, home);
+            let (category, reason) = match &entry.reason {
+                SkipCause::Delete(DeleteError::PermissionDenied(_)) => (
+                    "permission_denied",
+                    "アクセス権限が不足しています (SIP保護またはsudoが必要)".to_string(),
+                ),
+                SkipCause::Delete(DeleteError::Busy(_)) => (
+                    "busy",
+                    "ファイルまたはプロセスが使用中のためスキップしました".to_string(),
+                ),
+                SkipCause::Delete(DeleteError::TrashRefused(_)) => (
+                    "trash_refused",
+                    "ゴミ箱への移動が拒否されました".to_string(),
+                ),
+                SkipCause::Delete(DeleteError::Io(_)) => {
+                    ("reason", "削除に失敗しました".to_string())
+                }
+                SkipCause::Reason(r) => ("reason", sanitize_reason_text(r, home)),
+            };
+            SkippedDetail {
+                path,
+                category: category.to_string(),
+                reason,
+            }
+        })
+        .collect()
+}
+
+fn extract_apfs_sudo_commands(entries: &[SkippedEntry]) -> Vec<String> {
+    let dates: Vec<String> = entries
+        .iter()
+        .map(|entry| entry.path.to_string_lossy().into_owned())
+        .collect();
+    let raw = crate::cleaners::apfs_snapshot::sudo_commands(&dates);
+    let mut seen = HashSet::with_capacity(raw.len());
+    let mut out = Vec::with_capacity(raw.len());
+    for cmd in raw {
+        if seen.insert(cmd.clone()) {
+            out.push(cmd);
+        }
+    }
+    out
+}
+
+fn classify_error_summary(err: &anyhow::Error) -> ErrorSummary {
+    for cause in err.chain() {
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+            match io_err.kind() {
+                std::io::ErrorKind::PermissionDenied => {
+                    return ErrorSummary {
+                        category: "permission".to_string(),
+                        message: "アクセス権限が不足しています".to_string(),
+                        advice: Some(
+                            "フルディスクアクセス権限を確認するか、必要な場合は sudo で実行してください"
+                                .to_string(),
+                        ),
+                    };
+                }
+                std::io::ErrorKind::NotFound => {
+                    return ErrorSummary {
+                        category: "not_found".to_string(),
+                        message: "関連ツールまたは対象パスが見つかりませんでした".to_string(),
+                        advice: Some(
+                            "対象のインストール状態やパスを確認し、再スキャンしてください"
+                                .to_string(),
+                        ),
+                    };
+                }
+                _ => {}
+            }
+        }
+        if let Some(del_err) = cause.downcast_ref::<DeleteError>() {
+            match del_err {
+                DeleteError::PermissionDenied(_) => {
+                    return ErrorSummary {
+                        category: "permission".to_string(),
+                        message: "アクセス権限が不足しています".to_string(),
+                        advice: Some(
+                            "フルディスクアクセス権限を確認するか、必要な場合は sudo で実行してください"
+                                .to_string(),
+                        ),
+                    };
+                }
+                DeleteError::TrashRefused(_) => {
+                    return ErrorSummary {
+                        category: "permission".to_string(),
+                        message: "ゴミ箱への移動が拒否されました".to_string(),
+                        advice: Some(
+                            "アクセス権限や設定（永久削除モード）を確認してください".to_string(),
+                        ),
+                    };
+                }
+                DeleteError::Busy(_) | DeleteError::Io(_) => {}
+            }
+        }
+    }
+    let lower = err
+        .chain()
+        .map(|c| c.to_string())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    if lower.contains("permission denied")
+        || lower.contains("eacces")
+        || lower.contains("eperm")
+        || lower.contains("operation not permitted")
+        || lower.contains("must be root")
+    {
+        return ErrorSummary {
+            category: "permission".to_string(),
+            message: "アクセス権限が不足しています".to_string(),
+            advice: Some(
+                "フルディスクアクセス権限を確認するか、必要な場合は sudo で実行してください"
+                    .to_string(),
+            ),
+        };
+    }
+    if lower.contains("not found")
+        || lower.contains("no such file or directory")
+        || lower.contains("enoent")
+    {
+        return ErrorSummary {
+            category: "not_found".to_string(),
+            message: "関連ツールまたは対象パスが見つかりませんでした".to_string(),
+            advice: Some(
+                "対象のインストール状態やパスを確認し、再スキャンしてください".to_string(),
+            ),
+        };
+    }
+    ErrorSummary {
+        category: "command_failed".to_string(),
+        message: "クリーンアップ処理中にエラーが発生しました".to_string(),
+        advice: Some(
+            "Doctor 画面で状態を確認するか、再試行または手動手順をご確認ください".to_string(),
+        ),
+    }
+}
+
 fn handle_jobs_create(req: &RawRequest, state: &AppState) -> RawResponse {
     if state.deps.frozen {
         return conflict("frozen_mode");
@@ -531,29 +1839,67 @@ fn handle_jobs_create(req: &RawRequest, state: &AppState) -> RawResponse {
         Ok(t) => t.to_string(),
         Err(e) => return e,
     };
-    if !crate::web::is_web_job_supported_target(&target) {
-        return bad_request("unsupported_target", "unsupported target");
+    let sub: Option<String> = match value.get("sub") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s.clone()),
+        Some(_) => return bad_request("invalid_body", "invalid body"),
+    };
+    let items = match parse_items_field(&value) {
+        Ok(i) => i,
+        Err(e) => return e,
+    };
+    let thin = match parse_thin_field(&target, &value) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    if let Err(resp) = ensure_mutually_exclusive_options(sub.as_deref(), items.as_deref(), thin) {
+        return resp;
+    }
+    if let Err(resp) = validate_target_and_sub(&target, sub.as_deref(), &state.deps) {
+        return resp;
+    }
+    if let Some(ref item_ids) = items {
+        if let Err(resp) = validate_selected_items(&target, item_ids, &state.deps) {
+            return resp;
+        }
     }
     match req_bool(&value, "dry_run") {
         Ok(true) => {}
         _ => return bad_request("invalid_body", "invalid body"),
     };
-    if !state.deps.target_list.iter().any(|(n, _)| n == &target) {
-        return not_found("unknown_target", "unknown target");
-    }
+    let confirmations =
+        resolve_confirmations(&target, sub.as_deref(), items.as_deref(), thin, &state.deps);
     let id = match lock_or_500(state.jobs.lock()) {
-        Ok(mut jobs) => match jobs.submit(&target) {
+        Ok(mut jobs) => match jobs.submit_with_options(
+            &target,
+            sub.as_deref(),
+            items.clone(),
+            thin,
+            confirmations.clone(),
+        ) {
             Ok(id) => id,
             Err(e) => return http::error_response(e, false),
         },
         Err(e) => return e,
     };
     let reporter = crate::progress::DeepSuppressReporter;
-    let outcome = (state.deps.clean_by_name)(&target, None, true, &reporter);
+    let params = WebCleanParams {
+        sub,
+        selected_items: items,
+        approved_confirmations: Vec::new(),
+        apfs_thin: thin,
+    };
+    let outcome = invoke_clean(&state.deps, &target, &params, true, &reporter);
     match outcome {
         Ok(result) => {
             let freed = result.bytes_freed;
             let skipped = result.skipped.len();
+            let skipped_details = build_skipped_details(&result.skipped, &state.deps.home);
+            let sudo_commands = if target == "apfs-snapshot" {
+                extract_apfs_sudo_commands(&result.skipped)
+            } else {
+                Vec::new()
+            };
             let mut jobs = match lock_or_500(state.jobs.lock()) {
                 Ok(g) => g,
                 Err(e) => return e,
@@ -563,14 +1909,30 @@ fn handle_jobs_create(req: &RawRequest, state: &AppState) -> RawResponse {
                 Some(view) if view.state != "preview" => return conflict("invalid_state"),
                 _ => {}
             }
-            jobs.set_preview(id, freed, skipped);
+            jobs.set_preview_details(
+                id,
+                freed,
+                skipped,
+                confirmations.clone(),
+                skipped_details.clone(),
+                sudo_commands.clone(),
+            );
             jobs.push_event(
                 id,
                 format_event("preview", &format!("freed_bytes {freed} skipped {skipped}")),
             );
             http::json(
                 202,
-                &serde_json::json!({"job_id": id, "preview": {"freed_bytes": freed, "skipped": skipped}}),
+                &serde_json::json!({
+                    "job_id": id,
+                    "preview": {
+                        "freed_bytes": freed,
+                        "skipped": skipped,
+                        "skipped_details": skipped_details,
+                        "confirmations_required": confirmations,
+                        "sudo_commands": sudo_commands,
+                    }
+                }),
             )
         }
         Err(_) => {
@@ -582,7 +1944,34 @@ fn handle_jobs_create(req: &RawRequest, state: &AppState) -> RawResponse {
     }
 }
 
-fn handle_jobs_confirm(path: &str, state: &AppState) -> RawResponse {
+fn parse_confirmed_warnings(req: &RawRequest) -> Result<Vec<String>, RawResponse> {
+    if req.body.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(Vec::new());
+    }
+    let value = json_body(req)?;
+    if !value.is_object() {
+        return Err(bad_request("invalid_body", "invalid body"));
+    }
+    match value.get("confirmed_warnings") {
+        None | Some(serde_json::Value::Null) => Ok(Vec::new()),
+        Some(serde_json::Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for entry in arr {
+                let Some(s) = entry.as_str() else {
+                    return Err(bad_request("invalid_body", "invalid body"));
+                };
+                if s.is_empty() {
+                    return Err(bad_request("invalid_body", "invalid body"));
+                }
+                out.push(s.to_string());
+            }
+            Ok(out)
+        }
+        Some(_) => Err(bad_request("invalid_body", "invalid body")),
+    }
+}
+
+fn handle_jobs_confirm(req: &RawRequest, path: &str, state: &AppState) -> RawResponse {
     if state.deps.frozen {
         return conflict("frozen_mode");
     }
@@ -590,38 +1979,542 @@ fn handle_jobs_confirm(path: &str, state: &AppState) -> RawResponse {
         Some(id) => id,
         None => return not_found("unknown_job", "unknown job"),
     };
+    let approved = match parse_confirmed_warnings(req) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
     let mut jobs = match lock_or_500(state.jobs.lock()) {
         Ok(g) => g,
         Err(e) => return e,
     };
-    match jobs.confirm(id) {
+    match jobs.confirm_with_warnings(id, approved) {
         Ok(()) => http::json(202, &serde_json::json!({"job_id": id})),
         Err(WebError::NotFound) => not_found("unknown_job", "unknown job"),
         Err(e) => http::error_response(e, false),
     }
 }
 
-// WHY detached run: confirm only flips state, so the real clean borrows process-lifetime AppState here.
-pub fn run_job(state: &AppState, id: u64) {
-    let target = match state.jobs.lock() {
-        Ok(mut jobs) => {
-            let target = match jobs.get(id) {
-                Some(view) => view.target,
-                None => return,
-            };
-            jobs.push_event(id, format_event("started", "running"));
-            target
+fn validate_target_and_sub(
+    target: &str,
+    sub: Option<&str>,
+    deps: &WebDeps,
+) -> Result<(), RawResponse> {
+    if !crate::web::is_web_job_supported_target(target) {
+        return Err(bad_request("unsupported_target", "unsupported target"));
+    }
+    if !deps.target_list.iter().any(|(n, _)| n == target) {
+        return Err(not_found("unknown_target", "unknown target"));
+    }
+    if let Some(s) = sub {
+        if !sub_is_valid(target, s, deps) {
+            return Err(bad_request("unsupported_sub", "unsupported sub-target"));
         }
+    }
+    Ok(())
+}
+
+fn handle_jobs_preview(req: &RawRequest, state: &AppState) -> RawResponse {
+    if state.deps.frozen {
+        return conflict("frozen_mode");
+    }
+    let value = match json_body(req) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let target = match req_str(&value, "target") {
+        Ok(t) => t.to_string(),
+        Err(e) => return e,
+    };
+    match opt_bool_field(&value, "dry_run") {
+        Ok(Some(false)) => return bad_request("invalid_body", "invalid body"),
+        Ok(_) => {}
+        Err(e) => return e,
+    }
+    let sub: Option<String> = match value.get("sub") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s.clone()),
+        Some(_) => return bad_request("invalid_body", "invalid body"),
+    };
+    let items = match parse_items_field(&value) {
+        Ok(i) => i,
+        Err(e) => return e,
+    };
+    let thin = match parse_thin_field(&target, &value) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    if let Err(resp) = ensure_mutually_exclusive_options(sub.as_deref(), items.as_deref(), thin) {
+        return resp;
+    }
+    if let Err(resp) = validate_target_and_sub(&target, sub.as_deref(), &state.deps) {
+        return resp;
+    }
+    if let Some(ref item_ids) = items {
+        if let Err(resp) = validate_selected_items(&target, item_ids, &state.deps) {
+            return resp;
+        }
+    }
+    let confirmations =
+        resolve_confirmations(&target, sub.as_deref(), items.as_deref(), thin, &state.deps);
+    let id = match lock_or_500(state.jobs.lock()) {
+        Ok(mut jobs) => match jobs.submit_preview_with_options(
+            &target,
+            sub.as_deref(),
+            items,
+            thin,
+            confirmations,
+        ) {
+            Ok(id) => {
+                let mut collector = DigestCollector::new("preview", &target);
+                let init = collector.record_init(&target, 1, Duration::ZERO);
+                jobs.push_digest(id, init);
+                id
+            }
+            Err(e) => return http::error_response(e, false),
+        },
+        Err(e) => return e,
+    };
+    http::json(
+        202,
+        &serde_json::json!({"job_id": id, "state": "previewing"}),
+    )
+}
+
+pub fn run_preview_job(state: &AppState, id: u64) {
+    let (target, params) = match state.jobs.lock() {
+        Ok(jobs) => match jobs.clean_params(id) {
+            Some(pair) => pair,
+            None => return,
+        },
         Err(_) => return,
     };
-    let reporter = crate::progress::DeepSuppressReporter;
-    let outcome = (state.deps.clean_by_name)(&target, None, false, &reporter);
+    let start = Instant::now();
+    let collector = Mutex::new(DigestCollector::new("preview", &target));
+    if let Ok(mut c) = collector.lock() {
+        let _ = c.record_init(&target, 1, Duration::ZERO);
+    }
+    let signal = HeartbeatSignal::new();
+    let outcome = std::thread::scope(|scope| {
+        let hb = spawn_scoped_heartbeat(scope, &signal, &collector, &state.stop, start, |digest| {
+            if let Ok(mut jobs) = state.jobs.lock() {
+                jobs.push_digest(id, digest);
+            }
+        });
+        let reporter = WebProgressReporter::new(state, id, &collector, start);
+        let res = invoke_clean(&state.deps, &target, &params, true, &reporter);
+        drop(hb);
+        res
+    });
+    let confirmations = resolve_confirmations(
+        &target,
+        params.sub.as_deref(),
+        params.selected_items.as_deref(),
+        params.apfs_thin,
+        &state.deps,
+    );
     if let Ok(mut jobs) = state.jobs.lock() {
         match outcome {
             Ok(result) => {
                 let freed = result.bytes_freed;
                 let skipped = result.skipped.len();
-                jobs.finish(id, freed, skipped, result.uses_trash);
+                let skipped_details = build_skipped_details(&result.skipped, &state.deps.home);
+                let sudo_commands = if target == "apfs-snapshot" {
+                    extract_apfs_sudo_commands(&result.skipped)
+                } else {
+                    Vec::new()
+                };
+                if jobs.finish_preview_with_details(
+                    id,
+                    freed,
+                    skipped,
+                    confirmations.clone(),
+                    skipped_details,
+                    sudo_commands,
+                ) {
+                    jobs.push_event(
+                        id,
+                        format_event(
+                            "preview",
+                            &serde_json::json!({
+                                "job_id": id,
+                                "freed_bytes": freed,
+                                "skipped": skipped,
+                                "confirmations_required": confirmations,
+                            })
+                            .to_string(),
+                        ),
+                    );
+                    jobs.push_event(
+                        id,
+                        format_event(
+                            "done",
+                            &serde_json::json!({
+                                "job_id": id,
+                                "state": "preview",
+                                "freed_bytes": freed,
+                                "skipped": skipped,
+                            })
+                            .to_string(),
+                        ),
+                    );
+                }
+            }
+            Err(e) => {
+                eprintln!("[web] job {id} preview failed: {e:#}");
+                let summary = classify_error_summary(&e);
+                let msg = summary.message.clone();
+                if jobs.fail_preview_with_summary(id, summary) {
+                    jobs.push_event(id, format_event("error", &format!("preview failed: {msg}")));
+                }
+            }
+        }
+    }
+}
+
+fn parse_batch_items(value: &serde_json::Value) -> Result<Vec<BatchItemSpec>, RawResponse> {
+    let raw_items = value
+        .get("items")
+        .or_else(|| value.get("targets"))
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| bad_request("invalid_body", "invalid body"))?;
+    if raw_items.is_empty() || raw_items.len() > 100 {
+        return Err(bad_request("invalid_body", "invalid body"));
+    }
+    let mut specs = Vec::with_capacity(raw_items.len());
+    for entry in raw_items {
+        if let Some(s) = entry.as_str() {
+            specs.push(BatchItemSpec {
+                target: s.to_string(),
+                sub: None,
+                items: None,
+                thin: None,
+            });
+        } else if let Some(obj) = entry.as_object() {
+            let target = obj
+                .get("target")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| bad_request("invalid_body", "invalid body"))?;
+            let sub = match obj.get("sub") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(s)) => Some(s.clone()),
+                Some(_) => return Err(bad_request("invalid_body", "invalid body")),
+            };
+            let items = parse_items_field(entry)?;
+            let thin = parse_thin_field(target, entry)?;
+            ensure_mutually_exclusive_options(sub.as_deref(), items.as_deref(), thin)?;
+            specs.push(BatchItemSpec {
+                target: target.to_string(),
+                sub,
+                items,
+                thin,
+            });
+        } else {
+            return Err(bad_request("invalid_body", "invalid body"));
+        }
+    }
+    Ok(specs)
+}
+
+fn handle_batches_create(req: &RawRequest, state: &AppState) -> RawResponse {
+    if state.deps.frozen {
+        return conflict("frozen_mode");
+    }
+    let value = match json_body(req) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let items = match parse_batch_items(&value) {
+        Ok(items) => items,
+        Err(e) => return e,
+    };
+    for item in &items {
+        if let Err(resp) = validate_target_and_sub(&item.target, item.sub.as_deref(), &state.deps) {
+            return resp;
+        }
+        if let Some(ref item_ids) = item.items {
+            if let Err(resp) = validate_selected_items(&item.target, item_ids, &state.deps) {
+                return resp;
+            }
+        }
+    }
+    let first_target = items[0].target.clone();
+    let count = items.len();
+    let id = match lock_or_500(state.batches.lock()) {
+        Ok(mut batches) => match batches.create(items) {
+            Ok(id) => {
+                let mut collector = DigestCollector::new("preview", &first_target);
+                let init = collector.record_init(&first_target, count, Duration::ZERO);
+                batches.push_digest(id, init);
+                id
+            }
+            Err(e) => return http::error_response(e, false),
+        },
+        Err(e) => return e,
+    };
+    http::json(
+        202,
+        &serde_json::json!({"batch_id": id, "state": "previewing"}),
+    )
+}
+
+fn handle_batches_get(path: &str, state: &AppState) -> RawResponse {
+    let id = match batch_id_from(path, "") {
+        Some(id) => id,
+        None => return not_found("unknown_batch", "unknown batch"),
+    };
+    match lock_or_500(state.batches.lock()) {
+        Ok(batches) => match batches.get(id) {
+            Some(view) => http::json(200, &serde_json::json!({"batch": view})),
+            None => not_found("unknown_batch", "unknown batch"),
+        },
+        Err(e) => e,
+    }
+}
+
+fn handle_batches_events(path: &str, state: &AppState) -> RawResponse {
+    let id = match batch_id_from(path, "/events") {
+        Some(id) => id,
+        None => return not_found("unknown_batch", "unknown batch"),
+    };
+    match lock_or_500(state.batches.lock()) {
+        Ok(batches) => match batches.get(id) {
+            Some(view) => {
+                let body: String = view.events_tail.concat();
+                http::text(200, body, "text/event-stream")
+            }
+            None => not_found("unknown_batch", "unknown batch"),
+        },
+        Err(e) => e,
+    }
+}
+
+pub fn run_batch(state: &AppState, id: u64) {
+    let items = match state.batches.lock() {
+        Ok(batches) => match batches.items(id) {
+            Some(items) => items,
+            None => return,
+        },
+        Err(_) => return,
+    };
+    let total = items.len();
+    let start = Instant::now();
+    let first_target = items.first().map(|i| i.target.as_str()).unwrap_or("batch");
+    let collector = Mutex::new(DigestCollector::new("preview", first_target));
+    if let Ok(mut c) = collector.lock() {
+        let _ = c.record_init(first_target, total, Duration::ZERO);
+    }
+    let mut cumulative_bytes: u64 = 0;
+    let mut any_ok = false;
+
+    let signal = HeartbeatSignal::new();
+    std::thread::scope(|scope| {
+        let hb = spawn_scoped_heartbeat(scope, &signal, &collector, &state.stop, start, |digest| {
+            if let Ok(mut batches) = state.batches.lock() {
+                batches.push_digest(id, digest);
+            }
+        });
+        let reporter = BatchProgressReporter {
+            state,
+            batch_id: id,
+            collector: &collector,
+            start,
+        };
+        for (idx, item) in items.iter().enumerate() {
+            if state.stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let start_digest = collector.lock().ok().map(|mut c| {
+                c.set_target(&item.target, total);
+                c.set_progress(idx, total, cumulative_bytes);
+                c.force_digest(start.elapsed())
+            });
+            if let Some(d) = start_digest {
+                if let Ok(mut batches) = state.batches.lock() {
+                    batches.push_digest(id, d);
+                }
+            }
+            let confirmations = resolve_confirmations(
+                &item.target,
+                item.sub.as_deref(),
+                item.items.as_deref(),
+                item.thin,
+                &state.deps,
+            );
+            let job_res = state.jobs.lock().ok().map(|mut jobs| {
+                jobs.submit_with_options(
+                    &item.target,
+                    item.sub.as_deref(),
+                    item.items.clone(),
+                    item.thin,
+                    confirmations.clone(),
+                )
+            });
+            let item_result = match job_res {
+                Some(Ok(job_id)) => {
+                    let params = WebCleanParams {
+                        sub: item.sub.clone(),
+                        selected_items: item.items.clone(),
+                        approved_confirmations: Vec::new(),
+                        apfs_thin: item.thin,
+                    };
+                    let outcome = invoke_clean(&state.deps, &item.target, &params, true, &reporter);
+                    match outcome {
+                        Ok(res) => {
+                            let freed = res.bytes_freed;
+                            let skipped = res.skipped.len();
+                            let skipped_details =
+                                build_skipped_details(&res.skipped, &state.deps.home);
+                            let sudo_commands = if item.target == "apfs-snapshot" {
+                                extract_apfs_sudo_commands(&res.skipped)
+                            } else {
+                                Vec::new()
+                            };
+                            cumulative_bytes = cumulative_bytes.saturating_add(freed);
+                            any_ok = true;
+                            if let Ok(mut jobs) = state.jobs.lock() {
+                                jobs.set_preview_details(
+                                    job_id,
+                                    freed,
+                                    skipped,
+                                    confirmations.clone(),
+                                    skipped_details,
+                                    sudo_commands,
+                                );
+                                jobs.push_event(
+                                    job_id,
+                                    format_event(
+                                        "preview",
+                                        &format!("freed_bytes {freed} skipped {skipped}"),
+                                    ),
+                                );
+                            }
+                            BatchItemResult {
+                                target: item.target.clone(),
+                                sub: item.sub.clone(),
+                                job_id: Some(job_id),
+                                preview: Some(PreviewSummary {
+                                    freed_bytes: freed,
+                                    skipped,
+                                    confirmations_required: confirmations,
+                                }),
+                                error: None,
+                                error_summary: None,
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[web] batch {id} item {} preview failed: {e:#}",
+                                item.target
+                            );
+                            if let Ok(mut jobs) = state.jobs.lock() {
+                                let _ = jobs.cancel(job_id);
+                            }
+                            let summary = classify_error_summary(&e);
+                            BatchItemResult {
+                                target: item.target.clone(),
+                                sub: item.sub.clone(),
+                                job_id: None,
+                                preview: None,
+                                error: Some(summary.message.clone()),
+                                error_summary: Some(summary),
+                            }
+                        }
+                    }
+                }
+                Some(Err(WebError::Conflict { code })) => BatchItemResult {
+                    target: item.target.clone(),
+                    sub: item.sub.clone(),
+                    job_id: None,
+                    preview: None,
+                    error: Some(code.to_string()),
+                    error_summary: None,
+                },
+                _ => BatchItemResult {
+                    target: item.target.clone(),
+                    sub: item.sub.clone(),
+                    job_id: None,
+                    preview: None,
+                    error: Some("internal".to_string()),
+                    error_summary: None,
+                },
+            };
+            if let Ok(mut batches) = state.batches.lock() {
+                batches.record_item(id, item_result);
+            }
+            let done_digest = collector.lock().ok().and_then(|mut c| {
+                c.record_snapshot_tick(
+                    &item.target,
+                    idx + 1,
+                    total,
+                    cumulative_bytes,
+                    start.elapsed(),
+                )
+            });
+            if let Some(d) = done_digest {
+                if let Ok(mut batches) = state.batches.lock() {
+                    batches.push_digest(id, d);
+                }
+            }
+        }
+        drop(hb);
+    });
+
+    if let Ok(mut batches) = state.batches.lock() {
+        batches.finish(id, !any_ok && !items.is_empty());
+    }
+}
+
+// WHY detached run: confirm only flips state, so the real clean borrows process-lifetime AppState here.
+pub fn run_job(state: &AppState, id: u64) {
+    let start = Instant::now();
+    let collector = Mutex::new(DigestCollector::new("clean", ""));
+    let (target, params) = match state.jobs.lock() {
+        Ok(mut jobs) => {
+            let (target, params) = match jobs.clean_params(id) {
+                Some(pair) => pair,
+                None => return,
+            };
+            jobs.push_event(id, format_event("started", "running"));
+            if let Ok(mut c) = collector.lock() {
+                let init = c.record_init(&target, 0, Duration::ZERO);
+                jobs.push_digest(id, init);
+            }
+            (target, params)
+        }
+        Err(_) => return,
+    };
+    let signal = HeartbeatSignal::new();
+    let outcome = std::thread::scope(|scope| {
+        let hb = spawn_scoped_heartbeat(scope, &signal, &collector, &state.stop, start, |digest| {
+            if let Ok(mut jobs) = state.jobs.lock() {
+                jobs.push_digest(id, digest);
+            }
+        });
+        let reporter = WebProgressReporter::new(state, id, &collector, start);
+        let res = invoke_clean(&state.deps, &target, &params, false, &reporter);
+        drop(hb);
+        res
+    });
+    if let Ok(mut jobs) = state.jobs.lock() {
+        match outcome {
+            Ok(result) => {
+                let freed = result.bytes_freed;
+                let skipped = result.skipped.len();
+                let skipped_details = build_skipped_details(&result.skipped, &state.deps.home);
+                let sudo_commands = if target == "apfs-snapshot" {
+                    extract_apfs_sudo_commands(&result.skipped)
+                } else {
+                    Vec::new()
+                };
+                jobs.finish_with_details(
+                    id,
+                    freed,
+                    skipped,
+                    result.uses_trash,
+                    skipped_details,
+                    None,
+                    sudo_commands,
+                );
                 jobs.push_event(
                     id,
                     format_event("done", &format!("freed_bytes {freed} skipped {skipped}")),
@@ -629,8 +2522,10 @@ pub fn run_job(state: &AppState, id: u64) {
             }
             Err(e) => {
                 eprintln!("[web] job {id} clean failed: {e:#}");
-                jobs.push_event(id, format_event("error", "clean failed"));
-                jobs.finish(id, 0, 0, false);
+                let summary = classify_error_summary(&e);
+                let msg = summary.message.clone();
+                jobs.push_event(id, format_event("error", &format!("clean failed: {msg}")));
+                jobs.finish_with_details(id, 0, 0, false, Vec::new(), Some(summary), Vec::new());
             }
         }
     }
@@ -1022,7 +2917,11 @@ pub fn handle_api(req: &RawRequest, state: &AppState, now_secs: u64) -> RawRespo
     };
     let mut resp = match (&effective, req.path.as_str()) {
         (HttpMethod::Post, "/api/auth/exchange") => handle_exchange(req, state, now_secs),
+        (HttpMethod::Post, "/api/auth/resume") => handle_resume(req, state),
+        (HttpMethod::Post, "/api/server/shutdown") => handle_server_shutdown(state),
         (HttpMethod::Get, "/api/views/scan") => handle_views_scan(state),
+        (HttpMethod::Get, "/api/views/scan/status") => handle_views_scan_status(state),
+        (HttpMethod::Get, "/api/views/scan/events") => handle_views_scan_events(state),
         (HttpMethod::Post, "/api/views/scan/refresh") => {
             if let Ok(mut snapshot) = state.snapshot.lock() {
                 snapshot.stale = true;
@@ -1030,9 +2929,17 @@ pub fn handle_api(req: &RawRequest, state: &AppState, now_secs: u64) -> RawRespo
             http::json(202, &serde_json::json!({"accepted": true}))
         }
         (HttpMethod::Get, "/api/views/targets") => handle_views_targets(state),
+        (HttpMethod::Get, path) if target_items_name_from(path).is_some() => {
+            handle_targets_items(path, state)
+        }
         (HttpMethod::Get, "/api/views/history") => handle_views_history(state),
         (HttpMethod::Get, "/api/views/doctor") => handle_views_doctor(state),
         (HttpMethod::Get, "/api/views/explore-map") => handle_views_explore_map(),
+        (HttpMethod::Post, "/api/explore/scan") => handle_explore_scan(req, state),
+        (HttpMethod::Get, "/api/explore/events") => handle_explore_events(state),
+        (HttpMethod::Get, "/api/explore/results") => handle_explore_results(state),
+        (HttpMethod::Post, "/api/explore/clean") => handle_explore_clean(req, state),
+        (HttpMethod::Post, "/api/explore/reveal") => handle_explore_reveal(req, state),
         (HttpMethod::Get, "/api/views/config") => handle_views_config(state),
         (HttpMethod::Get, "/api/export/scan.csv") => handle_export_csv(state),
         (HttpMethod::Get, "/api/export/scan.json") => handle_export_json(state),
@@ -1048,13 +2955,23 @@ pub fn handle_api(req: &RawRequest, state: &AppState, now_secs: u64) -> RawRespo
         }
         (HttpMethod::Post, "/api/policy/preview") => handle_policy_preview(req, state),
         (HttpMethod::Post, "/api/jobs") => handle_jobs_create(req, state),
+        (HttpMethod::Post, "/api/jobs/preview") => handle_jobs_preview(req, state),
+        (HttpMethod::Post, "/api/batches") => handle_batches_create(req, state),
+        (HttpMethod::Get, path)
+            if path.starts_with("/api/batches/") && path.ends_with("/events") =>
+        {
+            handle_batches_events(path, state)
+        }
+        (HttpMethod::Get, path) if path.starts_with("/api/batches/") => {
+            handle_batches_get(path, state)
+        }
         (HttpMethod::Get, path) if path.starts_with("/api/jobs/") && path.ends_with("/events") => {
             handle_jobs_events(path, state)
         }
         (HttpMethod::Post, path)
             if path.starts_with("/api/jobs/") && path.ends_with("/confirm") =>
         {
-            handle_jobs_confirm(path, state)
+            handle_jobs_confirm(req, path, state)
         }
         (HttpMethod::Post, path) if path.starts_with("/api/jobs/") && path.ends_with("/cancel") => {
             handle_jobs_cancel(path, state)
@@ -1087,26 +3004,41 @@ mod tests {
             target_count: 1,
             list_cleaners: Arc::new(Vec::new),
             clean_by_name: Arc::new(|_, _, _, _| anyhow::bail!("not implemented")),
+            clean_with_options: None,
             target_list: vec![("uv".to_string(), "Uv cache".to_string())],
+            hint_runner: Arc::new(crate::test_helpers::MockRunner::new()),
+            explore_runner: Arc::new(crate::test_helpers::MockRunner::new()),
             config_path: dir.path().join("config.toml"),
         }
     }
 
-    fn test_state_in(dir: &tempfile::TempDir) -> AppState {
+    fn test_state_with_deps(deps: WebDeps) -> AppState {
         let token = auth::generate_token();
         AppState {
-            deps: test_deps_in(dir),
+            deps,
             exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
             snapshot: Mutex::new(ScanSnapshot {
                 targets_json: "[]".to_string(),
+                advisories_json: "[]".to_string(),
+                notes_json: "[]".to_string(),
+                hints_apps_json: "[]".to_string(),
                 total_reclaimable_bytes: 0,
                 computed_at_secs: 0,
                 stale: true,
             }),
             jobs: Mutex::new(crate::web::jobs::JobRegistry::default()),
+            scan_progress: Mutex::new(crate::web::jobs::ScanStreamState::default()),
+            explore: Mutex::new(crate::web::jobs::ExploreStreamState::default()),
+            batches: Mutex::new(crate::web::jobs::BatchRegistry::default()),
             config_lock: Mutex::new(()),
             token,
+            resume_secret: auth::generate_resume_secret(),
+            stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    fn test_state_in(dir: &tempfile::TempDir) -> AppState {
+        test_state_with_deps(test_deps_in(dir))
     }
 
     fn post(path: &str, body: Vec<u8>, port: u16, token: &str) -> RawRequest {
@@ -1226,6 +3158,27 @@ mod tests {
     }
 
     #[test]
+    fn views_scan_returns_analysis_sections() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_state_in(&tmp);
+        {
+            let mut snap = state.snapshot.lock().unwrap();
+            snap.targets_json = "[{\"name\":\"uv\",\"size_bytes\":10,\"status\":\"pruneable\",\"risk\":\"Safe\",\"estimable\":true}]".to_string();
+            snap.advisories_json = "[{\"target\":\"uv\",\"note\":\"n\"}]".to_string();
+            snap.notes_json = "[\"overlap note\"]".to_string();
+            snap.hints_apps_json =
+                "[{\"name\":\"Microsoft Edge\",\"size_bytes\":681574400,\"running\":false,\"commands\":[]}]".to_string();
+        }
+        let token = state.token.hex();
+        let resp = handle_api(&get("/api/views/scan", 8471, &token), &state, 0);
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["advisories"][0]["target"], "uv");
+        assert_eq!(v["notes"][0], "overlap note");
+        assert_eq!(v["hints_apps"][0]["name"], "Microsoft Edge");
+    }
+
+    #[test]
     fn refresh_marks_stale_and_accepts() {
         let tmp = tempfile::TempDir::new().unwrap();
         let state = test_state_in(&tmp);
@@ -1254,6 +3207,74 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_has_analysis_fields() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let deps = test_deps_in(&tmp);
+        let snap = refresh_snapshot(&deps, 1);
+        let advisories: serde_json::Value = serde_json::from_str(&snap.advisories_json).unwrap();
+        assert!(advisories.is_array());
+        let notes: serde_json::Value = serde_json::from_str(&snap.notes_json).unwrap();
+        assert!(notes.is_array());
+        let apps: serde_json::Value = serde_json::from_str(&snap.hints_apps_json).unwrap();
+        assert!(apps.is_array());
+    }
+
+    struct AdvisoryStubCleaner;
+
+    impl crate::cleaner::Cleaner for AdvisoryStubCleaner {
+        fn name(&self) -> &'static str {
+            "advisory-stub"
+        }
+        fn detect(&self) -> crate::cleaner::ScanResult {
+            crate::cleaner::ScanResult::new(
+                "advisory-stub",
+                crate::cleaner::ScanStatus::Pruneable(123),
+            )
+        }
+        fn clean(
+            &self,
+            _dry_run: bool,
+            _reporter: &dyn crate::progress::ProgressReporter,
+            _opts: &crate::cleaner::CleanOptions,
+        ) -> anyhow::Result<crate::cleaner::CleanResult> {
+            Ok(crate::cleaner::CleanResult::empty("advisory-stub"))
+        }
+        fn advisory(&self) -> Option<String> {
+            Some("test advisory".to_string())
+        }
+    }
+
+    #[test]
+    fn refresh_snapshot_collects_advisories() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut deps = test_deps_in(&tmp);
+        deps.list_cleaners = Arc::new(|| vec![Box::new(AdvisoryStubCleaner)]);
+        let snap = refresh_snapshot(&deps, 7);
+        let advisories: serde_json::Value = serde_json::from_str(&snap.advisories_json).unwrap();
+        assert_eq!(advisories[0]["target"], "advisory-stub");
+        assert_eq!(advisories[0]["note"], "test advisory");
+        let notes: serde_json::Value = serde_json::from_str(&snap.notes_json).unwrap();
+        // hints 行が無いので重複注意文は空。
+        assert!(notes.as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn refresh_snapshot_lists_hint_apps_above_threshold() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let deps = test_deps_in(&tmp);
+        // "Microsoft Edge" エントリ (src/hint/apps.rs の第1エントリ): 閾値 64 MB。
+        // dir_size はブロック数で計測するため実バイトを書く (既存 hint テストと同一パターン)。
+        let app_dir = tmp.path().join("Library/Caches/Microsoft Edge");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::write(app_dir.join("cache.bin"), vec![0u8; 70 * 1024 * 1024]).unwrap();
+        let snap = refresh_snapshot(&deps, 7);
+        let apps: serde_json::Value = serde_json::from_str(&snap.hints_apps_json).unwrap();
+        assert_eq!(apps[0]["name"], "Microsoft Edge");
+        assert_eq!(apps[0]["running"], false);
+        assert!(apps[0]["size_bytes"].as_u64().unwrap() > 64 * 1024 * 1024);
+    }
+
+    #[test]
     fn views_targets_lists_names() {
         let tmp = tempfile::TempDir::new().unwrap();
         let state = test_state_in(&tmp);
@@ -1270,20 +3291,7 @@ mod tests {
         let absent = tmp.path().join("no-history-here");
         let mut deps = test_deps_in(&tmp);
         deps.home = absent;
-        let token = auth::generate_token();
-        let state = AppState {
-            deps,
-            exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
-            snapshot: Mutex::new(ScanSnapshot {
-                targets_json: "[]".to_string(),
-                total_reclaimable_bytes: 0,
-                computed_at_secs: 0,
-                stale: true,
-            }),
-            jobs: Mutex::new(crate::web::jobs::JobRegistry::default()),
-            config_lock: Mutex::new(()),
-            token,
-        };
+        let state = test_state_with_deps(deps);
         let token = state.token.hex();
         let resp = handle_api(&get("/api/views/history", 8471, &token), &state, 0);
         assert_eq!(resp.status, 200);
@@ -1361,6 +3369,23 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_html_includes_analysis_sections() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_state_in(&tmp);
+        {
+            let mut snap = state.snapshot.lock().unwrap();
+            snap.advisories_json = "[{\"target\":\"uv\",\"note\":\"n\"}]".to_string();
+            snap.hints_apps_json =
+                "[{\"name\":\"Microsoft Edge\",\"size_bytes\":681574400,\"running\":false,\"commands\":[\"rm -rf x\"]}]"
+                    .to_string();
+        }
+        let html = snapshot_html(&state.snapshot.lock().unwrap());
+        assert!(html.contains("<h2>Notes</h2>"));
+        assert!(html.contains("Microsoft Edge"));
+        assert!(html.contains("rm -rf x"));
+    }
+
+    #[test]
     fn policy_preview_maps_skip_reasons() {
         struct Moderate;
         impl crate::cleaner::Cleaner for Moderate {
@@ -1386,20 +3411,7 @@ mod tests {
         let mut deps = test_deps_in(&tmp);
         deps.list_cleaners =
             Arc::new(|| vec![Box::new(Moderate) as Box<dyn crate::cleaner::Cleaner>]);
-        let token = auth::generate_token();
-        let state = AppState {
-            deps,
-            exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
-            snapshot: Mutex::new(ScanSnapshot {
-                targets_json: "[]".to_string(),
-                total_reclaimable_bytes: 0,
-                computed_at_secs: 0,
-                stale: false,
-            }),
-            jobs: Mutex::new(crate::web::jobs::JobRegistry::default()),
-            config_lock: Mutex::new(()),
-            token,
-        };
+        let state = test_state_with_deps(deps);
         let hex = state.token.hex();
         let body =
             br#"{"older_than_days":null,"larger_than_mb":null,"include_manual":false}"#.to_vec();
@@ -1414,20 +3426,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let mut deps = test_deps_in(&tmp);
         deps.frozen = true;
-        let token = auth::generate_token();
-        let state = AppState {
-            deps,
-            exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
-            snapshot: Mutex::new(ScanSnapshot {
-                targets_json: "[]".to_string(),
-                total_reclaimable_bytes: 0,
-                computed_at_secs: 0,
-                stale: false,
-            }),
-            jobs: Mutex::new(crate::web::jobs::JobRegistry::default()),
-            config_lock: Mutex::new(()),
-            token,
-        };
+        let state = test_state_with_deps(deps);
         let hex = state.token.hex();
         let body =
             br#"{"older_than_days":null,"larger_than_mb":null,"include_manual":false}"#.to_vec();
@@ -1453,21 +3452,8 @@ mod tests {
             assert!(dry);
             anyhow::bail!("dry run ok")
         });
-        let token = auth::generate_token();
-        let state = Arc::new(AppState {
-            deps,
-            exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
-            snapshot: Mutex::new(ScanSnapshot {
-                targets_json: "[]".to_string(),
-                total_reclaimable_bytes: 0,
-                computed_at_secs: 0,
-                stale: false,
-            }),
-            jobs: Mutex::new(crate::web::jobs::JobRegistry::default()),
-            config_lock: Mutex::new(()),
-            token,
-        });
-        let id = state.jobs.lock().unwrap().submit("uv").unwrap();
+        let state = Arc::new(test_state_with_deps(deps));
+        let id = state.jobs.lock().unwrap().submit("uv", None).unwrap();
         state.jobs.lock().unwrap().cancel(id).unwrap();
         let view = state.jobs.lock().unwrap().get(id).unwrap();
         assert_eq!(view.state, "cancelled");
@@ -1479,20 +3465,7 @@ mod tests {
         let mut deps = test_deps_in(&tmp);
         deps.clean_by_name =
             Arc::new(|_, _, _, _| Ok(crate::cleaner::CleanResult::freed("uv", 10, false)));
-        let token = auth::generate_token();
-        let state = AppState {
-            deps,
-            exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
-            snapshot: Mutex::new(ScanSnapshot {
-                targets_json: "[]".to_string(),
-                total_reclaimable_bytes: 0,
-                computed_at_secs: 0,
-                stale: false,
-            }),
-            jobs: Mutex::new(crate::web::jobs::JobRegistry::default()),
-            config_lock: Mutex::new(()),
-            token,
-        };
+        let state = test_state_with_deps(deps);
         let hex = state.token.hex();
         let body = br#"{"target":"uv","dry_run":true}"#.to_vec();
         let resp = handle_api(&post("/api/jobs", body, 8471, &hex), &state, 0);
@@ -1532,20 +3505,7 @@ mod tests {
             }
             Ok(crate::cleaner::CleanResult::freed("uv", 10, false))
         });
-        let token = auth::generate_token();
-        let state = AppState {
-            deps,
-            exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
-            snapshot: Mutex::new(ScanSnapshot {
-                targets_json: "[]".to_string(),
-                total_reclaimable_bytes: 0,
-                computed_at_secs: 0,
-                stale: false,
-            }),
-            jobs: Mutex::new(crate::web::jobs::JobRegistry::default()),
-            config_lock: Mutex::new(()),
-            token,
-        };
+        let state = test_state_with_deps(deps);
         *slot.lock().unwrap() = Some(&state.jobs as *const _ as usize);
         let hex = state.token.hex();
         let body = br#"{"target":"uv","dry_run":true}"#.to_vec();
@@ -1568,25 +3528,97 @@ mod tests {
     }
 
     #[test]
+    fn jobs_create_with_valid_sub_previews() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut deps = test_deps_in(&tmp);
+        deps.target_list = vec![("hints".to_string(), "Known app hints".to_string())];
+        deps.clean_by_name = Arc::new(|_name, _sub, _dry, _rep| {
+            // WHY literal: CleanResult::empty requires &'static str.
+            Ok(crate::cleaner::CleanResult::empty("hints"))
+        });
+        let state = test_state_with_deps(deps);
+        let token = state.token.hex();
+        let body = br#"{"target":"hints","sub":"Microsoft Edge","dry_run":true}"#.to_vec();
+        let resp = handle_api(&post("/api/jobs", body, 8471, &token), &state, 0);
+        assert_eq!(resp.status, 202);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert!(v["job_id"].as_u64().is_some());
+        assert_eq!(v["preview"]["freed_bytes"], 0);
+    }
+
+    #[test]
+    fn jobs_create_previews_with_sub() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        #[allow(clippy::type_complexity)]
+        let captured: Arc<std::sync::Mutex<Vec<(String, Option<String>, bool)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cap = captured.clone();
+        let mut deps = test_deps_in(&tmp);
+        deps.target_list = vec![("hints".to_string(), "Known app hints".to_string())];
+        deps.clean_by_name = Arc::new(move |name, sub, dry, _rep| {
+            cap.lock()
+                .unwrap()
+                .push((name.to_string(), sub.map(|s| s.to_string()), dry));
+            // WHY literal: CleanResult::empty requires &'static str.
+            Ok(crate::cleaner::CleanResult::empty("hints"))
+        });
+        let state = test_state_with_deps(deps);
+        let token = state.token.hex();
+        let body = br#"{"target":"hints","sub":"Microsoft Edge","dry_run":true}"#.to_vec();
+        let resp = handle_api(&post("/api/jobs", body, 8471, &token), &state, 0);
+        assert_eq!(resp.status, 202);
+        let calls = captured.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "hints");
+        assert_eq!(calls[0].1.as_deref(), Some("Microsoft Edge"));
+        assert!(calls[0].2);
+    }
+
+    #[test]
+    fn jobs_create_rejects_unknown_sub() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut deps = test_deps_in(&tmp);
+        deps.target_list = vec![("hints".to_string(), "Known app hints".to_string())];
+        let state = test_state_with_deps(deps);
+        let token = state.token.hex();
+        let body = br#"{"target":"hints","sub":"Not A Real App","dry_run":true}"#.to_vec();
+        let resp = handle_api(&post("/api/jobs", body, 8471, &token), &state, 0);
+        assert_eq!(resp.status, 400);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["error"]["code"], "unsupported_sub");
+    }
+
+    #[test]
+    fn jobs_create_rejects_sub_on_plain_target() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_state_in(&tmp);
+        let token = state.token.hex();
+        let body = br#"{"target":"uv","sub":"Microsoft Edge","dry_run":true}"#.to_vec();
+        let resp = handle_api(&post("/api/jobs", body, 8471, &token), &state, 0);
+        assert_eq!(resp.status, 400);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["error"]["code"], "unsupported_sub");
+    }
+
+    #[test]
+    fn jobs_create_rejects_sub_on_unsupported_target() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_state_in(&tmp);
+        let token = state.token.hex();
+        let body = br#"{"target":"all","sub":"Microsoft Edge","dry_run":true}"#.to_vec();
+        let resp = handle_api(&post("/api/jobs", body, 8471, &token), &state, 0);
+        assert_eq!(resp.status, 400);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["error"]["code"], "unsupported_target");
+    }
+
+    #[test]
     fn jobs_full_cycle_preview_confirm_get() {
         let tmp = tempfile::TempDir::new().unwrap();
         let mut deps = test_deps_in(&tmp);
         deps.clean_by_name =
             Arc::new(|_, _, _, _| Ok(crate::cleaner::CleanResult::freed("uv", 50, false)));
-        let token = auth::generate_token();
-        let state = AppState {
-            deps,
-            exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
-            snapshot: Mutex::new(ScanSnapshot {
-                targets_json: "[]".to_string(),
-                total_reclaimable_bytes: 0,
-                computed_at_secs: 0,
-                stale: false,
-            }),
-            jobs: Mutex::new(crate::web::jobs::JobRegistry::default()),
-            config_lock: Mutex::new(()),
-            token,
-        };
+        let state = test_state_with_deps(deps);
         let hex = state.token.hex();
         let body = br#"{"target":"uv","dry_run":true}"#.to_vec();
         let resp = handle_api(&post("/api/jobs", body, 8471, &hex), &state, 0);
@@ -1634,20 +3666,7 @@ mod tests {
             }
             anyhow::bail!("clean failed at /tmp/sasurahime-secret-path: permission denied")
         });
-        let token = auth::generate_token();
-        let state = AppState {
-            deps,
-            exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
-            snapshot: Mutex::new(ScanSnapshot {
-                targets_json: "[]".to_string(),
-                total_reclaimable_bytes: 0,
-                computed_at_secs: 0,
-                stale: false,
-            }),
-            jobs: Mutex::new(crate::web::jobs::JobRegistry::default()),
-            config_lock: Mutex::new(()),
-            token,
-        };
+        let state = test_state_with_deps(deps);
         let hex = state.token.hex();
         let body = br#"{"target":"uv","dry_run":true}"#.to_vec();
         let resp = handle_api(&post("/api/jobs", body, 8471, &hex), &state, 0);
@@ -1679,24 +3698,41 @@ mod tests {
     }
 
     #[test]
+    fn run_job_passes_sub_to_the_clean_seam() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        #[allow(clippy::type_complexity)]
+        let captured: Arc<std::sync::Mutex<Vec<(String, Option<String>)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cap = captured.clone();
+        let mut deps = test_deps_in(&tmp);
+        deps.clean_by_name = Arc::new(move |name, sub, _dry, _rep| {
+            cap.lock()
+                .unwrap()
+                .push((name.to_string(), sub.map(|s| s.to_string())));
+            // WHY literal: CleanResult::empty requires &'static str; the
+            // runtime `name` is still captured above for the assertion.
+            Ok(crate::cleaner::CleanResult::empty("hints"))
+        });
+        let state = test_state_with_deps(deps);
+        {
+            let mut jobs = state.jobs.lock().unwrap();
+            let id = jobs.submit("hints", Some("Microsoft Edge")).unwrap();
+            jobs.set_preview(id, 5, 0);
+            jobs.confirm(id).unwrap();
+        }
+        run_job(&state, 0);
+        let calls = captured.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "hints");
+        assert_eq!(calls[0].1.as_deref(), Some("Microsoft Edge"));
+    }
+
+    #[test]
     fn jobs_frozen_is_409() {
         let tmp = tempfile::TempDir::new().unwrap();
         let mut deps = test_deps_in(&tmp);
         deps.frozen = true;
-        let token = auth::generate_token();
-        let state = AppState {
-            deps,
-            exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
-            snapshot: Mutex::new(ScanSnapshot {
-                targets_json: "[]".to_string(),
-                total_reclaimable_bytes: 0,
-                computed_at_secs: 0,
-                stale: false,
-            }),
-            jobs: Mutex::new(crate::web::jobs::JobRegistry::default()),
-            config_lock: Mutex::new(()),
-            token,
-        };
+        let state = test_state_with_deps(deps);
         let hex = state.token.hex();
         let body = br#"{"target":"uv","dry_run":true}"#.to_vec();
         let resp = handle_api(&post("/api/jobs", body, 8471, &hex), &state, 0);
@@ -1758,20 +3794,7 @@ mod tests {
         std::fs::write(&path, "trash_mode = true\n").unwrap();
         let mut deps = test_deps_in(&tmp);
         deps.config_path = path.clone();
-        let token = auth::generate_token();
-        let state = AppState {
-            deps,
-            exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
-            snapshot: Mutex::new(ScanSnapshot {
-                targets_json: "[]".to_string(),
-                total_reclaimable_bytes: 0,
-                computed_at_secs: 0,
-                stale: false,
-            }),
-            jobs: Mutex::new(crate::web::jobs::JobRegistry::default()),
-            config_lock: Mutex::new(()),
-            token,
-        };
+        let state = test_state_with_deps(deps);
         let hex = state.token.hex();
         let version = config_version(&path);
         let bodies = [
@@ -1805,20 +3828,7 @@ mod tests {
         std::fs::write(&path, "trash_mode = true\n").unwrap();
         let mut deps = test_deps_in(&tmp);
         deps.config_path = path.clone();
-        let token = auth::generate_token();
-        let state = AppState {
-            deps,
-            exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
-            snapshot: Mutex::new(ScanSnapshot {
-                targets_json: "[]".to_string(),
-                total_reclaimable_bytes: 0,
-                computed_at_secs: 0,
-                stale: false,
-            }),
-            jobs: Mutex::new(crate::web::jobs::JobRegistry::default()),
-            config_lock: Mutex::new(()),
-            token,
-        };
+        let state = test_state_with_deps(deps);
         let hex = state.token.hex();
         let version = config_version(&path);
         let body = format!("{{\"version\":{version},\"fields\":{{\"exclude\":[\"a\\nb\"]}}}}")
@@ -1850,20 +3860,7 @@ mod tests {
         std::fs::write(&path, "trash_mode = true\n").unwrap();
         let mut deps = test_deps_in(&tmp);
         deps.config_path = path.clone();
-        let token = auth::generate_token();
-        let state = AppState {
-            deps,
-            exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
-            snapshot: Mutex::new(ScanSnapshot {
-                targets_json: "[]".to_string(),
-                total_reclaimable_bytes: 0,
-                computed_at_secs: 0,
-                stale: false,
-            }),
-            jobs: Mutex::new(crate::web::jobs::JobRegistry::default()),
-            config_lock: Mutex::new(()),
-            token,
-        };
+        let state = test_state_with_deps(deps);
         let hex = state.token.hex();
         let version = config_version(&path);
         let body =
@@ -1884,5 +3881,1558 @@ mod tests {
         assert_eq!(resp.status, 200);
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("keep_days = 30"));
+    }
+
+    #[test]
+    fn exchange_sets_resume_cookie_header() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_state_in(&tmp);
+        let code = state.exchange.lock().unwrap().mint(1000);
+        let req = RawRequest {
+            method: HttpMethod::Post,
+            path: "/api/auth/exchange".to_string(),
+            query: String::new(),
+            headers: vec![
+                ("Host".to_string(), "127.0.0.1:8471".to_string()),
+                ("Origin".to_string(), "http://127.0.0.1:8471".to_string()),
+            ],
+            body: format!("{{\"code\":\"{code}\"}}").into_bytes(),
+            bound_port: 8471,
+        };
+        let resp = handle_api(&req, &state, 1000);
+        assert_eq!(resp.status, 200);
+        let cookie = resp
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+            .map(|(_, v)| v.as_str())
+            .expect("Set-Cookie header");
+        assert!(cookie.contains(&format!(
+            "{}={}",
+            auth::RESUME_COOKIE_NAME,
+            state.resume_secret.test_hex()
+        )));
+        assert!(cookie.contains("HttpOnly"));
+        assert!(cookie.contains("SameSite=Strict"));
+        assert!(cookie.contains("Path=/api/auth/resume"));
+        assert!(!cookie.contains("Secure"));
+        assert_ne!(state.resume_secret.test_hex(), state.token.test_hex());
+    }
+
+    #[test]
+    fn resume_roundtrip_and_rejections() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_state_in(&tmp);
+        let cookie = format!(
+            "{}={}",
+            auth::RESUME_COOKIE_NAME,
+            state.resume_secret.test_hex()
+        );
+        let ok = RawRequest {
+            method: HttpMethod::Post,
+            path: "/api/auth/resume".to_string(),
+            query: String::new(),
+            headers: vec![
+                ("Host".to_string(), "127.0.0.1:8471".to_string()),
+                ("Origin".to_string(), "http://127.0.0.1:8471".to_string()),
+                ("Cookie".to_string(), cookie.clone()),
+                ("X-Sasurahime-Intent".to_string(), "resume".to_string()),
+            ],
+            body: Vec::new(),
+            bound_port: 8471,
+        };
+        let resp = handle_api(&ok, &state, 0);
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["token"], state.token.hex());
+
+        let missing_intent = RawRequest {
+            method: HttpMethod::Post,
+            path: "/api/auth/resume".to_string(),
+            query: String::new(),
+            headers: vec![
+                ("Host".to_string(), "127.0.0.1:8471".to_string()),
+                ("Origin".to_string(), "http://127.0.0.1:8471".to_string()),
+                ("Cookie".to_string(), cookie),
+            ],
+            body: Vec::new(),
+            bound_port: 8471,
+        };
+        assert_eq!(handle_api(&missing_intent, &state, 0).status, 401);
+
+        let wrong_cookie = RawRequest {
+            method: HttpMethod::Post,
+            path: "/api/auth/resume".to_string(),
+            query: String::new(),
+            headers: vec![
+                ("Host".to_string(), "127.0.0.1:8471".to_string()),
+                ("Origin".to_string(), "http://127.0.0.1:8471".to_string()),
+                (
+                    "Cookie".to_string(),
+                    format!("{}={}", auth::RESUME_COOKIE_NAME, "0".repeat(64)),
+                ),
+                ("X-Sasurahime-Intent".to_string(), "resume".to_string()),
+            ],
+            body: Vec::new(),
+            bound_port: 8471,
+        };
+        assert_eq!(handle_api(&wrong_cookie, &state, 0).status, 401);
+    }
+
+    #[test]
+    fn server_shutdown_sets_stop_flag_including_frozen() {
+        for frozen in [false, true] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut deps = test_deps_in(&tmp);
+            deps.frozen = frozen;
+            let state = test_state_with_deps(deps);
+            let token = state.token.hex();
+            let resp = handle_api(
+                &post("/api/server/shutdown", Vec::new(), 8471, &token),
+                &state,
+                0,
+            );
+            assert_eq!(resp.status, 200);
+            let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+            assert_eq!(v["shutting_down"], true);
+            assert!(state.stop.load(std::sync::atomic::Ordering::SeqCst));
+        }
+    }
+
+    #[test]
+    fn web_progress_reporter_hides_full_os_paths_in_digest() {
+        use crate::progress::ProgressReporter;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_state_in(&tmp);
+        let id = state.jobs.lock().unwrap().submit("logs", None).unwrap();
+        let collector = Mutex::new(DigestCollector::new("clean", "logs"));
+        let rep = WebProgressReporter::new(&state, id, &collector, Instant::now());
+        rep.progress_init("/tmp/secret/logs", 2);
+        rep.progress_tick(Path::new("/Users/alice/secret/old-1.log"), 1, 1024);
+        rep.progress_tick(Path::new("/var/folders/xyz/old-2.log"), 2, 2048);
+
+        let view = state.jobs.lock().unwrap().get(id).unwrap();
+        let digest = view.latest_digest.expect("latest_digest");
+        assert_eq!(digest.completed, 2);
+        assert_eq!(digest.bytes_so_far, 3072);
+        assert_eq!(digest.recent_items, vec!["old-1.log", "old-2.log"]);
+        let serialized = serde_json::to_string(&digest).unwrap();
+        for forbidden in ["/Users/alice", "/var/folders", "/tmp/secret"] {
+            assert!(
+                !serialized.contains(forbidden),
+                "leaked path {forbidden} in {serialized}"
+            );
+        }
+    }
+
+    #[test]
+    fn scan_status_and_events_routes_return_expected_shapes() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_state_in(&tmp);
+        let token = state.token.hex();
+        let resp = handle_api(&get("/api/views/scan/status", 8471, &token), &state, 0);
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["scanning"], false);
+        assert_eq!(v["stale"], true);
+        assert!(v["digest"].is_null());
+
+        refresh_snapshot_with_progress(&state, 42);
+        let resp = handle_api(&get("/api/views/scan/status", 8471, &token), &state, 0);
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["scanning"], false);
+        assert_eq!(v["stale"], false);
+        assert!(v["digest"].is_object());
+
+        let ev = handle_api(&get("/api/views/scan/events", 8471, &token), &state, 0);
+        assert_eq!(ev.status, 200);
+        assert!(ev
+            .headers
+            .iter()
+            .any(|(_, v)| v.contains("text/event-stream")));
+        let body = String::from_utf8(ev.body).unwrap();
+        assert!(body.contains("event: digest"));
+        assert!(body.contains("event: done"));
+    }
+
+    #[test]
+    fn jobs_preview_validates_frozen_target_sub_and_runs_async_preview() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut deps = test_deps_in(&tmp);
+        deps.clean_by_name = Arc::new(|_, _, dry, rep| {
+            assert!(dry);
+            rep.progress_init("uv", 1);
+            rep.progress_tick(Path::new("/tmp/secret/cache.bin"), 1, 512);
+            Ok(crate::cleaner::CleanResult::freed("uv", 512, false))
+        });
+        let state = test_state_with_deps(deps);
+        let token = state.token.hex();
+
+        let bad_target = handle_api(
+            &post(
+                "/api/jobs/preview",
+                br#"{"target":"all"}"#.to_vec(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(bad_target.status, 400);
+
+        let resp = handle_api(
+            &post(
+                "/api/jobs/preview",
+                br#"{"target":"uv"}"#.to_vec(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(resp.status, 202);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        let id = v["job_id"].as_u64().unwrap();
+        assert_eq!(v["state"], "previewing");
+
+        run_preview_job(&state, id);
+        let view = state.jobs.lock().unwrap().get(id).unwrap();
+        assert_eq!(view.state, "preview");
+        assert_eq!(view.freed_bytes, 512);
+        assert!(view
+            .events_tail
+            .iter()
+            .any(|e| e.starts_with("event: preview")));
+        assert!(view
+            .events_tail
+            .iter()
+            .any(|e| e.starts_with("event: done")));
+    }
+
+    #[test]
+    fn batches_validates_frozen_targets_and_runs_batch() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut deps = test_deps_in(&tmp);
+        deps.clean_by_name =
+            Arc::new(|_, _, _, _| Ok(crate::cleaner::CleanResult::freed("uv", 256, false)));
+        let state = test_state_with_deps(deps);
+        let token = state.token.hex();
+
+        let empty = handle_api(
+            &post("/api/batches", br#"{"items":[]}"#.to_vec(), 8471, &token),
+            &state,
+            0,
+        );
+        assert_eq!(empty.status, 400);
+
+        let unknown = handle_api(
+            &post(
+                "/api/batches",
+                br#"{"items":[{"target":"nope"}]}"#.to_vec(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(unknown.status, 404);
+
+        let resp = handle_api(
+            &post(
+                "/api/batches",
+                br#"{"items":[{"target":"uv"}]}"#.to_vec(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(resp.status, 202);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        let id = v["batch_id"].as_u64().unwrap();
+        assert_eq!(v["state"], "previewing");
+
+        run_batch(&state, id);
+        let get_resp = handle_api(&get(&format!("/api/batches/{id}"), 8471, &token), &state, 0);
+        assert_eq!(get_resp.status, 200);
+        let bv: serde_json::Value = serde_json::from_slice(&get_resp.body).unwrap();
+        assert_eq!(bv["batch"]["state"], "ready");
+        assert_eq!(bv["batch"]["results"][0]["preview"]["freed_bytes"], 256);
+    }
+
+    #[test]
+    fn batch_progress_reporter_preserves_completed_and_monotonic_bytes() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut deps = test_deps_in(&tmp);
+        deps.target_list
+            .push(("brew".to_string(), "Brew".to_string()));
+        deps.clean_by_name = Arc::new(|target, _, _, rep| {
+            rep.progress_init(target, 1);
+            std::thread::sleep(Duration::from_millis(270));
+            rep.progress_tick(Path::new("/tmp/secret/item.cache"), 1, 100);
+            let name = if target == "uv" { "uv" } else { "brew" };
+            Ok(crate::cleaner::CleanResult::freed(name, 200, false))
+        });
+        let state = test_state_with_deps(deps);
+        let token = state.token.hex();
+        let resp = handle_api(
+            &post(
+                "/api/batches",
+                br#"{"items":[{"target":"uv"},{"target":"brew"}]}"#.to_vec(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(resp.status, 202);
+        let id = serde_json::from_slice::<serde_json::Value>(&resp.body).unwrap()["batch_id"]
+            .as_u64()
+            .unwrap();
+
+        run_batch(&state, id);
+
+        let view = state.batches.lock().unwrap().get(id).unwrap();
+        let digests: Vec<ProgressDigest> = view
+            .events_tail
+            .iter()
+            .filter_map(|frame| {
+                let data = frame
+                    .strip_prefix("event: digest\ndata: ")?
+                    .trim_end_matches("\n\n");
+                serde_json::from_str::<ProgressDigest>(data).ok()
+            })
+            .collect();
+        assert!(digests.len() >= 3, "expected >= 3 digests, got {digests:?}");
+        for w in digests.windows(2) {
+            assert!(
+                w[1].completed >= w[0].completed,
+                "completed regressed from {} to {}: {digests:?}",
+                w[0].completed,
+                w[1].completed
+            );
+            assert!(
+                w[1].bytes_so_far >= w[0].bytes_so_far,
+                "bytes_so_far regressed from {} to {}: {digests:?}",
+                w[0].bytes_so_far,
+                w[1].bytes_so_far
+            );
+            assert!(w[1].seq > w[0].seq);
+        }
+        assert_eq!(digests.last().unwrap().completed, 2);
+    }
+
+    #[test]
+    fn run_preview_job_does_not_emit_error_when_cancelled() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut deps = test_deps_in(&tmp);
+        deps.clean_by_name = Arc::new(|_, _, _, _| Err(anyhow::anyhow!("cancelled upstream")));
+        let state = test_state_with_deps(deps);
+        let id = state
+            .jobs
+            .lock()
+            .unwrap()
+            .submit_preview("uv", None)
+            .unwrap();
+        state.jobs.lock().unwrap().cancel(id).unwrap();
+
+        run_preview_job(&state, id);
+        let view = state.jobs.lock().unwrap().get(id).unwrap();
+        assert_eq!(view.state, "cancelled");
+        assert!(
+            !view
+                .events_tail
+                .iter()
+                .any(|e| e.starts_with("event: error")),
+            "cancelled job should not get spurious error event: {:?}",
+            view.events_tail
+        );
+    }
+
+    struct StubSelectableCleaner {
+        items: Vec<crate::cleaner::SelectableItem>,
+        confirmations: Vec<ConfirmationRequirement>,
+    }
+
+    impl crate::cleaner::Cleaner for StubSelectableCleaner {
+        fn name(&self) -> &'static str {
+            "library-caches"
+        }
+        fn detect(&self) -> crate::cleaner::ScanResult {
+            crate::cleaner::ScanResult::new(
+                "library-caches",
+                crate::cleaner::ScanStatus::Pruneable(1024),
+            )
+        }
+        fn supports_item_selection(&self) -> bool {
+            true
+        }
+        fn selectable_items(&self) -> anyhow::Result<Vec<crate::cleaner::SelectableItem>> {
+            Ok(self.items.clone())
+        }
+        fn web_confirmations(
+            &self,
+            _selected_items: Option<&[String]>,
+            _sub: Option<&str>,
+        ) -> Vec<ConfirmationRequirement> {
+            self.confirmations.clone()
+        }
+        fn clean(
+            &self,
+            _dry_run: bool,
+            _reporter: &dyn crate::progress::ProgressReporter,
+            _opts: &crate::cleaner::CleanOptions,
+        ) -> anyhow::Result<crate::cleaner::CleanResult> {
+            Ok(crate::cleaner::CleanResult::empty("library-caches"))
+        }
+    }
+
+    struct StubPlainCleaner;
+
+    impl crate::cleaner::Cleaner for StubPlainCleaner {
+        fn name(&self) -> &'static str {
+            "uv"
+        }
+        fn detect(&self) -> crate::cleaner::ScanResult {
+            crate::cleaner::ScanResult::new("uv", crate::cleaner::ScanStatus::Clean)
+        }
+        fn clean(
+            &self,
+            _dry_run: bool,
+            _reporter: &dyn crate::progress::ProgressReporter,
+            _opts: &crate::cleaner::CleanOptions,
+        ) -> anyhow::Result<crate::cleaner::CleanResult> {
+            Ok(crate::cleaner::CleanResult::empty("uv"))
+        }
+    }
+
+    #[test]
+    fn targets_items_endpoint_respects_support_unknown_and_frozen() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut deps = test_deps_in(&tmp);
+        deps.frozen = true;
+        deps.target_list = vec![
+            ("uv".to_string(), "Uv cache".to_string()),
+            ("library-caches".to_string(), "App caches".to_string()),
+        ];
+        deps.list_cleaners = Arc::new(|| {
+            vec![
+                Box::new(StubPlainCleaner),
+                Box::new(StubSelectableCleaner {
+                    items: vec![crate::cleaner::SelectableItem {
+                        id: "com.example.foo".to_string(),
+                        label: "Example Foo".to_string(),
+                        detail: Some("com.example.foo".to_string()),
+                        size_bytes: Some(4096),
+                        default_selected: false,
+                        running: false,
+                        warning: None,
+                    }],
+                    confirmations: Vec::new(),
+                }),
+            ]
+        });
+        let state = test_state_with_deps(deps);
+        let token = state.token.hex();
+
+        let ok = handle_api(
+            &get("/api/targets/library-caches/items", 8471, &token),
+            &state,
+            0,
+        );
+        assert_eq!(ok.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&ok.body).unwrap();
+        assert_eq!(v["target"], "library-caches");
+        assert_eq!(v["supports_items"], true);
+        assert_eq!(v["items"][0]["id"], "com.example.foo");
+
+        let plain = handle_api(&get("/api/targets/uv/items", 8471, &token), &state, 0);
+        assert_eq!(plain.status, 400);
+        let pv: serde_json::Value = serde_json::from_slice(&plain.body).unwrap();
+        assert_eq!(pv["error"]["code"], "items_not_supported");
+
+        let all_resp = handle_api(&get("/api/targets/all/items", 8471, &token), &state, 0);
+        assert_eq!(all_resp.status, 400);
+        let av: serde_json::Value = serde_json::from_slice(&all_resp.body).unwrap();
+        assert_eq!(av["error"]["code"], "unsupported_target");
+
+        let unknown = handle_api(&get("/api/targets/nope/items", 8471, &token), &state, 0);
+        assert_eq!(unknown.status, 404);
+        let uv: serde_json::Value = serde_json::from_slice(&unknown.body).unwrap();
+        assert_eq!(uv["error"]["code"], "unknown_target");
+    }
+
+    #[test]
+    fn jobs_create_validates_items_allowlist_and_deduplicates_order() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let captured: Arc<Mutex<Vec<Option<Vec<String>>>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap = Arc::clone(&captured);
+        let mut deps = test_deps_in(&tmp);
+        deps.target_list = vec![
+            ("uv".to_string(), "Uv cache".to_string()),
+            ("library-caches".to_string(), "App caches".to_string()),
+            ("hints".to_string(), "Hints".to_string()),
+        ];
+        deps.list_cleaners = Arc::new(|| {
+            vec![
+                Box::new(StubPlainCleaner),
+                Box::new(StubSelectableCleaner {
+                    items: vec![
+                        crate::cleaner::SelectableItem {
+                            id: "item-a".to_string(),
+                            label: "A".to_string(),
+                            detail: None,
+                            size_bytes: Some(100),
+                            default_selected: false,
+                            running: false,
+                            warning: None,
+                        },
+                        crate::cleaner::SelectableItem {
+                            id: "item-b".to_string(),
+                            label: "B".to_string(),
+                            detail: None,
+                            size_bytes: Some(200),
+                            default_selected: false,
+                            running: false,
+                            warning: None,
+                        },
+                    ],
+                    confirmations: Vec::new(),
+                }),
+            ]
+        });
+        deps.clean_with_options = Some(Arc::new(move |_, params, _, _| {
+            cap.lock().unwrap().push(params.selected_items.clone());
+            Ok(crate::cleaner::CleanResult::freed(
+                "library-caches",
+                200,
+                false,
+            ))
+        }));
+        let state = test_state_with_deps(deps);
+        let token = state.token.hex();
+
+        // Empty array -> 400 invalid_body
+        let empty = handle_api(
+            &post(
+                "/api/jobs",
+                br#"{"target":"library-caches","items":[],"dry_run":true}"#.to_vec(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(empty.status, 400);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&empty.body).unwrap()["error"]["code"],
+            "invalid_body"
+        );
+
+        // Non-string element -> 400 invalid_body
+        let bad_elem = handle_api(
+            &post(
+                "/api/jobs",
+                br#"{"target":"library-caches","items":[123],"dry_run":true}"#.to_vec(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(bad_elem.status, 400);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bad_elem.body).unwrap()["error"]["code"],
+            "invalid_body"
+        );
+
+        // > 500 items -> 400 invalid_body
+        let many: Vec<String> = (0..501).map(|i| format!("item-{i}")).collect();
+        let many_body = serde_json::json!({
+            "target": "library-caches",
+            "items": many,
+            "dry_run": true,
+        });
+        let too_many = handle_api(
+            &post(
+                "/api/jobs",
+                serde_json::to_vec(&many_body).unwrap(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(too_many.status, 400);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&too_many.body).unwrap()["error"]["code"],
+            "invalid_body"
+        );
+
+        // sub + items -> 400 invalid_body
+        let both = handle_api(
+            &post(
+                "/api/jobs",
+                br#"{"target":"hints","sub":"Microsoft Edge","items":["Microsoft Edge"],"dry_run":true}"#.to_vec(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(both.status, 400);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&both.body).unwrap()["error"]["code"],
+            "invalid_body"
+        );
+
+        // Non-selectable target -> 400 items_not_supported
+        let not_sup = handle_api(
+            &post(
+                "/api/jobs",
+                br#"{"target":"uv","items":["anything"],"dry_run":true}"#.to_vec(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(not_sup.status, 400);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&not_sup.body).unwrap()["error"]["code"],
+            "items_not_supported"
+        );
+
+        // Traversal / unknown item -> 400 invalid_item
+        for bad in ["../etc", "/etc/passwd", "not-listed"] {
+            let body = serde_json::json!({
+                "target": "library-caches",
+                "items": [bad],
+                "dry_run": true,
+            });
+            let r = handle_api(
+                &post(
+                    "/api/jobs",
+                    serde_json::to_vec(&body).unwrap(),
+                    8471,
+                    &token,
+                ),
+                &state,
+                0,
+            );
+            assert_eq!(r.status, 400, "item {bad}");
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&r.body).unwrap()["error"]["code"],
+                "invalid_item",
+                "item {bad}"
+            );
+        }
+
+        // Valid items with duplicates preserve first-seen order
+        let ok = handle_api(
+            &post(
+                "/api/jobs",
+                br#"{"target":"library-caches","items":["item-b","item-a","item-b"],"dry_run":true}"#.to_vec(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(ok.status, 202);
+        let calls = captured.lock().unwrap();
+        assert_eq!(
+            calls[0],
+            Some(vec!["item-b".to_string(), "item-a".to_string()])
+        );
+    }
+
+    #[test]
+    fn thin_validation_and_confirmation_gate_enforced() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        #[allow(clippy::type_complexity)]
+        let captured: Arc<Mutex<Vec<(Option<(u64, u32)>, Vec<String>, bool)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let cap = Arc::clone(&captured);
+        let mut deps = test_deps_in(&tmp);
+        deps.target_list = vec![
+            ("uv".to_string(), "Uv".to_string()),
+            ("apfs-snapshot".to_string(), "APFS".to_string()),
+        ];
+        deps.clean_with_options = Some(Arc::new(move |_, params, dry, _| {
+            cap.lock().unwrap().push((
+                params.apfs_thin,
+                params.approved_confirmations.clone(),
+                dry,
+            ));
+            Ok(crate::cleaner::CleanResult::empty("apfs-snapshot"))
+        }));
+        let state = test_state_with_deps(deps);
+        let token = state.token.hex();
+
+        // Reject thin on non-apfs target, invalid size, invalid urgency
+        for bad in [
+            br#"{"target":"uv","thin":{"size":"1GB","urgency":3},"dry_run":true}"#.as_slice(),
+            br#"{"target":"apfs-snapshot","thin":{"size":"0GB","urgency":3},"dry_run":true}"#
+                .as_slice(),
+            br#"{"target":"apfs-snapshot","thin":{"size":"1GB","urgency":5},"dry_run":true}"#
+                .as_slice(),
+        ] {
+            let r = handle_api(&post("/api/jobs", bad.to_vec(), 8471, &token), &state, 0);
+            assert_eq!(r.status, 400);
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&r.body).unwrap()["error"]["code"],
+                "invalid_body"
+            );
+        }
+
+        // Valid urgency 4 thin preview populates confirmations_required
+        let resp = handle_api(
+            &post(
+                "/api/jobs",
+                br#"{"target":"apfs-snapshot","thin":{"size":"1GB","urgency":4},"dry_run":true}"#
+                    .to_vec(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(resp.status, 202);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        let id = v["job_id"].as_u64().unwrap();
+        assert_eq!(
+            v["preview"]["confirmations_required"][0]["id"],
+            "apfs_snapshot_urgency_4"
+        );
+
+        // Confirm without confirmed_warnings -> 400 confirmation_required and stays preview
+        let deny = handle_api(
+            &post(&format!("/api/jobs/{id}/confirm"), Vec::new(), 8471, &token),
+            &state,
+            0,
+        );
+        assert_eq!(deny.status, 400);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&deny.body).unwrap()["error"]["code"],
+            "confirmation_required"
+        );
+        assert_eq!(state.jobs.lock().unwrap().get(id).unwrap().state, "preview");
+
+        // Confirm with malformed JSON -> 400 invalid_body
+        let bad_json = handle_api(
+            &post(
+                &format!("/api/jobs/{id}/confirm"),
+                b"not-json".to_vec(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(bad_json.status, 400);
+
+        // Confirm with matching confirmed_warnings -> 202 and run_job forwards approved IDs
+        let allow = handle_api(
+            &post(
+                &format!("/api/jobs/{id}/confirm"),
+                br#"{"confirmed_warnings":["apfs_snapshot_urgency_4"]}"#.to_vec(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(allow.status, 202);
+        run_job(&state, id);
+
+        let calls = captured.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0], (Some((1_000_000_000, 4)), vec![], true));
+        assert_eq!(
+            calls[1],
+            (
+                Some((1_000_000_000, 4)),
+                vec!["apfs_snapshot_urgency_4".to_string()],
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn preview_and_batches_forward_thin_confirmations_and_reject_invalid_items() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut deps = test_deps_in(&tmp);
+        deps.target_list = vec![
+            ("uv".to_string(), "Uv".to_string()),
+            ("apfs-snapshot".to_string(), "APFS".to_string()),
+        ];
+        deps.list_cleaners = Arc::new(|| vec![Box::new(StubPlainCleaner)]);
+        deps.clean_with_options = Some(Arc::new(|_, _, _, _| {
+            Ok(crate::cleaner::CleanResult::empty("apfs-snapshot"))
+        }));
+        let state = test_state_with_deps(deps);
+        let token = state.token.hex();
+
+        let p_resp = handle_api(
+            &post(
+                "/api/jobs/preview",
+                br#"{"target":"apfs-snapshot","thin":{"size":"500MB","urgency":4}}"#.to_vec(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(p_resp.status, 202);
+        let pid = serde_json::from_slice::<serde_json::Value>(&p_resp.body).unwrap()["job_id"]
+            .as_u64()
+            .unwrap();
+        run_preview_job(&state, pid);
+        let view = state.jobs.lock().unwrap().get(pid).unwrap();
+        assert_eq!(view.state, "preview");
+        assert_eq!(view.confirmations_required[0].id, "apfs_snapshot_urgency_4");
+
+        // Batch rejects items on unsupported cleaner
+        let bad_batch = handle_api(
+            &post(
+                "/api/batches",
+                br#"{"items":[{"target":"uv","items":["foo"]}]}"#.to_vec(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(bad_batch.status, 400);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bad_batch.body).unwrap()["error"]["code"],
+            "items_not_supported"
+        );
+
+        // Batch with apfs-snapshot thin urgency 4 populates preview confirmations_required
+        let b_resp = handle_api(
+            &post(
+                "/api/batches",
+                br#"{"items":[{"target":"apfs-snapshot","thin":{"size":"1GB","urgency":4}}]}"#
+                    .to_vec(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(b_resp.status, 202);
+        let bid = serde_json::from_slice::<serde_json::Value>(&b_resp.body).unwrap()["batch_id"]
+            .as_u64()
+            .unwrap();
+        run_batch(&state, bid);
+        let bv = state.batches.lock().unwrap().get(bid).unwrap();
+        assert_eq!(bv.state, "ready");
+        let confs = &bv.results[0]
+            .preview
+            .as_ref()
+            .unwrap()
+            .confirmations_required;
+        assert_eq!(confs[0].id, "apfs_snapshot_urgency_4");
+    }
+
+    #[test]
+    fn skipped_details_and_sudo_commands_and_error_summary_sanitize_and_classify() {
+        let home = Path::new("/Users/alice");
+        assert_eq!(
+            sanitize_skipped_path(Path::new("/Users/alice/Library/Caches/com.foo"), home),
+            "~/Library/Caches/com.foo"
+        );
+        assert_eq!(
+            sanitize_skipped_path(Path::new("2026-05-10-120000"), home),
+            "2026-05-10-120000"
+        );
+        assert_eq!(
+            sanitize_skipped_path(Path::new("/var/folders/ab/cdef/T/secret.bin"), home),
+            "secret.bin"
+        );
+
+        let entries = vec![
+            SkippedEntry {
+                path: PathBuf::from("/Users/alice/Library/Caches/locked"),
+                reason: SkipCause::Delete(DeleteError::PermissionDenied(std::io::Error::from(
+                    std::io::ErrorKind::PermissionDenied,
+                ))),
+            },
+            SkippedEntry {
+                path: PathBuf::from("/Users/alice/Library/Caches/busy"),
+                reason: SkipCause::Delete(DeleteError::Busy(std::io::Error::from(
+                    std::io::ErrorKind::WouldBlock,
+                ))),
+            },
+            SkippedEntry {
+                path: PathBuf::from("/Users/alice/Library/Caches/trash"),
+                reason: SkipCause::Delete(DeleteError::TrashRefused("refused".to_string())),
+            },
+            SkippedEntry {
+                path: PathBuf::from("/tmp/secret/io"),
+                reason: SkipCause::Delete(DeleteError::Io(std::io::Error::other("io"))),
+            },
+            SkippedEntry {
+                path: PathBuf::from("2026-05-10-120000"),
+                reason: SkipCause::Reason(
+                    "blocked by /Users/bob/app and /var/folders/xx/yy/T/file.tmp".to_string(),
+                ),
+            },
+        ];
+        let details = build_skipped_details(&entries, home);
+        assert_eq!(details[0].path, "~/Library/Caches/locked");
+        assert_eq!(details[0].category, "permission_denied");
+        assert_eq!(details[1].category, "busy");
+        assert_eq!(details[2].category, "trash_refused");
+        assert_eq!(details[3].path, "io");
+        assert_eq!(details[3].category, "reason");
+        assert_eq!(details[4].path, "2026-05-10-120000");
+        assert!(!details[4].reason.contains("/Users/bob"));
+        assert!(!details[4].reason.contains("/var/folders"));
+        assert!(details[4].reason.contains("file.tmp"));
+
+        let sudo_entries = vec![
+            SkippedEntry {
+                path: PathBuf::from("2026-05-10-120000"),
+                reason: SkipCause::Reason("must be root".to_string()),
+            },
+            SkippedEntry {
+                path: PathBuf::from("2026-05-10-120000"),
+                reason: SkipCause::Reason("duplicate".to_string()),
+            },
+            SkippedEntry {
+                path: PathBuf::from("2026-05-10-120000; rm -rf /"),
+                reason: SkipCause::Reason("injected".to_string()),
+            },
+        ];
+        assert_eq!(
+            extract_apfs_sudo_commands(&sudo_entries),
+            vec!["sudo tmutil deletelocalsnapshots 2026-05-10-120000"]
+        );
+
+        let perm_err = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "/var/folders/secret/key",
+        ));
+        let perm_sum = classify_error_summary(&perm_err);
+        assert_eq!(perm_sum.category, "permission");
+        assert!(!perm_sum.message.contains("/var/folders"));
+
+        let nf_err = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "/tmp/missing_tool",
+        ));
+        let nf_sum = classify_error_summary(&nf_err);
+        assert_eq!(nf_sum.category, "not_found");
+        assert!(!nf_sum.message.contains("/tmp"));
+
+        let other_err = anyhow::anyhow!("panic at /Users/alice/.env SECRET_KEY=123");
+        let other_sum = classify_error_summary(&other_err);
+        assert_eq!(other_sum.category, "command_failed");
+        assert!(!other_sum.message.contains("SECRET_KEY"));
+        assert!(!other_sum.message.contains("/Users/alice"));
+    }
+
+    #[test]
+    fn run_job_exposes_sudo_commands_and_error_summary_via_jobs_get() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut deps = test_deps_in(&tmp);
+        deps.target_list = vec![
+            ("apfs-snapshot".to_string(), "APFS".to_string()),
+            ("uv".to_string(), "Uv".to_string()),
+        ];
+        deps.clean_with_options = Some(Arc::new(|target, _, dry, _| {
+            if dry {
+                return Ok(crate::cleaner::CleanResult::empty("uv"));
+            }
+            if target == "apfs-snapshot" {
+                return Ok(crate::cleaner::CleanResult {
+                    name: "apfs-snapshot",
+                    bytes_freed: 0,
+                    uses_trash: false,
+                    skipped: vec![SkippedEntry {
+                        path: PathBuf::from("2026-05-10-120000"),
+                        reason: SkipCause::Reason("must be root".to_string()),
+                    }],
+                });
+            }
+            Err(anyhow::Error::new(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "/var/folders/secret/path",
+            )))
+        }));
+        let state = test_state_with_deps(deps);
+        let token = state.token.hex();
+
+        let snap_id = state
+            .jobs
+            .lock()
+            .unwrap()
+            .submit("apfs-snapshot", None)
+            .unwrap();
+        state.jobs.lock().unwrap().confirm(snap_id).unwrap();
+        run_job(&state, snap_id);
+        let snap_resp = handle_api(
+            &get(&format!("/api/jobs/{snap_id}"), 8471, &token),
+            &state,
+            0,
+        );
+        let sv: serde_json::Value = serde_json::from_slice(&snap_resp.body).unwrap();
+        assert_eq!(
+            sv["job"]["sudo_commands"][0],
+            "sudo tmutil deletelocalsnapshots 2026-05-10-120000"
+        );
+        assert_eq!(sv["job"]["skipped_details"][0]["path"], "2026-05-10-120000");
+
+        let uv_id = state.jobs.lock().unwrap().submit("uv", None).unwrap();
+        state.jobs.lock().unwrap().confirm(uv_id).unwrap();
+        run_job(&state, uv_id);
+        let uv_resp = handle_api(&get(&format!("/api/jobs/{uv_id}"), 8471, &token), &state, 0);
+        let uv: serde_json::Value = serde_json::from_slice(&uv_resp.body).unwrap();
+        assert_eq!(uv["job"]["error_summary"]["category"], "permission");
+        let serialized = serde_json::to_string(&uv["job"]).unwrap();
+        assert!(!serialized.contains("/var/folders"));
+    }
+
+    struct RecordingExploreRunner {
+        status: i32,
+        fail: bool,
+        calls: Mutex<Vec<(String, Vec<String>)>>,
+    }
+
+    impl RecordingExploreRunner {
+        fn ok() -> Self {
+            Self {
+                status: 0,
+                fail: false,
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn failing_exit(status: i32) -> Self {
+            Self {
+                status,
+                fail: false,
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl crate::command::CommandRunner for RecordingExploreRunner {
+        fn run(&self, program: &str, args: &[&str]) -> anyhow::Result<std::process::Output> {
+            self.calls.lock().unwrap().push((
+                program.to_string(),
+                args.iter().map(|s| s.to_string()).collect(),
+            ));
+            if self.fail {
+                anyhow::bail!("spawn failure");
+            }
+            use std::os::unix::process::ExitStatusExt as _;
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(self.status << 8),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            })
+        }
+
+        fn exists(&self, program: &str) -> bool {
+            program == "open"
+        }
+    }
+
+    #[test]
+    fn explore_scan_validates_presets_rejects_concurrent_run_and_allows_frozen() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut deps = test_deps_in(&tmp);
+        deps.frozen = true;
+        let state = test_state_with_deps(deps);
+        let token = state.token.hex();
+
+        let bad = handle_api(
+            &post(
+                "/api/explore/scan",
+                br#"{"preset":"unknown"}"#.to_vec(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(bad.status, 400);
+        let bad_v: serde_json::Value = serde_json::from_slice(&bad.body).unwrap();
+        assert_eq!(bad_v["error"]["code"], "invalid_body");
+
+        // Empty body defaults to "default" and is allowed in --frozen
+        let ok = handle_api(
+            &post("/api/explore/scan", Vec::new(), 8471, &token),
+            &state,
+            0,
+        );
+        assert_eq!(ok.status, 202);
+        let ok_v: serde_json::Value = serde_json::from_slice(&ok.body).unwrap();
+        assert_eq!(ok_v["accepted"], true);
+        assert_eq!(ok_v["preset"], "default");
+
+        // Concurrent scan is rejected with 409 already_running
+        let conflict_resp = handle_api(
+            &post(
+                "/api/explore/scan",
+                br#"{"preset":"caches"}"#.to_vec(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(conflict_resp.status, 409);
+        let cv: serde_json::Value = serde_json::from_slice(&conflict_resp.body).unwrap();
+        assert_eq!(cv["error"]["code"], "already_running");
+
+        run_explore_scan(&state);
+        let res = handle_api(&get("/api/explore/results", 8471, &token), &state, 0);
+        assert_eq!(res.status, 200);
+        let rv: serde_json::Value = serde_json::from_slice(&res.body).unwrap();
+        assert_eq!(rv["active"], false);
+        assert_eq!(rv["preset"], "default");
+        assert!(rv["computed_at_secs"].as_u64().is_some());
+    }
+
+    #[test]
+    fn explore_scan_results_and_events_sort_by_size_and_hide_raw_home_paths() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let caches = tmp.path().join(".cache");
+        let uv_dir = caches.join("uv");
+        let small_unmanaged = caches.join("small-unmanaged");
+        let huge_unmanaged = caches.join("huge-unmanaged");
+        std::fs::create_dir_all(&uv_dir).unwrap();
+        std::fs::create_dir_all(&small_unmanaged).unwrap();
+        std::fs::create_dir_all(&huge_unmanaged).unwrap();
+        std::fs::write(uv_dir.join("pkg.bin"), vec![b'a'; 2048]).unwrap();
+        std::fs::write(small_unmanaged.join("s.bin"), vec![b'b'; 512]).unwrap();
+        std::fs::write(huge_unmanaged.join("h.bin"), vec![b'c'; 8192]).unwrap();
+
+        let state = test_state_in(&tmp);
+        let token = state.token.hex();
+
+        let resp = handle_api(
+            &post(
+                "/api/explore/scan",
+                br#"{"preset":"caches"}"#.to_vec(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(resp.status, 202);
+        run_explore_scan(&state);
+
+        let ev_resp = handle_api(&get("/api/explore/events", 8471, &token), &state, 0);
+        assert_eq!(ev_resp.status, 200);
+        let ev_text = String::from_utf8_lossy(&ev_resp.body);
+        assert!(ev_text.contains("event: digest"), "{ev_text}");
+        assert!(ev_text.contains("event: done"), "{ev_text}");
+        assert!(
+            !ev_text.contains("/var/folders") && !ev_text.contains("/tmp/"),
+            "SSE events must not leak raw temp paths: {ev_text}"
+        );
+
+        let res_resp = handle_api(&get("/api/explore/results", 8471, &token), &state, 0);
+        assert_eq!(res_resp.status, 200);
+        let res_text = String::from_utf8_lossy(&res_resp.body);
+        assert!(
+            !res_text.contains("/var/folders") && !res_text.contains("/tmp/"),
+            "results JSON must not leak raw temp paths: {res_text}"
+        );
+        let rv: serde_json::Value = serde_json::from_slice(&res_resp.body).unwrap();
+        assert_eq!(rv["managed"].as_array().unwrap().len(), 1);
+        assert_eq!(rv["managed"][0]["display_path"], "~/.cache/uv");
+        assert_eq!(rv["managed"][0]["managed_target"], "uv");
+
+        let unmanaged = rv["unmanaged"].as_array().unwrap();
+        assert_eq!(unmanaged.len(), 2);
+        assert_eq!(unmanaged[0]["display_path"], "~/.cache/huge-unmanaged");
+        assert_eq!(unmanaged[1]["display_path"], "~/.cache/small-unmanaged");
+        assert!(
+            unmanaged[0]["size_bytes"].as_u64().unwrap()
+                >= unmanaged[1]["size_bytes"].as_u64().unwrap()
+        );
+        assert!(unmanaged[0]["managed_target"].is_null());
+    }
+
+    #[test]
+    fn explore_clean_enforces_frozen_allowlist_and_safety_guards() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("config.toml"), "trash_mode = false\n").unwrap();
+        let caches = tmp.path().join(".cache");
+        let uv_dir = caches.join("uv");
+        let huge_unmanaged = caches.join("huge-unmanaged");
+        let secret_dir = tmp.path().join("Documents/secret");
+        std::fs::create_dir_all(&uv_dir).unwrap();
+        std::fs::create_dir_all(&huge_unmanaged).unwrap();
+        std::fs::create_dir_all(&secret_dir).unwrap();
+        std::fs::write(uv_dir.join("pkg.bin"), vec![b'u'; 1024]).unwrap();
+        std::fs::write(huge_unmanaged.join("blob.bin"), vec![b'h'; 4096]).unwrap();
+        std::fs::write(secret_dir.join("keep.txt"), b"important").unwrap();
+        std::os::unix::fs::symlink(&secret_dir, caches.join("evil-link")).unwrap();
+
+        // 1) --frozen rejects clean with 409 frozen_mode
+        let mut frozen_deps = test_deps_in(&tmp);
+        frozen_deps.frozen = true;
+        let frozen_state = test_state_with_deps(frozen_deps);
+        let frozen_token = frozen_state.token.hex();
+        let frozen_resp = handle_api(
+            &post(
+                "/api/explore/clean",
+                br#"{"paths":["~/.cache/huge-unmanaged"],"dry_run":false}"#.to_vec(),
+                8471,
+                &frozen_token,
+            ),
+            &frozen_state,
+            0,
+        );
+        assert_eq!(frozen_resp.status, 409);
+        let fv: serde_json::Value = serde_json::from_slice(&frozen_resp.body).unwrap();
+        assert_eq!(fv["error"]["code"], "frozen_mode");
+
+        // 2) Normal mode scan + unsafe path rejections
+        let state = test_state_in(&tmp);
+        let token = state.token.hex();
+        assert_eq!(
+            handle_api(
+                &post(
+                    "/api/explore/scan",
+                    br#"{"preset":"caches"}"#.to_vec(),
+                    8471,
+                    &token,
+                ),
+                &state,
+                0,
+            )
+            .status,
+            202
+        );
+        run_explore_scan(&state);
+
+        let home_str = tmp.path().to_string_lossy().to_string();
+        for bad_path in [
+            "../etc".to_string(),
+            "/System".to_string(),
+            "/".to_string(),
+            "~".to_string(),
+            "~/".to_string(),
+            home_str,
+            "/tmp/outside".to_string(),
+            "~/.cache/evil-link".to_string(),
+            "~/.cache/uv".to_string(),
+        ] {
+            let body = serde_json::json!({"paths": [bad_path], "dry_run": false});
+            let r = handle_api(
+                &post(
+                    "/api/explore/clean",
+                    serde_json::to_vec(&body).unwrap(),
+                    8471,
+                    &token,
+                ),
+                &state,
+                0,
+            );
+            assert_eq!(
+                r.status,
+                400,
+                "expected 400 for {bad_path}: {}",
+                String::from_utf8_lossy(&r.body)
+            );
+            let rv: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+            assert_eq!(rv["error"]["code"], "unsafe_path", "for {bad_path}");
+        }
+
+        // Unexplored safe path -> 400 not_found
+        let nf = handle_api(
+            &post(
+                "/api/explore/clean",
+                br#"{"paths":["~/.cache/not-scanned"],"dry_run":false}"#.to_vec(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(nf.status, 400);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&nf.body).unwrap()["error"]["code"],
+            "not_found"
+        );
+
+        // 3) dry_run: true previews without deleting
+        let preview = handle_api(
+            &post(
+                "/api/explore/clean",
+                br#"{"paths":["~/.cache/huge-unmanaged"],"dry_run":true}"#.to_vec(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(preview.status, 200);
+        let pv: serde_json::Value = serde_json::from_slice(&preview.body).unwrap();
+        assert_eq!(pv["dry_run"], true);
+        assert!(pv["total_bytes"].as_u64().unwrap() >= 4096);
+        assert_eq!(pv["items"][0]["display_path"], "~/.cache/huge-unmanaged");
+        assert!(huge_unmanaged.exists());
+
+        // 4) dry_run: false deletes unmanaged, preserves managed & symlink target, records history
+        let clean = handle_api(
+            &post(
+                "/api/explore/clean",
+                br#"{"paths":["~/.cache/huge-unmanaged"],"dry_run":false}"#.to_vec(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(clean.status, 200);
+        let cv: serde_json::Value = serde_json::from_slice(&clean.body).unwrap();
+        assert_eq!(cv["dry_run"], false);
+        assert!(cv["freed_bytes"].as_u64().unwrap() >= 4096);
+        assert_eq!(cv["uses_trash"], false);
+        assert_eq!(cv["skipped_count"], 0);
+        assert_eq!(
+            cv["cleaned_paths"],
+            serde_json::json!(["~/.cache/huge-unmanaged"])
+        );
+        assert!(!huge_unmanaged.exists());
+        assert!(uv_dir.exists());
+        assert!(secret_dir.join("keep.txt").exists());
+
+        // Removed from latest results & recorded in state.deps.home history
+        let res_after = handle_api(&get("/api/explore/results", 8471, &token), &state, 0);
+        let ra: serde_json::Value = serde_json::from_slice(&res_after.body).unwrap();
+        assert!(ra["unmanaged"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["display_path"] != "~/.cache/huge-unmanaged"));
+
+        let hist_resp = handle_api(&get("/api/views/history", 8471, &token), &state, 0);
+        assert_eq!(hist_resp.status, 200);
+        let hv: serde_json::Value = serde_json::from_slice(&hist_resp.body).unwrap();
+        let entries = hv["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["cleaner"], "explore");
+        assert_eq!(entries[0]["freed_bytes"], cv["freed_bytes"]);
+        assert_eq!(entries[0]["moved_to_trash"], false);
+    }
+
+    #[test]
+    fn explore_clean_permission_denied_sanitizes_skipped_details() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        struct RestorePerms(PathBuf);
+        impl Drop for RestorePerms {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("config.toml"), "trash_mode = false\n").unwrap();
+        let locked = tmp.path().join(".cache/locked-unmanaged");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("child.bin"), vec![b'x'; 1024]).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let _restore = RestorePerms(locked.clone());
+
+        let state = test_state_in(&tmp);
+        let token = state.token.hex();
+        assert_eq!(
+            handle_api(
+                &post(
+                    "/api/explore/scan",
+                    br#"{"preset":"caches"}"#.to_vec(),
+                    8471,
+                    &token,
+                ),
+                &state,
+                0,
+            )
+            .status,
+            202
+        );
+        run_explore_scan(&state);
+
+        let clean = handle_api(
+            &post(
+                "/api/explore/clean",
+                br#"{"paths":["~/.cache/locked-unmanaged"],"dry_run":false}"#.to_vec(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(clean.status, 200);
+        let raw_text = String::from_utf8_lossy(&clean.body);
+        assert!(
+            !raw_text.contains("/var/folders") && !raw_text.contains("/tmp/"),
+            "clean response leaked raw temp path: {raw_text}"
+        );
+        let cv: serde_json::Value = serde_json::from_slice(&clean.body).unwrap();
+        assert_eq!(cv["skipped_count"], 1);
+        assert_eq!(
+            cv["skipped_details"][0]["path"],
+            "~/.cache/locked-unmanaged"
+        );
+        assert_eq!(cv["skipped_details"][0]["category"], "permission_denied");
+    }
+
+    #[test]
+    fn explore_reveal_uses_explore_runner_allows_frozen_and_rejects_unsafe() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let caches = tmp.path().join(".cache");
+        let uv_dir = caches.join("uv");
+        let unmanaged = caches.join("mystery-dir");
+        std::fs::create_dir_all(&uv_dir).unwrap();
+        std::fs::create_dir_all(&unmanaged).unwrap();
+        std::fs::write(uv_dir.join("pkg.bin"), vec![b'u'; 512]).unwrap();
+        std::fs::write(unmanaged.join("blob.bin"), vec![b'm'; 512]).unwrap();
+
+        let runner = Arc::new(RecordingExploreRunner::ok());
+        let mut deps = test_deps_in(&tmp);
+        deps.frozen = true;
+        deps.explore_runner = runner.clone();
+        let state = test_state_with_deps(deps);
+        let token = state.token.hex();
+
+        assert_eq!(
+            handle_api(
+                &post(
+                    "/api/explore/scan",
+                    br#"{"preset":"caches"}"#.to_vec(),
+                    8471,
+                    &token,
+                ),
+                &state,
+                0,
+            )
+            .status,
+            202
+        );
+        run_explore_scan(&state);
+
+        // Allowed in --frozen for both managed and unmanaged explored entries
+        let r1 = handle_api(
+            &post(
+                "/api/explore/reveal",
+                br#"{"path":"~/.cache/uv"}"#.to_vec(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(r1.status, 200);
+        let v1: serde_json::Value = serde_json::from_slice(&r1.body).unwrap();
+        assert_eq!(v1["revealed"], true);
+        assert_eq!(v1["path"], "~/.cache/uv");
+
+        let r2 = handle_api(
+            &post(
+                "/api/explore/reveal",
+                br#"{"path":"~/.cache/mystery-dir"}"#.to_vec(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(r2.status, 200);
+
+        let calls = runner.calls.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            vec![
+                (
+                    "open".to_string(),
+                    vec!["-R".to_string(), uv_dir.to_string_lossy().to_string()],
+                ),
+                (
+                    "open".to_string(),
+                    vec!["-R".to_string(), unmanaged.to_string_lossy().to_string()],
+                ),
+            ]
+        );
+
+        // Unsafe paths -> 400 unsafe_path
+        for bad_path in ["../etc", "/System", "/", "~"] {
+            let body = serde_json::json!({"path": bad_path});
+            let r = handle_api(
+                &post(
+                    "/api/explore/reveal",
+                    serde_json::to_vec(&body).unwrap(),
+                    8471,
+                    &token,
+                ),
+                &state,
+                0,
+            );
+            assert_eq!(r.status, 400);
+            let rv: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+            assert_eq!(rv["error"]["code"], "unsafe_path");
+        }
+
+        // Unexplored safe path -> 404 not_found
+        let nf = handle_api(
+            &post(
+                "/api/explore/reveal",
+                br#"{"path":"~/.cache/not-found"}"#.to_vec(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(nf.status, 404);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&nf.body).unwrap()["error"]["code"],
+            "not_found"
+        );
+
+        // Non-zero exit from explore_runner -> 500 internal (redacted)
+        let mut bad_deps = test_deps_in(&tmp);
+        bad_deps.explore_runner = Arc::new(RecordingExploreRunner::failing_exit(1));
+        let bad_state = test_state_with_deps(bad_deps);
+        let bad_token = bad_state.token.hex();
+        assert_eq!(
+            handle_api(
+                &post(
+                    "/api/explore/scan",
+                    br#"{"preset":"caches"}"#.to_vec(),
+                    8471,
+                    &bad_token,
+                ),
+                &bad_state,
+                0,
+            )
+            .status,
+            202
+        );
+        run_explore_scan(&bad_state);
+        let err_resp = handle_api(
+            &post(
+                "/api/explore/reveal",
+                br#"{"path":"~/.cache/mystery-dir"}"#.to_vec(),
+                8471,
+                &bad_token,
+            ),
+            &bad_state,
+            0,
+        );
+        assert_eq!(err_resp.status, 500);
     }
 }

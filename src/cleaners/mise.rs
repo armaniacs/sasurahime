@@ -784,6 +784,7 @@ mod tests {
             older_than_days: None,
             larger_than_mb: None,
             trash_mode,
+            ..Default::default()
         }
     }
 

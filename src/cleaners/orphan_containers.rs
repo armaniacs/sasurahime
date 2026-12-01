@@ -1,4 +1,4 @@
-use crate::cleaner::{CleanOptions, CleanResult, Cleaner, ScanResult, ScanStatus};
+use crate::cleaner::{CleanOptions, CleanResult, Cleaner, ScanResult, ScanStatus, SelectableItem};
 use crate::command::CommandRunner;
 use crate::format::{dir_size, format_bytes};
 use crate::installed_apps::{collect_installed_ids, default_app_roots};
@@ -457,12 +457,58 @@ impl Cleaner for OrphanContainersCleaner {
     /// Cleans with the run's options: `opts.trash_mode` is the resolved
     /// deletion mode, so `uses_trash` and the actual deletion can never
     /// disagree (the `CleanOptions` contract).
+    fn supports_item_selection(&self) -> bool {
+        true
+    }
+
+    fn selectable_items(&self) -> Result<Vec<SelectableItem>> {
+        if !self.any_root_exists() {
+            return Ok(vec![]);
+        }
+        Ok(self
+            .scan()
+            .candidates
+            .into_iter()
+            .map(|c| SelectableItem {
+                id: format!("{}/{}", c.kind.label(), c.name),
+                label: c.name,
+                detail: Some(c.kind.label().to_string()),
+                size_bytes: Some(c.size),
+                default_selected: false,
+                running: false,
+                warning: None,
+            })
+            .collect())
+    }
+
     fn clean(
         &self,
         dry_run: bool,
         reporter: &dyn ProgressReporter,
         opts: &CleanOptions,
     ) -> Result<CleanResult> {
+        if let Some(ref ids) = opts.selected_items {
+            if ids.is_empty() || !self.any_root_exists() {
+                return Ok(CleanResult::empty(self.name()));
+            }
+            let scan = self.scan();
+            let selected: Vec<OrphanCandidate> = scan
+                .candidates
+                .into_iter()
+                .filter(|c| {
+                    ids.iter()
+                        .any(|id| *id == format!("{}/{}", c.kind.label(), c.name))
+                })
+                .collect();
+            if selected.is_empty() {
+                return Ok(CleanResult::empty(self.name()));
+            }
+            if dry_run {
+                let bytes_freed = selected.iter().map(|c| c.size).sum();
+                return Ok(CleanResult::freed(self.name(), bytes_freed, false));
+            }
+            return self.delete_selected(&selected, reporter, opts.trash_mode);
+        }
         self.clean_with_mode(dry_run, reporter, opts.trash_mode)
     }
 
@@ -1119,6 +1165,7 @@ mod tests {
             older_than_days: None,
             larger_than_mb: None,
             trash_mode: crate::trash::TrashMode::Permanent,
+            ..Default::default()
         };
         // The mode clean_with_opts resolves for this pin.
         let mode = opts.trash_mode;
@@ -1151,6 +1198,7 @@ mod tests {
             older_than_days: None,
             larger_than_mb: None,
             trash_mode: crate::trash::TrashMode::Trash,
+            ..Default::default()
         };
         // The mode clean_with_opts resolves for this pin.
         let mode = opts.trash_mode;
@@ -1181,5 +1229,59 @@ mod tests {
             r.uses_trash, deletions_happened,
             "uses_trash must come from the deletion outcomes' seam truth"
         );
+    }
+
+    #[test]
+    fn selectable_items_and_selected_clean_respect_subset() {
+        let tmp = TempDir::new().unwrap();
+        let c1 = tmp.path().join("Library/Containers/com.orphan.one");
+        let c2 = tmp.path().join("Library/Group Containers/com.orphan.one");
+        fs::create_dir_all(&c1).unwrap();
+        fs::create_dir_all(&c2).unwrap();
+        fs::write(c1.join("a.bin"), vec![1u8; 1024]).unwrap();
+        fs::write(c2.join("b.bin"), vec![2u8; 2048]).unwrap();
+
+        let expected_c1 = crate::format::dir_size(&c1);
+        let cl = OrphanContainersCleaner::new(
+            tmp.path(),
+            Box::new(crate::test_helpers::MockRunner::new().with_success("chflags")),
+        )
+        .with_app_dirs(vec![]);
+        assert!(cl.supports_item_selection());
+
+        let items = cl.selectable_items().unwrap();
+        assert_eq!(items.len(), 2);
+        let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+        assert!(ids.contains(&"Containers/com.orphan.one"));
+        assert!(ids.contains(&"Group Containers/com.orphan.one"));
+
+        let opts = CleanOptions {
+            selected_items: Some(vec!["Containers/com.orphan.one".into()]),
+            trash_mode: crate::trash::TrashMode::Permanent,
+            ..Default::default()
+        };
+        let dry = cl
+            .clean(true, &crate::progress::DeepSuppressReporter, &opts)
+            .unwrap();
+        assert_eq!(dry.bytes_freed, expected_c1);
+        assert!(c1.exists() && c2.exists());
+
+        let res = cl
+            .clean(false, &crate::progress::DeepSuppressReporter, &opts)
+            .unwrap();
+        assert_eq!(res.bytes_freed, expected_c1);
+        assert!(!c1.exists());
+        assert!(c2.exists());
+
+        let empty_opts = CleanOptions {
+            selected_items: Some(vec![]),
+            trash_mode: crate::trash::TrashMode::Permanent,
+            ..Default::default()
+        };
+        let empty = cl
+            .clean(false, &crate::progress::DeepSuppressReporter, &empty_opts)
+            .unwrap();
+        assert_eq!(empty.bytes_freed, 0);
+        assert!(c2.exists());
     }
 }

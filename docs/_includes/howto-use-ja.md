@@ -147,7 +147,7 @@ Tip ブロックはサイズ降順で最大 **5 件** 表示します。64 MB �
 | `flutter`       | `dart pub cache clean`                                                |
 | `go`            | `go clean -cache`                                                    |
 | `gradle`        | Gradle の古いバージョンキャッシュ                                      |
-| `huggingface`   | Hugging Face モデルキャッシュ（`hub/`）CLI またはフォールバック          |
+| `huggingface`   | Hugging Face モデルキャッシュ（`hub/`）直接削除                         |
 | `ios-backup`    | iOS デバイスバックアップ（インタラクティブのみ — --yes では非実行）     |
 | `jetbrains`     | JetBrains IDE キャッシュ（古いバージョン）                              |
 | `library-caches` | `~/Library/Caches/` のアプリ別一覧。既知アプリのキャッシュのみ削除可能（対話的のみ） |

@@ -16,6 +16,7 @@
 //! snapshot only.
 
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 pub mod api;
@@ -36,6 +37,26 @@ const WEB_UNSUPPORTED_JOB_TARGETS: &[&str] = &["all", "caches", "trash"];
 pub fn is_web_job_supported_target(name: &str) -> bool {
     !WEB_UNSUPPORTED_JOB_TARGETS.contains(&name)
 }
+
+#[derive(Debug, Clone, Default)]
+pub struct WebCleanParams {
+    pub sub: Option<String>,
+    pub selected_items: Option<Vec<String>>,
+    pub approved_confirmations: Vec<String>,
+    pub apfs_thin: Option<(u64, u32)>,
+}
+
+#[allow(clippy::type_complexity)]
+pub type WebCleanWithOptionsFn = Arc<
+    dyn Fn(
+            &str,
+            &WebCleanParams,
+            bool,
+            &dyn crate::progress::ProgressReporter,
+        ) -> anyhow::Result<crate::cleaner::CleanResult>
+        + Send
+        + Sync,
+>;
 
 pub struct WebDeps {
     pub home: PathBuf,
@@ -58,12 +79,36 @@ pub struct WebDeps {
             + Send
             + Sync,
     >,
+    pub clean_with_options: Option<WebCleanWithOptionsFn>,
     pub target_list: Vec<(String, String)>,
+    /// Runs the pgrep calls behind `collect_hints`. Injected so Web tests
+    /// never spawn real processes.
+    pub hint_runner: Arc<dyn crate::command::CommandRunner + Send + Sync>,
+    /// Runs `open -R` behind `POST /api/explore/reveal`. Injected so Web
+    /// tests never spawn real Finder windows.
+    pub explore_runner: Arc<dyn crate::command::CommandRunner + Send + Sync>,
     pub config_path: PathBuf,
+}
+
+pub fn invoke_clean(
+    deps: &WebDeps,
+    target: &str,
+    params: &WebCleanParams,
+    dry_run: bool,
+    reporter: &dyn crate::progress::ProgressReporter,
+) -> anyhow::Result<crate::cleaner::CleanResult> {
+    if let Some(ref f) = deps.clean_with_options {
+        f(target, params, dry_run, reporter)
+    } else {
+        (deps.clean_by_name)(target, params.sub.as_deref(), dry_run, reporter)
+    }
 }
 
 pub struct ScanSnapshot {
     pub targets_json: String,
+    pub advisories_json: String,
+    pub notes_json: String,
+    pub hints_apps_json: String,
     pub total_reclaimable_bytes: u64,
     pub computed_at_secs: u64,
     pub stale: bool,
@@ -72,9 +117,14 @@ pub struct ScanSnapshot {
 pub struct AppState {
     pub deps: WebDeps,
     pub token: auth::SessionToken,
+    pub resume_secret: auth::ResumeSecret,
+    pub stop: Arc<AtomicBool>,
     pub exchange: Mutex<auth::ExchangeStore>,
     pub snapshot: Mutex<ScanSnapshot>,
     pub jobs: Mutex<jobs::JobRegistry>,
+    pub scan_progress: Mutex<jobs::ScanStreamState>,
+    pub explore: Mutex<jobs::ExploreStreamState>,
+    pub batches: Mutex<jobs::BatchRegistry>,
     pub config_lock: Mutex<()>,
 }
 
@@ -100,8 +150,14 @@ pub fn handle_request_at(
     }
     let is_exchange =
         matches!(req.method, http::HttpMethod::Post) && req.path == "/api/auth/exchange";
-    if !is_exchange && !is_public_asset(&req.method, &req.path) {
+    let is_resume = matches!(req.method, http::HttpMethod::Post) && req.path == "/api/auth/resume";
+    if !is_exchange && !is_resume && !is_public_asset(&req.method, &req.path) {
         if let Err(err) = auth::check_bearer(&req.headers, &state.token) {
+            return http::error_response(err, head_only);
+        }
+    }
+    if is_resume {
+        if let Err(err) = auth::check_resume(&req.headers, &state.resume_secret) {
             return http::error_response(err, head_only);
         }
     }
@@ -137,6 +193,7 @@ pub fn handle_request_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
 
     fn test_deps_in(dir: &tempfile::TempDir) -> WebDeps {
         WebDeps {
@@ -150,7 +207,10 @@ mod tests {
             target_count: 42,
             list_cleaners: Arc::new(Vec::new),
             clean_by_name: Arc::new(|_, _, _, _| anyhow::bail!("not implemented in test")),
+            clean_with_options: None,
             target_list: vec![("uv".to_string(), "Uv cache".to_string())],
+            hint_runner: Arc::new(crate::test_helpers::MockRunner::new()),
+            explore_runner: Arc::new(crate::test_helpers::MockRunner::new()),
             config_path: dir.path().join("config.toml"),
         }
     }
@@ -162,13 +222,21 @@ mod tests {
             exchange: Mutex::new(auth::ExchangeStore::new(token.clone())),
             snapshot: Mutex::new(ScanSnapshot {
                 targets_json: "[]".to_string(),
+                advisories_json: "[]".to_string(),
+                notes_json: "[]".to_string(),
+                hints_apps_json: "[]".to_string(),
                 total_reclaimable_bytes: 0,
                 computed_at_secs: 0,
                 stale: true,
             }),
             jobs: Mutex::new(jobs::JobRegistry::default()),
+            scan_progress: Mutex::new(jobs::ScanStreamState::default()),
+            explore: Mutex::new(jobs::ExploreStreamState::default()),
+            batches: Mutex::new(jobs::BatchRegistry::default()),
             config_lock: Mutex::new(()),
             token,
+            resume_secret: auth::generate_resume_secret(),
+            stop: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -332,6 +400,125 @@ mod tests {
         assert_eq!(resp.status, 401);
         let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
         assert_eq!(v["error"]["code"], "invalid_code");
+    }
+
+    #[test]
+    fn resume_skips_bearer_and_validates_origin_intent_and_cookie() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_state_in(&tmp);
+        let cookie_val = state.resume_secret.test_hex();
+
+        let mut ok_req = request(
+            &state,
+            http::HttpMethod::Post,
+            "/api/auth/resume",
+            8471,
+            false,
+        );
+        ok_req
+            .headers
+            .push(("Origin".to_string(), "http://127.0.0.1:8471".to_string()));
+        ok_req
+            .headers
+            .push(("X-Sasurahime-Intent".to_string(), "resume".to_string()));
+        ok_req.headers.push((
+            "Cookie".to_string(),
+            format!("{}={cookie_val}", auth::RESUME_COOKIE_NAME),
+        ));
+        let resp = handle_request_at(ok_req, &state, 0);
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["token"], state.token.test_hex());
+
+        // Missing Origin -> 403
+        let mut no_origin = request(
+            &state,
+            http::HttpMethod::Post,
+            "/api/auth/resume",
+            8471,
+            false,
+        );
+        no_origin
+            .headers
+            .push(("X-Sasurahime-Intent".to_string(), "resume".to_string()));
+        no_origin.headers.push((
+            "Cookie".to_string(),
+            format!("{}={cookie_val}", auth::RESUME_COOKIE_NAME),
+        ));
+        assert_eq!(handle_request_at(no_origin, &state, 0).status, 403);
+
+        // Missing intent -> 401
+        let mut no_intent = request(
+            &state,
+            http::HttpMethod::Post,
+            "/api/auth/resume",
+            8471,
+            false,
+        );
+        no_intent
+            .headers
+            .push(("Origin".to_string(), "http://127.0.0.1:8471".to_string()));
+        no_intent.headers.push((
+            "Cookie".to_string(),
+            format!("{}={cookie_val}", auth::RESUME_COOKIE_NAME),
+        ));
+        assert_eq!(handle_request_at(no_intent, &state, 0).status, 401);
+
+        // Resume secret cannot authenticate normal bearer routes
+        let mut as_bearer = request(&state, http::HttpMethod::Get, "/api/meta", 8471, false);
+        as_bearer
+            .headers
+            .push(("X-Sasurahime-Token".to_string(), cookie_val));
+        assert_eq!(handle_request_at(as_bearer, &state, 0).status, 401);
+    }
+
+    #[test]
+    fn shutdown_requires_bearer_and_origin_and_sets_stop_including_frozen() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = test_state_in(&tmp);
+        state.deps.frozen = true;
+
+        // Missing Origin -> 403
+        let no_origin = request(
+            &state,
+            http::HttpMethod::Post,
+            "/api/server/shutdown",
+            8471,
+            true,
+        );
+        assert_eq!(handle_request_at(no_origin, &state, 0).status, 403);
+        assert!(!state.stop.load(Ordering::SeqCst));
+
+        // Missing bearer -> 401
+        let mut no_bearer = request(
+            &state,
+            http::HttpMethod::Post,
+            "/api/server/shutdown",
+            8471,
+            false,
+        );
+        no_bearer
+            .headers
+            .push(("Origin".to_string(), "http://127.0.0.1:8471".to_string()));
+        assert_eq!(handle_request_at(no_bearer, &state, 0).status, 401);
+        assert!(!state.stop.load(Ordering::SeqCst));
+
+        // Valid -> 200 and sets stop even under --frozen
+        let mut ok_req = request(
+            &state,
+            http::HttpMethod::Post,
+            "/api/server/shutdown",
+            8471,
+            true,
+        );
+        ok_req
+            .headers
+            .push(("Origin".to_string(), "http://127.0.0.1:8471".to_string()));
+        let resp = handle_request_at(ok_req, &state, 0);
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["shutting_down"], true);
+        assert!(state.stop.load(Ordering::SeqCst));
     }
 
     #[test]

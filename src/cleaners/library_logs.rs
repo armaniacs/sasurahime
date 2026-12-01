@@ -1,4 +1,4 @@
-use crate::cleaner::{CleanResult, Cleaner, ScanResult, ScanStatus};
+use crate::cleaner::{CleanResult, Cleaner, ScanResult, ScanStatus, SelectableItem};
 use crate::command::CommandRunner;
 use crate::format::dir_size;
 use crate::progress::ProgressReporter;
@@ -121,6 +121,18 @@ impl LibraryLogsCleaner {
     }
 
     /// The one dry-run tag printer shared by `clean` and `clean_with_opts`.
+    fn reason_tags(reasons: &[DeleteReason]) -> Vec<String> {
+        reasons
+            .iter()
+            .map(|r| match r {
+                DeleteReason::Oversized { bytes } => {
+                    format!("large {}", crate::format::format_bytes(*bytes))
+                }
+                DeleteReason::Stale { days } => format!("stale {}d", days),
+            })
+            .collect()
+    }
+
     fn print_dry_run(&self, entries: &[LogEntry]) {
         println!(
             "[library-logs] dry-run: {} cleanable entries",
@@ -230,6 +242,30 @@ impl Cleaner for LibraryLogsCleaner {
     /// The global `older_than_days` combines with the cleaner's own recency
     /// heuristic (the stricter wins: the LARGER day count) and `opts.trash_mode`
     /// is the resolved deletion mode.
+    fn supports_item_selection(&self) -> bool {
+        true
+    }
+
+    fn selectable_items(&self) -> Result<Vec<SelectableItem>> {
+        Ok(self
+            .scan()
+            .into_iter()
+            .filter_map(|e| {
+                let file_name = e.path.file_name()?.to_str()?.to_string();
+                let detail = Self::reason_tags(&e.reasons).join(", ");
+                Some(SelectableItem {
+                    id: file_name.clone(),
+                    label: file_name,
+                    detail: Some(detail),
+                    size_bytes: Some(e.size),
+                    default_selected: true,
+                    running: false,
+                    warning: None,
+                })
+            })
+            .collect())
+    }
+
     fn clean(
         &self,
         dry_run: bool,
@@ -247,6 +283,29 @@ impl Cleaner for LibraryLogsCleaner {
             .map_or(self.keep_days, |days| self.keep_days.max(u64::from(days)));
 
         let entries = scan_logs(&dir, keep_days, self.size_threshold);
+
+        if let Some(ref ids) = opts.selected_items {
+            if ids.is_empty() {
+                return Ok(CleanResult::empty(self.name()));
+            }
+            let selected: Vec<LogEntry> = entries
+                .into_iter()
+                .filter(|e| {
+                    e.path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| ids.iter().any(|id| id == n))
+                })
+                .collect();
+            if selected.is_empty() {
+                return Ok(CleanResult::empty(self.name()));
+            }
+            if dry_run {
+                let bytes_freed = selected.iter().map(|e| e.size).sum();
+                return Ok(CleanResult::freed(self.name(), bytes_freed, false));
+            }
+            return self.delete_entries(&selected, reporter, opts.trash_mode, true);
+        }
         if entries.is_empty() {
             println!("[library-logs] nothing to clean");
             return Ok(CleanResult::empty(self.name()));
@@ -631,5 +690,57 @@ mod tests {
             "freed must be the delete-time measurement, not the scan-time size"
         );
         assert!(r.skipped.is_empty());
+    }
+
+    #[test]
+    fn selectable_items_and_selected_clean_respect_subset() {
+        let tmp = TempDir::new().unwrap();
+        let logs = logs_dir(&tmp);
+        let a = logs.join("old-a.log");
+        let b = logs.join("old-b.log");
+        fs::write(&a, vec![1u8; 1024]).unwrap();
+        fs::write(&b, vec![2u8; 2048]).unwrap();
+        let past = SystemTime::now() - Duration::from_secs(200 * 86400);
+        set_mtime(&a, past);
+        set_mtime(&b, past);
+
+        let expected_a = crate::format::dir_size(&a);
+        let cl = LibraryLogsCleaner::new(
+            tmp.path(),
+            Box::new(crate::test_helpers::MockRunner::new().with_success("chflags")),
+        );
+        assert!(cl.supports_item_selection());
+        let items = cl.selectable_items().unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|i| i.default_selected));
+
+        let opts = crate::cleaner::CleanOptions {
+            selected_items: Some(vec!["old-a.log".into()]),
+            trash_mode: crate::trash::TrashMode::Permanent,
+            ..Default::default()
+        };
+        let dry = cl
+            .clean(true, &crate::progress::DeepSuppressReporter, &opts)
+            .unwrap();
+        assert_eq!(dry.bytes_freed, expected_a);
+        assert!(a.exists() && b.exists());
+
+        let res = cl
+            .clean(false, &crate::progress::DeepSuppressReporter, &opts)
+            .unwrap();
+        assert_eq!(res.bytes_freed, expected_a);
+        assert!(!a.exists());
+        assert!(b.exists());
+
+        let empty_opts = crate::cleaner::CleanOptions {
+            selected_items: Some(vec![]),
+            trash_mode: crate::trash::TrashMode::Permanent,
+            ..Default::default()
+        };
+        let empty = cl
+            .clean(false, &crate::progress::DeepSuppressReporter, &empty_opts)
+            .unwrap();
+        assert_eq!(empty.bytes_freed, 0);
+        assert!(b.exists());
     }
 }

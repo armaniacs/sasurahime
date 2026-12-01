@@ -1,5 +1,6 @@
 use crate::cleaner::{
-    CleanOptions, CleanResult, Cleaner, OwnedPaths, Risk, ScanResult, ScanStatus,
+    CleanOptions, CleanResult, Cleaner, ConfirmationRequirement, OwnedPaths, Risk, ScanResult,
+    ScanStatus, SelectableItem, SkipCause, SkippedEntry,
 };
 use crate::command::CommandRunner;
 use crate::format::format_bytes;
@@ -402,6 +403,67 @@ impl Cleaner for KnownAppHintsCleaner {
             .collect()
     }
 
+    fn supports_item_selection(&self) -> bool {
+        true
+    }
+
+    fn selectable_items(&self) -> anyhow::Result<Vec<SelectableItem>> {
+        Ok(self
+            .collect()
+            .into_iter()
+            .map(|h| SelectableItem {
+                id: h.entry.display_name.to_string(),
+                label: h.entry.display_name.to_string(),
+                detail: Some(hint_paths_display(&self.home, h.entry)),
+                size_bytes: Some(h.size_bytes),
+                default_selected: false,
+                running: h.running,
+                warning: if h.running {
+                    Some(format!(
+                        "{} は実行中です（削除前に終了・完了後に再起動します）",
+                        h.entry.display_name
+                    ))
+                } else {
+                    None
+                },
+            })
+            .collect())
+    }
+
+    fn web_confirmations(
+        &self,
+        selected_items: Option<&[String]>,
+        sub: Option<&str>,
+    ) -> Vec<ConfirmationRequirement> {
+        let hints: Vec<ProcessHint> = if let Some(items) = selected_items {
+            items
+                .iter()
+                .filter_map(|name| self.static_sub_hint(name))
+                .collect()
+        } else if let Some(sub_name) = sub {
+            self.static_sub_hint(sub_name).into_iter().collect()
+        } else if let Some(ref subs) = self.subs {
+            subs.iter()
+                .filter_map(|name| self.static_sub_hint(name))
+                .collect()
+        } else {
+            self.collect()
+        };
+        hints
+            .into_iter()
+            .filter(|h| h.running && h.entry.quit_app.is_some())
+            .map(|h| ConfirmationRequirement {
+                id: format!("hints_quit:{}", h.entry.display_name),
+                target: "hints".to_string(),
+                title: format!("{} の終了確認", h.entry.display_name),
+                message: format!(
+                    "{} が起動中です。キャッシュを削除するため一時終了し、完了後に再起動します。",
+                    h.entry.display_name
+                ),
+            })
+            .collect()
+    }
+
     fn clean(
         &self,
         dry_run: bool,
@@ -413,19 +475,23 @@ impl Cleaner for KnownAppHintsCleaner {
         // resolve statically ([Self::static_sub_hint]) and the clean never
         // re-derives `collect_hints`. The bare `clean hints` (subs = None)
         // keeps the current contract: every hint above its threshold, top 5.
-        let selected: Vec<ProcessHint> = match &self.subs {
-            Some(subs) => subs
+        let selected: Vec<ProcessHint> = match (&self.subs, &opts.selected_items) {
+            (Some(subs), _) => subs
                 .iter()
                 .filter_map(|name| self.static_sub_hint(name))
                 .collect(),
-            None => self.collect(),
+            (None, Some(items)) => items
+                .iter()
+                .filter_map(|name| self.static_sub_hint(name))
+                .collect(),
+            (None, None) => self.collect(),
         };
 
         let mut summary = CleanResult::empty(self.name());
 
         // The top safety contract inside the cleaner too: a dry run never
         // reaches the quit/delete/relaunch seam — it lists what would be
-        // cleaned and returns a zero result.
+        // cleaned and returns a zero result (or summed selected bytes for Web).
         if dry_run {
             for hint in &selected {
                 let size_str = format_bytes(hint.size_bytes);
@@ -442,10 +508,26 @@ impl Cleaner for KnownAppHintsCleaner {
                     );
                 }
             }
+            if opts.selected_items.is_some() {
+                summary.bytes_freed = selected.iter().map(|h| h.size_bytes).sum();
+            }
             return Ok(summary);
         }
 
         for hint in &selected {
+            if opts.selected_items.is_some() && hint.running && hint.entry.quit_app.is_some() {
+                let req_id = format!("hints_quit:{}", hint.entry.display_name);
+                if !opts.approved_confirmations.iter().any(|c| c == &req_id) {
+                    summary.skipped.push(SkippedEntry {
+                        path: base_path(&self.home, hint.entry.base_dir),
+                        reason: SkipCause::Reason(format!(
+                            "{} is running: confirmation required",
+                            hint.entry.display_name
+                        )),
+                    });
+                    continue;
+                }
+            }
             match auto_clean_hint(
                 hint,
                 &self.home,
@@ -763,5 +845,167 @@ mod tests {
                 e.display_name
             );
         }
+    }
+
+    struct HintFlowRunner {
+        running_process: &'static str,
+        quit_count: std::sync::atomic::AtomicUsize,
+        calls: std::sync::Mutex<Vec<(String, Vec<String>)>>,
+    }
+
+    impl HintFlowRunner {
+        fn new(running_process: &'static str) -> Self {
+            Self {
+                running_process,
+                quit_count: std::sync::atomic::AtomicUsize::new(0),
+                calls: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl CommandRunner for HintFlowRunner {
+        fn run(&self, program: &str, args: &[&str]) -> anyhow::Result<std::process::Output> {
+            use std::os::unix::process::ExitStatusExt;
+            self.calls.lock().unwrap().push((
+                program.to_string(),
+                args.iter().map(|s| s.to_string()).collect(),
+            ));
+            let ok = match program {
+                "pgrep" => {
+                    let target = args.last().copied().unwrap_or("");
+                    target == self.running_process
+                        && self.quit_count.load(std::sync::atomic::Ordering::SeqCst) == 0
+                }
+                "osascript" => {
+                    self.quit_count
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    true
+                }
+                "open" | "chflags" => true,
+                _ => false,
+            };
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(if ok { 0 } else { 256 }),
+                stdout: vec![],
+                stderr: vec![],
+            })
+        }
+        fn exists(&self, program: &str) -> bool {
+            matches!(program, "pgrep" | "osascript" | "open" | "chflags")
+        }
+    }
+
+    #[test]
+    fn selectable_items_and_web_confirmations_reflect_running_hints() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lm_dir = tmp.path().join("Library/Logs/LM Studio");
+        let diag_dir = tmp.path().join("Library/Logs/DiagnosticReports");
+        std::fs::create_dir_all(&lm_dir).unwrap();
+        std::fs::create_dir_all(&diag_dir).unwrap();
+        std::fs::write(lm_dir.join("log.bin"), vec![0u8; 1_100_000]).unwrap();
+        std::fs::write(diag_dir.join("crash.ips"), vec![0u8; 1_100_000]).unwrap();
+
+        let cleaner =
+            KnownAppHintsCleaner::new(tmp.path(), Box::new(HintFlowRunner::new("LM Studio")));
+        assert!(cleaner.supports_item_selection());
+        let items = cleaner.selectable_items().unwrap();
+        let lm_item = items.iter().find(|i| i.id == "LM Studio logs").unwrap();
+        assert!(lm_item.running);
+        assert!(lm_item.warning.is_some());
+        assert!(!lm_item.default_selected);
+        let diag_item = items.iter().find(|i| i.id == "Diagnostic Reports").unwrap();
+        assert!(!diag_item.running);
+        assert!(diag_item.warning.is_none());
+
+        let lm_sel = [String::from("LM Studio logs")];
+        let diag_sel = [String::from("Diagnostic Reports")];
+        let reqs = cleaner.web_confirmations(Some(&lm_sel), None);
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].id, "hints_quit:LM Studio logs");
+        assert!(cleaner.web_confirmations(Some(&diag_sel), None).is_empty());
+        assert_eq!(
+            cleaner
+                .web_confirmations(None, Some("LM Studio logs"))
+                .len(),
+            1
+        );
+        assert_eq!(cleaner.web_confirmations(None, None).len(), 1);
+    }
+
+    #[test]
+    fn selected_items_clean_dry_run_skip_unapproved_and_delete_approved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lm_dir = tmp.path().join("Library/Logs/LM Studio");
+        let diag_dir = tmp.path().join("Library/Logs/DiagnosticReports");
+        std::fs::create_dir_all(&lm_dir).unwrap();
+        std::fs::create_dir_all(&diag_dir).unwrap();
+        std::fs::write(lm_dir.join("log.bin"), vec![0u8; 1024]).unwrap();
+        std::fs::write(diag_dir.join("crash.ips"), vec![0u8; 512]).unwrap();
+        let expected_lm = crate::format::dir_size(&lm_dir);
+
+        let cleaner =
+            KnownAppHintsCleaner::new(tmp.path(), Box::new(HintFlowRunner::new("LM Studio")))
+                .with_test_poll_interval(std::time::Duration::from_millis(1));
+
+        let dry = cleaner
+            .clean(
+                true,
+                &crate::progress::DeepSuppressReporter,
+                &CleanOptions {
+                    selected_items: Some(vec!["LM Studio logs".to_string()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(dry.bytes_freed, expected_lm);
+        assert!(lm_dir.exists());
+
+        let empty = cleaner
+            .clean(
+                false,
+                &crate::progress::DeepSuppressReporter,
+                &CleanOptions {
+                    trash_mode: crate::trash::TrashMode::Permanent,
+                    selected_items: Some(vec![]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(empty.bytes_freed, 0);
+
+        let skipped = cleaner
+            .clean(
+                false,
+                &crate::progress::DeepSuppressReporter,
+                &CleanOptions {
+                    trash_mode: crate::trash::TrashMode::Permanent,
+                    selected_items: Some(vec!["LM Studio logs".to_string()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(skipped.bytes_freed, 0);
+        assert_eq!(skipped.skipped.len(), 1);
+        assert!(skipped.skipped[0]
+            .reason
+            .to_string()
+            .contains("confirmation required"));
+        assert!(lm_dir.exists());
+
+        let approved = cleaner
+            .clean(
+                false,
+                &crate::progress::DeepSuppressReporter,
+                &CleanOptions {
+                    trash_mode: crate::trash::TrashMode::Permanent,
+                    selected_items: Some(vec!["LM Studio logs".to_string()]),
+                    approved_confirmations: vec!["hints_quit:LM Studio logs".to_string()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(approved.bytes_freed, expected_lm);
+        assert!(!lm_dir.exists());
+        assert!(diag_dir.exists());
     }
 }

@@ -37,18 +37,24 @@ fn setup_home() -> tempfile::TempDir {
 }
 
 fn spawn(extra: &[&str], tmp: tempfile::TempDir) -> Server {
+    spawn_with_env(extra, tmp, &[])
+}
+
+fn spawn_with_env(extra: &[&str], tmp: tempfile::TempDir, envs: &[(&str, &str)]) -> Server {
     let bin = assert_cmd::cargo::cargo_bin("sasurahime");
-    let mut child = Command::new(bin)
-        .arg("web")
+    let mut cmd = Command::new(bin);
+    cmd.arg("web")
         .arg("--no-open")
         .arg("--port")
         .arg("0")
         .args(extra)
         .env("HOME", tmp.path())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("spawn server");
+        .stderr(std::process::Stdio::piped());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().expect("spawn server");
     let stderr = child.stderr.take().expect("stderr");
     let mut reader = BufReader::new(stderr);
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -1104,6 +1110,1071 @@ fn jobs_create_supported_target_still_works() {
     let v = json_body(&body);
     assert!(v["job_id"].as_u64().is_some());
     assert!(v["preview"]["freed_bytes"].as_u64().is_some());
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+fn post_with_headers(
+    port: u16,
+    path: &str,
+    with_origin: bool,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    let mut head =
+        format!("POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
+    if with_origin {
+        head.push_str(&format!("Origin: http://127.0.0.1:{port}\r\n"));
+    }
+    for (k, v) in extra_headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    head.push_str("\r\n");
+    let mut bytes = head.into_bytes();
+    bytes.extend_from_slice(body);
+    parse_response(&send_raw(port, &bytes))
+}
+
+#[test]
+fn exchange_sets_resume_cookie_and_resume_reissues_token() {
+    let mut server = start(&[]);
+    let payload = format!("{{\"code\":\"{}\"}}", server.code);
+    let (status, headers, body) =
+        post_json(server.port, "/api/auth/exchange", None, payload.as_bytes());
+    assert_eq!(status, 200, "exchange: {}", String::from_utf8_lossy(&body));
+    let original_token = json_body(&body)["token"]
+        .as_str()
+        .expect("token")
+        .to_string();
+    assert_eq!(original_token.len(), 64);
+
+    let set_cookie = header(&headers, "set-cookie").expect("Set-Cookie header");
+    assert!(
+        set_cookie.contains("sasurahime_resume="),
+        "Set-Cookie missing cookie name: {set_cookie}"
+    );
+    assert!(
+        set_cookie.contains("HttpOnly"),
+        "Set-Cookie missing HttpOnly: {set_cookie}"
+    );
+    assert!(
+        set_cookie.contains("SameSite=Strict"),
+        "Set-Cookie missing SameSite=Strict: {set_cookie}"
+    );
+    assert!(
+        set_cookie.contains("Path=/api/auth/resume"),
+        "Set-Cookie missing Path=/api/auth/resume: {set_cookie}"
+    );
+    assert!(
+        !set_cookie.contains("Secure"),
+        "Set-Cookie must not set Secure over HTTP: {set_cookie}"
+    );
+
+    let cookie_pair = set_cookie
+        .split(';')
+        .next()
+        .expect("cookie pair")
+        .trim()
+        .to_string();
+    let cookie_secret = cookie_pair
+        .strip_prefix("sasurahime_resume=")
+        .expect("cookie prefix");
+    assert_eq!(cookie_secret.len(), 64);
+    assert_ne!(cookie_secret, original_token);
+
+    let (status, _, body) = post_with_headers(
+        server.port,
+        "/api/auth/resume",
+        true,
+        &[("Cookie", &cookie_pair), ("X-Sasurahime-Intent", "resume")],
+        &[],
+    );
+    assert_eq!(status, 200, "resume: {}", String::from_utf8_lossy(&body));
+    let resumed_token = json_body(&body)["token"]
+        .as_str()
+        .expect("resumed token")
+        .to_string();
+    assert_eq!(resumed_token, original_token);
+
+    let (status, _, _) = get(server.port, "/api/meta", Some(&resumed_token));
+    assert_eq!(status, 200);
+
+    // Missing Origin -> 403
+    let (status, _, _) = post_with_headers(
+        server.port,
+        "/api/auth/resume",
+        false,
+        &[("Cookie", &cookie_pair), ("X-Sasurahime-Intent", "resume")],
+        &[],
+    );
+    assert_eq!(status, 403);
+
+    // Missing X-Sasurahime-Intent -> 401
+    let (status, _, _) = post_with_headers(
+        server.port,
+        "/api/auth/resume",
+        true,
+        &[("Cookie", &cookie_pair)],
+        &[],
+    );
+    assert_eq!(status, 401);
+
+    // Wrong cookie -> 401
+    let wrong_cookie = format!("sasurahime_resume={}", "0".repeat(64));
+    let (status, _, _) = post_with_headers(
+        server.port,
+        "/api/auth/resume",
+        true,
+        &[("Cookie", &wrong_cookie), ("X-Sasurahime-Intent", "resume")],
+        &[],
+    );
+    assert_eq!(status, 401);
+
+    // Missing cookie -> 401
+    let (status, _, _) = post_with_headers(
+        server.port,
+        "/api/auth/resume",
+        true,
+        &[("X-Sasurahime-Intent", "resume")],
+        &[],
+    );
+    assert_eq!(status, 401);
+
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn shutdown_endpoint_stops_server_cleanly_including_frozen() {
+    for extra in [&[][..], &["--frozen"][..]] {
+        let mut server = start(extra);
+        let token = exchange(&server);
+
+        let (status, _, _) = post_json(server.port, "/api/server/shutdown", None, &[]);
+        assert_eq!(status, 401);
+
+        let (status, _, _) = post_with_headers(
+            server.port,
+            "/api/server/shutdown",
+            false,
+            &[("X-Sasurahime-Token", &token)],
+            &[],
+        );
+        assert_eq!(status, 403);
+
+        let (status, _, body) = post_json(server.port, "/api/server/shutdown", Some(&token), &[]);
+        assert_eq!(status, 200, "shutdown: {}", String::from_utf8_lossy(&body));
+        assert_eq!(json_body(&body)["shutting_down"], true);
+
+        let exit_status = server
+            .child
+            .wait_timeout(Duration::from_secs(15))
+            .expect("wait_timeout")
+            .expect("server should exit after shutdown");
+        assert_eq!(exit_status.code(), Some(0));
+    }
+}
+
+#[test]
+fn scan_status_and_events_require_auth_and_stream_digest_to_done() {
+    let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
+    let mut server = start(&[]);
+    let token = exchange(&server);
+
+    // Unauthenticated requests -> 401
+    let (status, _, _) = get(server.port, "/api/views/scan/status", None);
+    assert_eq!(status, 401);
+    let (status, _, _) = get(server.port, "/api/views/scan/events", None);
+    assert_eq!(status, 401);
+
+    // Authenticated status -> 200 JSON
+    let (status, _, body) = get(server.port, "/api/views/scan/status", Some(&token));
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let status_json = json_body(&body);
+    assert!(status_json["scanning"].is_boolean());
+    assert!(status_json["stale"].is_boolean());
+
+    // Trigger refresh and stream /api/views/scan/events over TCP
+    let (status, _, _) = post_json(server.port, "/api/views/scan/refresh", Some(&token), &[]);
+    assert_eq!(status, 202);
+
+    let raw = format!(
+        "GET /api/views/scan/events HTTP/1.1\r\nHost: 127.0.0.1:{0}\r\nX-Sasurahime-Token: {token}\r\nConnection: close\r\n\r\n",
+        server.port
+    );
+    let mut stream =
+        TcpStream::connect(format!("127.0.0.1:{}", server.port)).expect("scan events connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(90)))
+        .expect("read timeout");
+    stream.write_all(raw.as_bytes()).expect("scan events req");
+    let mut out = Vec::new();
+    stream.read_to_end(&mut out).expect("scan events read");
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.contains("200 OK"), "expected 200 OK, got: {text}");
+    assert!(
+        text.to_ascii_lowercase().contains("text/event-stream"),
+        "expected text/event-stream, got: {text}"
+    );
+    assert!(
+        text.contains("event: digest"),
+        "expected digest frame: {text}"
+    );
+    assert!(text.contains("event: done"), "expected done frame: {text}");
+    assert!(
+        text.contains("\"phase\":\"scan\""),
+        "expected scan phase in digest: {text}"
+    );
+
+    let (status, _, body) = get(server.port, "/api/views/scan/status", Some(&token));
+    assert_eq!(status, 200);
+    let after = json_body(&body);
+    assert_eq!(after["scanning"], false);
+    assert_eq!(after["stale"], false);
+
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn jobs_preview_async_streams_digest_and_allows_confirm() {
+    let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
+    let tmp = setup_home();
+    seed_old_logs(tmp.path(), 500);
+    let mut server = spawn(&[], tmp);
+    let token = exchange(&server);
+
+    // Auth required
+    let (status, _, _) = post_json(
+        server.port,
+        "/api/jobs/preview",
+        None,
+        br#"{"target":"logs"}"#,
+    );
+    assert_eq!(status, 401);
+
+    // Start async preview
+    let (status, _, body) = post_json(
+        server.port,
+        "/api/jobs/preview",
+        Some(&token),
+        br#"{"target":"logs"}"#,
+    );
+    assert_eq!(status, 202, "{}", String::from_utf8_lossy(&body));
+    let v = json_body(&body);
+    let job_id = v["job_id"].as_u64().expect("job_id");
+    assert_eq!(v["state"], "previewing");
+
+    // Stream preview SSE to completion
+    let raw = format!(
+        "GET /api/jobs/{job_id}/events HTTP/1.1\r\nHost: 127.0.0.1:{0}\r\nX-Sasurahime-Token: {token}\r\nConnection: close\r\n\r\n",
+        server.port
+    );
+    let mut stream =
+        TcpStream::connect(format!("127.0.0.1:{}", server.port)).expect("preview events connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .expect("read timeout");
+    stream
+        .write_all(raw.as_bytes())
+        .expect("preview events req");
+    let mut out = Vec::new();
+    stream.read_to_end(&mut out).expect("preview events read");
+    let text = String::from_utf8_lossy(&out);
+    assert!(
+        text.contains("event: preview"),
+        "expected preview event: {text}"
+    );
+    assert!(text.contains("event: done"), "expected done event: {text}");
+
+    let (status, _, body) = get(server.port, &format!("/api/jobs/{job_id}"), Some(&token));
+    assert_eq!(status, 200);
+    let job_json = json_body(&body);
+    assert_eq!(job_json["job"]["state"], "preview");
+    assert!(job_json["job"]["freed_bytes"].as_u64().is_some());
+
+    // Confirm and run actual clean
+    let (status, _, _) = post_json(
+        server.port,
+        &format!("/api/jobs/{job_id}/confirm"),
+        Some(&token),
+        &[],
+    );
+    assert_eq!(status, 202);
+    poll_until(Duration::from_secs(60), Duration::from_millis(250), || {
+        let (status, _, body) = get(server.port, &format!("/api/jobs/{job_id}"), Some(&token));
+        status == 200 && json_body(&body)["job"]["state"] == "done"
+    });
+
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn batches_async_preview_streams_digest_and_returns_results() {
+    let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
+    let tmp = setup_home();
+    seed_old_logs(tmp.path(), 300);
+    let mut server = spawn(&[], tmp);
+    let token = exchange(&server);
+
+    let payload = br#"{"items":[{"target":"logs","sub":null},{"target":"uv","sub":null}]}"#;
+    let (status, _, body) = post_json(server.port, "/api/batches", Some(&token), payload);
+    assert_eq!(status, 202, "{}", String::from_utf8_lossy(&body));
+    let batch_id = json_body(&body)["batch_id"].as_u64().expect("batch_id");
+    assert_eq!(json_body(&body)["state"], "previewing");
+
+    let raw = format!(
+        "GET /api/batches/{batch_id}/events HTTP/1.1\r\nHost: 127.0.0.1:{0}\r\nX-Sasurahime-Token: {token}\r\nConnection: close\r\n\r\n",
+        server.port
+    );
+    let mut stream =
+        TcpStream::connect(format!("127.0.0.1:{}", server.port)).expect("batch events connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .expect("read timeout");
+    stream.write_all(raw.as_bytes()).expect("batch events req");
+    let mut out = Vec::new();
+    stream.read_to_end(&mut out).expect("batch events read");
+    let text = String::from_utf8_lossy(&out);
+    assert!(
+        text.contains("event: digest"),
+        "expected digest event: {text}"
+    );
+    assert!(text.contains("event: done"), "expected done event: {text}");
+
+    let (status, _, body) = get(
+        server.port,
+        &format!("/api/batches/{batch_id}"),
+        Some(&token),
+    );
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let batch = json_body(&body);
+    assert_eq!(batch["batch"]["state"], "ready");
+    let results = batch["batch"]["results"].as_array().expect("results array");
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["target"], "logs");
+    assert!(results[0]["job_id"].as_u64().is_some());
+    assert!(results[0]["preview"]["freed_bytes"].as_u64().is_some());
+    assert_eq!(results[1]["target"], "uv");
+
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn frozen_rejects_async_preview_and_batches() {
+    let mut server = start(&["--frozen"]);
+    let token = exchange(&server);
+
+    let (status, _, body) = post_json(
+        server.port,
+        "/api/jobs/preview",
+        Some(&token),
+        br#"{"target":"logs"}"#,
+    );
+    assert_eq!(status, 409);
+    assert_eq!(json_body(&body)["error"]["code"], "frozen_mode");
+
+    let (status, _, body) = post_json(
+        server.port,
+        "/api/batches",
+        Some(&token),
+        br#"{"items":[{"target":"logs"}]}"#,
+    );
+    assert_eq!(status, 409);
+    assert_eq!(json_body(&body)["error"]["code"], "frozen_mode");
+
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn jobs_events_stream_delivers_digest_during_execution() {
+    let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
+    let tmp = setup_home();
+    seed_old_logs(tmp.path(), 1500);
+    let mut server = spawn(&[], tmp);
+    let token = exchange(&server);
+
+    let (status, _, body) = post_json(
+        server.port,
+        "/api/jobs",
+        Some(&token),
+        br#"{"target":"logs","dry_run":true}"#,
+    );
+    assert_eq!(status, 202);
+    let job_id = json_body(&body)["job_id"].as_u64().expect("job_id");
+    let (status, _, _) = post_json(
+        server.port,
+        &format!("/api/jobs/{job_id}/confirm"),
+        Some(&token),
+        &[],
+    );
+    assert_eq!(status, 202);
+
+    let raw = format!(
+        "GET /api/jobs/{job_id}/events HTTP/1.1\r\nHost: 127.0.0.1:{0}\r\nX-Sasurahime-Token: {token}\r\nConnection: close\r\n\r\n",
+        server.port
+    );
+    let mut stream =
+        TcpStream::connect(format!("127.0.0.1:{}", server.port)).expect("events connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(90)))
+        .expect("read timeout");
+    stream.write_all(raw.as_bytes()).expect("events req");
+    let mut out = Vec::new();
+    stream.read_to_end(&mut out).expect("events read");
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.contains("event: started"), "started frame");
+    assert!(text.contains("event: digest"), "digest frame: {text}");
+    assert!(text.contains("event: done"), "done frame");
+    assert!(
+        !text.contains("/var/folders") && !text.contains("/tmp/"),
+        "must not leak full OS path in SSE digest: {text}"
+    );
+
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn e2e_interactive_item_selection_endpoint_allowlist_and_subset_clean() {
+    let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
+    let tmp = setup_home();
+    let caches = tmp.path().join("Library/Caches");
+    let ts_dir = caches.join("typescript");
+    let gopls_dir = caches.join("gopls");
+    std::fs::create_dir_all(&ts_dir).expect("ts dir");
+    std::fs::create_dir_all(&gopls_dir).expect("gopls dir");
+    let payload = vec![0u8; 65 * 1024 * 1024];
+    std::fs::write(ts_dir.join("cache.bin"), &payload).expect("ts cache");
+    std::fs::write(gopls_dir.join("cache.bin"), &payload).expect("gopls cache");
+
+    // 1) --frozen mode allows GET /api/targets/:name/items and rejects uv with 400 items_not_supported
+    let tmp_frozen = setup_home();
+    let f_caches = tmp_frozen.path().join("Library/Caches");
+    std::fs::create_dir_all(f_caches.join("typescript")).expect("frozen ts");
+    std::fs::write(f_caches.join("typescript/cache.bin"), &payload).expect("frozen ts file");
+    let mut frozen_server = spawn(&["--frozen"], tmp_frozen);
+    let frozen_token = exchange(&frozen_server);
+    let (st, _, body) = get(
+        frozen_server.port,
+        "/api/targets/library-caches/items",
+        Some(&frozen_token),
+    );
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+    let fv = json_body(&body);
+    assert_eq!(fv["supports_items"], true);
+    assert!(fv["items"]
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|i| i["id"] == "typescript")));
+    let (st_uv, _, uv_body) = get(
+        frozen_server.port,
+        "/api/targets/uv/items",
+        Some(&frozen_token),
+    );
+    assert_eq!(st_uv, 400);
+    assert_eq!(json_body(&uv_body)["error"]["code"], "items_not_supported");
+    let _ = frozen_server.child.kill();
+    let _ = frozen_server.child.wait();
+
+    // 2) Normal mode: list items, reject traversal item, clean only selected subset
+    let mut server = spawn(&[], tmp);
+    let token = exchange(&server);
+
+    let (st, _, body) = get(
+        server.port,
+        "/api/targets/library-caches/items",
+        Some(&token),
+    );
+    assert_eq!(st, 200);
+    let items_json = json_body(&body);
+    let items = items_json["items"].as_array().expect("items array");
+    assert!(items.iter().any(|i| i["id"] == "typescript"));
+    assert!(items.iter().any(|i| i["id"] == "gopls"));
+
+    let (bad_st, _, bad_body) = post_json(
+        server.port,
+        "/api/jobs",
+        Some(&token),
+        br#"{"target":"library-caches","items":["../etc"],"dry_run":true}"#,
+    );
+    assert_eq!(bad_st, 400);
+    assert_eq!(json_body(&bad_body)["error"]["code"], "invalid_item");
+
+    let (create_st, _, create_body) = post_json(
+        server.port,
+        "/api/jobs",
+        Some(&token),
+        br#"{"target":"library-caches","items":["typescript"],"dry_run":true}"#,
+    );
+    assert_eq!(create_st, 202, "{}", String::from_utf8_lossy(&create_body));
+    let created = json_body(&create_body);
+    let job_id = created["job_id"].as_u64().expect("job_id");
+    assert!(
+        created["preview"]["freed_bytes"].as_u64().unwrap_or(0) > 0,
+        "expected preview freed_bytes > 0: {created}"
+    );
+
+    let (confirm_st, _, confirm_body) = post_json(
+        server.port,
+        &format!("/api/jobs/{job_id}/confirm"),
+        Some(&token),
+        &[],
+    );
+    assert_eq!(
+        confirm_st,
+        202,
+        "{}",
+        String::from_utf8_lossy(&confirm_body)
+    );
+    poll_until(Duration::from_secs(60), Duration::from_millis(200), || {
+        let (s, _, b) = get(server.port, &format!("/api/jobs/{job_id}"), Some(&token));
+        s == 200 && json_body(&b)["job"]["state"] == "done"
+    });
+
+    assert!(
+        !ts_dir.exists(),
+        "selected typescript cache must be deleted"
+    );
+    assert!(
+        gopls_dir.exists(),
+        "unselected gopls cache must be preserved"
+    );
+
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn e2e_apfs_thin_urgency4_confirmation_gate_and_sudo_commands() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = setup_home();
+    let stub_bin = tmp.path().join("stub-bin");
+    std::fs::create_dir_all(&stub_bin).expect("stub bin");
+    let tmutil_path = stub_bin.join("tmutil");
+    std::fs::write(
+        &tmutil_path,
+        r#"#!/bin/sh
+case "$1" in
+  listlocalsnapshots)
+    echo "Snapshots for disk /:"
+    echo "com.apple.TimeMachine.2026-05-10-120000.local"
+    exit 0
+    ;;
+  thinlocalsnapshots)
+    exit 0
+    ;;
+  deletelocalsnapshots)
+    echo "must be root" >&2
+    exit 1
+    ;;
+esac
+exit 0
+"#,
+    )
+    .expect("write stub tmutil");
+    std::fs::set_permissions(&tmutil_path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod tmutil");
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let custom_path = format!("{}:{orig_path}", stub_bin.display());
+    let mut server = spawn_with_env(&[], tmp, &[("PATH", &custom_path)]);
+    let token = exchange(&server);
+
+    // Part A: Urgency 4 confirmation gate
+    let (st, _, body) = post_json(
+        server.port,
+        "/api/jobs",
+        Some(&token),
+        br#"{"target":"apfs-snapshot","dry_run":true,"thin":{"size":"1GB","urgency":4}}"#,
+    );
+    assert_eq!(st, 202, "{}", String::from_utf8_lossy(&body));
+    let v = json_body(&body);
+    let job_id = v["job_id"].as_u64().expect("job_id");
+    assert_eq!(
+        v["preview"]["confirmations_required"][0]["id"],
+        "apfs_snapshot_urgency_4"
+    );
+
+    let (deny_st, _, deny_body) = post_json(
+        server.port,
+        &format!("/api/jobs/{job_id}/confirm"),
+        Some(&token),
+        &[],
+    );
+    assert_eq!(deny_st, 400);
+    assert_eq!(
+        json_body(&deny_body)["error"]["code"],
+        "confirmation_required"
+    );
+
+    let (get_st, _, get_body) = get(server.port, &format!("/api/jobs/{job_id}"), Some(&token));
+    assert_eq!(get_st, 200);
+    assert_eq!(json_body(&get_body)["job"]["state"], "preview");
+
+    let (ok_st, _, ok_body) = post_json(
+        server.port,
+        &format!("/api/jobs/{job_id}/confirm"),
+        Some(&token),
+        br#"{"confirmed_warnings":["apfs_snapshot_urgency_4"]}"#,
+    );
+    assert_eq!(ok_st, 202, "{}", String::from_utf8_lossy(&ok_body));
+    poll_until(Duration::from_secs(30), Duration::from_millis(150), || {
+        let (s, _, b) = get(server.port, &format!("/api/jobs/{job_id}"), Some(&token));
+        s == 200 && json_body(&b)["job"]["state"] == "done"
+    });
+
+    // Part B: Selected snapshot delete failure exposes validated sudo_commands
+    let (snap_st, _, snap_body) = post_json(
+        server.port,
+        "/api/jobs",
+        Some(&token),
+        br#"{"target":"apfs-snapshot","items":["com.apple.TimeMachine.2026-05-10-120000.local"],"dry_run":true}"#,
+    );
+    assert_eq!(snap_st, 202, "{}", String::from_utf8_lossy(&snap_body));
+    let snap_id = json_body(&snap_body)["job_id"]
+        .as_u64()
+        .expect("snap job_id");
+    let (c_st, _, _) = post_json(
+        server.port,
+        &format!("/api/jobs/{snap_id}/confirm"),
+        Some(&token),
+        &[],
+    );
+    assert_eq!(c_st, 202);
+    poll_until(Duration::from_secs(30), Duration::from_millis(150), || {
+        let (s, _, b) = get(server.port, &format!("/api/jobs/{snap_id}"), Some(&token));
+        s == 200 && json_body(&b)["job"]["state"] == "done"
+    });
+    let (g_st, _, g_body) = get(server.port, &format!("/api/jobs/{snap_id}"), Some(&token));
+    assert_eq!(g_st, 200);
+    let gv = json_body(&g_body);
+    assert_eq!(
+        gv["job"]["sudo_commands"][0],
+        "sudo tmutil deletelocalsnapshots 2026-05-10-120000"
+    );
+    assert_eq!(gv["job"]["skipped_details"][0]["path"], "2026-05-10-120000");
+
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn e2e_permission_denied_skip_reports_sanitized_skipped_details() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    struct RestorePerms(PathBuf);
+    impl Drop for RestorePerms {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    let tmp = setup_home();
+    let locked_dir = tmp.path().join("Library/Logs/locked-app");
+    std::fs::create_dir_all(&locked_dir).expect("locked dir");
+    let child_log = locked_dir.join("nested.log");
+    std::fs::write(&child_log, vec![b'x'; 2048]).expect("child log");
+    let old = SystemTime::now() - Duration::from_secs(120 * 86_400);
+    std::fs::File::options()
+        .write(true)
+        .open(&child_log)
+        .expect("open child")
+        .set_modified(old)
+        .expect("age child");
+    std::fs::File::open(&locked_dir)
+        .expect("open locked dir")
+        .set_modified(old)
+        .expect("age locked dir");
+    std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o500))
+        .expect("chmod 0500");
+    let _restore = RestorePerms(locked_dir.clone());
+
+    let mut server = spawn(&[], tmp);
+    let token = exchange(&server);
+
+    let (items_st, _, items_body) =
+        get(server.port, "/api/targets/library-logs/items", Some(&token));
+    assert_eq!(items_st, 200);
+    assert!(json_body(&items_body)["items"]
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|i| i["id"] == "locked-app")));
+
+    let (create_st, _, create_body) = post_json(
+        server.port,
+        "/api/jobs",
+        Some(&token),
+        br#"{"target":"library-logs","items":["locked-app"],"dry_run":true}"#,
+    );
+    assert_eq!(create_st, 202, "{}", String::from_utf8_lossy(&create_body));
+    let job_id = json_body(&create_body)["job_id"].as_u64().expect("job_id");
+
+    let (conf_st, _, _) = post_json(
+        server.port,
+        &format!("/api/jobs/{job_id}/confirm"),
+        Some(&token),
+        &[],
+    );
+    assert_eq!(conf_st, 202);
+    poll_until(Duration::from_secs(30), Duration::from_millis(150), || {
+        let (s, _, b) = get(server.port, &format!("/api/jobs/{job_id}"), Some(&token));
+        s == 200 && json_body(&b)["job"]["state"] == "done"
+    });
+
+    let (get_st, _, get_body) = get(server.port, &format!("/api/jobs/{job_id}"), Some(&token));
+    assert_eq!(get_st, 200);
+    let body_str = String::from_utf8_lossy(&get_body);
+    assert!(
+        !body_str.contains("/var/folders") && !body_str.contains("/tmp/"),
+        "must not leak raw OS temp paths: {body_str}"
+    );
+    let jv = json_body(&get_body);
+    let skipped = jv["job"]["skipped_details"]
+        .as_array()
+        .expect("skipped_details array");
+    assert_eq!(skipped.len(), 1, "{jv}");
+    assert_eq!(skipped[0]["path"], "~/Library/Logs/locked-app");
+    assert_eq!(skipped[0]["category"], "permission_denied");
+    assert!(!skipped[0]["reason"].as_str().unwrap_or("").is_empty());
+
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn e2e_explore_scan_sse_results_preview_clean_reveal_and_history_isolation() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
+    let tmp = setup_home();
+    let caches = tmp.path().join(".cache");
+    let uv_dir = caches.join("uv");
+    let huge_unmanaged = caches.join("huge-unmanaged");
+    let small_unmanaged = caches.join("small-unmanaged");
+    std::fs::create_dir_all(&uv_dir).expect("uv dir");
+    std::fs::create_dir_all(&huge_unmanaged).expect("huge unmanaged dir");
+    std::fs::create_dir_all(&small_unmanaged).expect("small unmanaged dir");
+    std::fs::write(uv_dir.join("pkg.bin"), vec![b'u'; 2048]).expect("uv file");
+    std::fs::write(huge_unmanaged.join("huge.bin"), vec![b'h'; 16384]).expect("huge file");
+    std::fs::write(small_unmanaged.join("small.bin"), vec![b's'; 4096]).expect("small file");
+
+    let stub_bin = tmp.path().join("stub-bin");
+    std::fs::create_dir_all(&stub_bin).expect("stub bin");
+    let open_log = tmp.path().join("open_calls.log");
+    let open_path = stub_bin.join("open");
+    std::fs::write(
+        &open_path,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+            open_log.display()
+        ),
+    )
+    .expect("write stub open");
+    std::fs::set_permissions(&open_path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod open");
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let custom_path = format!("{}:{orig_path}", stub_bin.display());
+
+    let mut server = spawn_with_env(&[], tmp, &[("PATH", &custom_path)]);
+    let token = exchange(&server);
+
+    // Unauthenticated explore endpoints must return 401
+    assert_eq!(get(server.port, "/api/explore/results", None).0, 401);
+    assert_eq!(get(server.port, "/api/explore/events", None).0, 401);
+    assert_eq!(
+        post_json(server.port, "/api/explore/scan", None, b"{}").0,
+        401
+    );
+    assert_eq!(
+        post_json(
+            server.port,
+            "/api/explore/clean",
+            None,
+            br#"{"paths":["~/.cache/huge-unmanaged"],"dry_run":true}"#
+        )
+        .0,
+        401
+    );
+    assert_eq!(
+        post_json(
+            server.port,
+            "/api/explore/reveal",
+            None,
+            br#"{"path":"~/.cache/huge-unmanaged"}"#
+        )
+        .0,
+        401
+    );
+
+    // Start explore scan
+    let (scan_st, _, scan_body) = post_json(
+        server.port,
+        "/api/explore/scan",
+        Some(&token),
+        br#"{"preset":"caches"}"#,
+    );
+    assert_eq!(scan_st, 202, "{}", String::from_utf8_lossy(&scan_body));
+    assert_eq!(json_body(&scan_body)["accepted"], true);
+    assert_eq!(json_body(&scan_body)["preset"], "caches");
+
+    // Stream /api/explore/events to done
+    let raw = format!(
+        "GET /api/explore/events HTTP/1.1\r\nHost: 127.0.0.1:{0}\r\nX-Sasurahime-Token: {token}\r\nConnection: close\r\n\r\n",
+        server.port
+    );
+    let mut stream =
+        TcpStream::connect(format!("127.0.0.1:{}", server.port)).expect("explore events connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .expect("read timeout");
+    stream
+        .write_all(raw.as_bytes())
+        .expect("explore events req");
+    let mut out = Vec::new();
+    stream.read_to_end(&mut out).expect("explore events read");
+    let sse_text = String::from_utf8_lossy(&out);
+    assert!(sse_text.contains("200 OK"), "{sse_text}");
+    assert!(
+        sse_text.to_ascii_lowercase().contains("text/event-stream"),
+        "{sse_text}"
+    );
+    assert!(sse_text.contains("event: digest"), "{sse_text}");
+    assert!(sse_text.contains(r#""phase":"explore""#), "{sse_text}");
+    assert!(sse_text.contains("event: done"), "{sse_text}");
+    assert!(
+        !sse_text.contains("/var/folders") && !sse_text.contains("/tmp/"),
+        "explore SSE leaked raw temp path: {sse_text}"
+    );
+
+    // Fetch results: sorted size-desc, managed_target tagged, display_path sanitized
+    let (res_st, _, res_body) = get(server.port, "/api/explore/results", Some(&token));
+    assert_eq!(res_st, 200);
+    let res_text = String::from_utf8_lossy(&res_body);
+    assert!(
+        !res_text.contains("/var/folders") && !res_text.contains("/tmp/"),
+        "explore results leaked raw temp path: {res_text}"
+    );
+    let rv = json_body(&res_body);
+    assert_eq!(rv["active"], false);
+    assert_eq!(rv["preset"], "caches");
+    assert_eq!(rv["managed"][0]["display_path"], "~/.cache/uv");
+    assert_eq!(rv["managed"][0]["managed_target"], "uv");
+    let unmanaged = rv["unmanaged"].as_array().expect("unmanaged array");
+    assert_eq!(unmanaged.len(), 2);
+    assert_eq!(unmanaged[0]["display_path"], "~/.cache/huge-unmanaged");
+    assert_eq!(unmanaged[1]["display_path"], "~/.cache/small-unmanaged");
+    assert!(unmanaged[0]["managed_target"].is_null());
+    assert!(
+        unmanaged[0]["size_bytes"].as_u64().unwrap()
+            >= unmanaged[1]["size_bytes"].as_u64().unwrap()
+    );
+
+    // Reveal calls stubbed open -R without launching Finder
+    let (rev_st, _, rev_body) = post_json(
+        server.port,
+        "/api/explore/reveal",
+        Some(&token),
+        br#"{"path":"~/.cache/huge-unmanaged"}"#,
+    );
+    assert_eq!(rev_st, 200, "{}", String::from_utf8_lossy(&rev_body));
+    assert_eq!(json_body(&rev_body)["revealed"], true);
+    let logged = std::fs::read_to_string(&open_log).expect("open calls log");
+    assert!(logged.contains("-R "), "{logged}");
+    assert!(logged.contains("huge-unmanaged"), "{logged}");
+
+    // Dry-run preview does not delete
+    let (dry_st, _, dry_body) = post_json(
+        server.port,
+        "/api/explore/clean",
+        Some(&token),
+        br#"{"paths":["~/.cache/huge-unmanaged"],"dry_run":true}"#,
+    );
+    assert_eq!(dry_st, 200, "{}", String::from_utf8_lossy(&dry_body));
+    let dv = json_body(&dry_body);
+    assert_eq!(dv["dry_run"], true);
+    assert!(dv["total_bytes"].as_u64().unwrap() >= 16384);
+    assert!(huge_unmanaged.exists());
+
+    // Actual clean deletes unmanaged, preserves managed & unselected, updates results & history
+    let (clean_st, _, clean_body) = post_json(
+        server.port,
+        "/api/explore/clean",
+        Some(&token),
+        br#"{"paths":["~/.cache/huge-unmanaged"],"dry_run":false}"#,
+    );
+    assert_eq!(clean_st, 200, "{}", String::from_utf8_lossy(&clean_body));
+    let cv = json_body(&clean_body);
+    assert_eq!(cv["dry_run"], false);
+    assert!(cv["freed_bytes"].as_u64().unwrap() >= 16384);
+    assert_eq!(cv["uses_trash"], false);
+    assert_eq!(cv["skipped_count"], 0);
+    assert!(!huge_unmanaged.exists());
+    assert!(uv_dir.exists());
+    assert!(small_unmanaged.exists());
+
+    let (after_st, _, after_body) = get(server.port, "/api/explore/results", Some(&token));
+    assert_eq!(after_st, 200);
+    assert!(json_body(&after_body)["unmanaged"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|item| item["display_path"] != "~/.cache/huge-unmanaged"));
+
+    let (hist_st, _, hist_body) = get(server.port, "/api/views/history", Some(&token));
+    assert_eq!(hist_st, 200);
+    let hv = json_body(&hist_body);
+    let entries = hv["entries"].as_array().expect("history entries");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["cleaner"], "explore");
+    assert_eq!(entries[0]["freed_bytes"], cv["freed_bytes"]);
+    assert_eq!(entries[0]["moved_to_trash"], false);
+
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn e2e_explore_frozen_mode_allows_scan_results_reveal_and_rejects_clean() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
+    let tmp = setup_home();
+    let unmanaged = tmp.path().join(".cache/frozen-unmanaged");
+    std::fs::create_dir_all(&unmanaged).expect("unmanaged dir");
+    std::fs::write(unmanaged.join("blob.bin"), vec![b'f'; 4096]).expect("blob");
+
+    let stub_bin = tmp.path().join("stub-bin");
+    std::fs::create_dir_all(&stub_bin).expect("stub bin");
+    let open_path = stub_bin.join("open");
+    std::fs::write(&open_path, "#!/bin/sh\nexit 0\n").expect("write stub open");
+    std::fs::set_permissions(&open_path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod open");
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let custom_path = format!("{}:{orig_path}", stub_bin.display());
+
+    let mut server = spawn_with_env(&["--frozen"], tmp, &[("PATH", &custom_path)]);
+    let token = exchange(&server);
+
+    let (scan_st, _, _) = post_json(
+        server.port,
+        "/api/explore/scan",
+        Some(&token),
+        br#"{"preset":"caches"}"#,
+    );
+    assert_eq!(scan_st, 202);
+    poll_until(Duration::from_secs(30), Duration::from_millis(100), || {
+        let (s, _, b) = get(server.port, "/api/explore/results", Some(&token));
+        if s != 200 {
+            return false;
+        }
+        let v = json_body(&b);
+        v["active"] == false && v["computed_at_secs"].is_u64()
+    });
+
+    let (rev_st, _, rev_body) = post_json(
+        server.port,
+        "/api/explore/reveal",
+        Some(&token),
+        br#"{"path":"~/.cache/frozen-unmanaged"}"#,
+    );
+    assert_eq!(rev_st, 200, "{}", String::from_utf8_lossy(&rev_body));
+
+    let (clean_st, _, clean_body) = post_json(
+        server.port,
+        "/api/explore/clean",
+        Some(&token),
+        br#"{"paths":["~/.cache/frozen-unmanaged"],"dry_run":false}"#,
+    );
+    assert_eq!(clean_st, 409);
+    assert_eq!(json_body(&clean_body)["error"]["code"], "frozen_mode");
+    assert!(unmanaged.exists());
+
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn e2e_explore_clean_rejects_unsafe_unexplored_and_managed_paths() {
+    let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
+    let tmp = setup_home();
+    let caches = tmp.path().join(".cache");
+    let uv_dir = caches.join("uv");
+    let unmanaged = caches.join("safe-unmanaged");
+    let secret = tmp.path().join("Documents/keep");
+    std::fs::create_dir_all(&uv_dir).expect("uv dir");
+    std::fs::create_dir_all(&unmanaged).expect("unmanaged dir");
+    std::fs::create_dir_all(&secret).expect("secret dir");
+    std::fs::write(uv_dir.join("pkg.bin"), vec![b'u'; 1024]).expect("uv");
+    std::fs::write(unmanaged.join("a.bin"), vec![b'a'; 2048]).expect("unmanaged");
+    std::fs::write(secret.join("note.txt"), b"keep").expect("secret");
+    std::os::unix::fs::symlink(&secret, caches.join("evil-link")).expect("symlink");
+
+    let home_str = tmp.path().to_string_lossy().to_string();
+    let mut server = spawn(&[], tmp);
+    let token = exchange(&server);
+
+    let (scan_st, _, _) = post_json(
+        server.port,
+        "/api/explore/scan",
+        Some(&token),
+        br#"{"preset":"caches"}"#,
+    );
+    assert_eq!(scan_st, 202);
+    poll_until(Duration::from_secs(30), Duration::from_millis(100), || {
+        let (s, _, b) = get(server.port, "/api/explore/results", Some(&token));
+        if s != 200 {
+            return false;
+        }
+        let v = json_body(&b);
+        v["active"] == false && v["computed_at_secs"].is_u64()
+    });
+
+    for bad_path in [
+        "../etc".to_string(),
+        "/System".to_string(),
+        "/".to_string(),
+        "~".to_string(),
+        home_str,
+        "~/.cache/uv".to_string(),
+        "~/.cache/evil-link".to_string(),
+    ] {
+        let payload = serde_json::json!({"paths": [bad_path], "dry_run": false});
+        let (st, _, body) = post_json(
+            server.port,
+            "/api/explore/clean",
+            Some(&token),
+            &serde_json::to_vec(&payload).unwrap(),
+        );
+        assert_eq!(
+            st,
+            400,
+            "for {bad_path}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(
+            json_body(&body)["error"]["code"],
+            "unsafe_path",
+            "for {bad_path}"
+        );
+    }
+
+    let (nf_st, _, nf_body) = post_json(
+        server.port,
+        "/api/explore/clean",
+        Some(&token),
+        br#"{"paths":["~/.cache/not-explored"],"dry_run":false}"#,
+    );
+    assert_eq!(nf_st, 400);
+    assert_eq!(json_body(&nf_body)["error"]["code"], "not_found");
+
+    assert!(uv_dir.exists());
+    assert!(unmanaged.exists());
+    assert!(secret.join("note.txt").exists());
+
     let _ = server.child.kill();
     let _ = server.child.wait();
 }

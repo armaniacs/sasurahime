@@ -1,4 +1,4 @@
-use crate::cleaner::{CleanResult, Cleaner, ScanResult, ScanStatus};
+use crate::cleaner::{CleanResult, Cleaner, ScanResult, ScanStatus, SelectableItem};
 use crate::command::CommandRunner;
 use crate::progress::ProgressReporter;
 use anyhow::Result;
@@ -15,6 +15,24 @@ impl IosCleaner {
         Self {
             backup_dir: home.join("Library/Application Support/MobileSync/Backup"),
             runner,
+        }
+    }
+
+    fn scan_entries(&self) -> Vec<(PathBuf, u64)> {
+        if !self.backup_dir.exists() {
+            return vec![];
+        }
+        match fs::read_dir(&self.backup_dir) {
+            Ok(r) => r
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+                .map(|e| {
+                    let size = crate::format::dir_size(&e.path());
+                    (e.path(), size)
+                })
+                .filter(|(_, size)| *size > 0)
+                .collect(),
+            Err(_) => vec![],
         }
     }
 }
@@ -34,18 +52,34 @@ impl Cleaner for IosCleaner {
         false
     }
 
+    fn supports_item_selection(&self) -> bool {
+        true
+    }
+
+    fn selectable_items(&self) -> Result<Vec<SelectableItem>> {
+        Ok(self
+            .scan_entries()
+            .into_iter()
+            .filter_map(|(path, size)| {
+                let dir_name = path.file_name()?.to_str()?.to_string();
+                Some(SelectableItem {
+                    id: dir_name.clone(),
+                    label: dir_name,
+                    detail: Some("iOS デバイスバックアップ".into()),
+                    size_bytes: Some(size),
+                    default_selected: false,
+                    running: false,
+                    warning: Some("個人データを含み、削除後は復元できません".into()),
+                })
+            })
+            .collect())
+    }
+
     fn detect(&self) -> ScanResult {
         if !self.backup_dir.exists() {
             return ScanResult::new(self.name(), ScanStatus::NotFound);
         }
-        let total: u64 = match fs::read_dir(&self.backup_dir) {
-            Ok(entries) => entries
-                .filter_map(|e| e.ok())
-                .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-                .map(|e| crate::format::dir_size(&e.path()))
-                .sum(),
-            Err(_) => 0,
-        };
+        let total: u64 = self.scan_entries().iter().map(|(_, s)| *s).sum();
         let mut r = ScanResult::new(
             self.name(),
             if total > 0 {
@@ -70,18 +104,29 @@ impl Cleaner for IosCleaner {
             return Ok(CleanResult::empty(self.name()));
         }
 
-        let entries: Vec<(PathBuf, u64)> = match fs::read_dir(&self.backup_dir) {
-            Ok(r) => r
-                .filter_map(|e| e.ok())
-                .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-                .map(|e| {
-                    let size = crate::format::dir_size(&e.path());
-                    (e.path(), size)
+        let entries = self.scan_entries();
+
+        if let Some(ref ids) = opts.selected_items {
+            if ids.is_empty() {
+                return Ok(CleanResult::empty(self.name()));
+            }
+            let selected: Vec<(PathBuf, u64)> = entries
+                .into_iter()
+                .filter(|(path, _)| {
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| ids.iter().any(|id| id == n))
                 })
-                .filter(|(_, size)| *size > 0)
-                .collect(),
-            Err(_) => vec![],
-        };
+                .collect();
+            if selected.is_empty() {
+                return Ok(CleanResult::empty(self.name()));
+            }
+            if dry_run {
+                let bytes_freed = selected.iter().map(|(_, s)| *s).sum();
+                return Ok(CleanResult::freed(self.name(), bytes_freed, false));
+            }
+            return self.delete_selected(&selected, reporter, opts.trash_mode);
+        }
 
         if entries.is_empty() {
             println!("[ios-backup] nothing to clean");
@@ -381,5 +426,55 @@ mod tests {
             src.contains("multi_select"),
             "the interactive select must flow through the shared select path"
         );
+    }
+
+    #[test]
+    fn selectable_items_and_selected_clean_respect_subset() {
+        let tmp = TempDir::new().unwrap();
+        let backup_dir = make_backup_dir(&tmp);
+        let b1 = backup_dir.join("DEVICE-1");
+        let b2 = backup_dir.join("DEVICE-2");
+        fs::create_dir_all(&b1).unwrap();
+        fs::create_dir_all(&b2).unwrap();
+        fs::write(b1.join("Manifest.db"), vec![1u8; 1024]).unwrap();
+        fs::write(b2.join("Manifest.db"), vec![2u8; 2048]).unwrap();
+
+        let expected_b1 = crate::format::dir_size(&b1);
+        let cl = make_cleaner(&tmp);
+        assert!(cl.supports_item_selection());
+        let items = cl.selectable_items().unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items
+            .iter()
+            .all(|i| i.warning.is_some() && !i.default_selected));
+
+        let opts = crate::cleaner::CleanOptions {
+            selected_items: Some(vec!["DEVICE-1".into()]),
+            trash_mode: crate::trash::TrashMode::Permanent,
+            ..Default::default()
+        };
+        let dry = cl
+            .clean(true, &crate::progress::DeepSuppressReporter, &opts)
+            .unwrap();
+        assert_eq!(dry.bytes_freed, expected_b1);
+        assert!(b1.exists() && b2.exists());
+
+        let res = cl
+            .clean(false, &crate::progress::DeepSuppressReporter, &opts)
+            .unwrap();
+        assert_eq!(res.bytes_freed, expected_b1);
+        assert!(!b1.exists());
+        assert!(b2.exists());
+
+        let empty_opts = crate::cleaner::CleanOptions {
+            selected_items: Some(vec![]),
+            trash_mode: crate::trash::TrashMode::Permanent,
+            ..Default::default()
+        };
+        let empty = cl
+            .clean(false, &crate::progress::DeepSuppressReporter, &empty_opts)
+            .unwrap();
+        assert_eq!(empty.bytes_freed, 0);
+        assert!(b2.exists());
     }
 }

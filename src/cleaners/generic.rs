@@ -1,6 +1,6 @@
 use crate::cleaner::{
-    CleanCancelled, CleanOptions, CleanResult, Cleaner, PerCleanerFilters, Risk, ScanResult,
-    ScanStatus,
+    CleanCancelled, CleanOptions, CleanResult, Cleaner, ConfirmationRequirement, PerCleanerFilters,
+    Risk, ScanResult, ScanStatus,
 };
 #[cfg(test)]
 use crate::command::SystemCommandRunner;
@@ -471,13 +471,38 @@ impl Cleaner for CliCleaner {
     /// Cleans with the run's options: `opts.trash_mode` is the resolved
     /// deletion mode for the fallback delete, so the seam outcome and the
     /// actual deletion can never disagree (the `CleanOptions` contract).
+    fn web_confirmations(
+        &self,
+        _selected_items: Option<&[String]>,
+        _sub: Option<&str>,
+    ) -> Vec<ConfirmationRequirement> {
+        if self.confirm_message.is_some() {
+            vec![ConfirmationRequirement {
+                id: format!("{}_full_delete", self.name()),
+                target: self.name().to_string(),
+                title: format!("{} の削除確認", self.display_name),
+                message: format!(
+                    "{} のコンテナ・キャッシュデータをすべて削除します。必要なコンテナが動作中でないか確認してください。",
+                    self.display_name
+                ),
+            }]
+        } else {
+            vec![]
+        }
+    }
+
     fn clean(
         &self,
         dry_run: bool,
         reporter: &dyn ProgressReporter,
         opts: &CleanOptions,
     ) -> Result<CleanResult> {
-        self.clean_with_mode(dry_run, reporter, opts.trash_mode)
+        let web_approved = self.confirm_message.is_some()
+            && opts
+                .approved_confirmations
+                .iter()
+                .any(|c| c == &format!("{}_full_delete", self.name()));
+        self.clean_with_mode(dry_run, reporter, opts.trash_mode, web_approved)
     }
 }
 
@@ -507,6 +532,7 @@ impl CliCleaner {
         dry_run: bool,
         reporter: &dyn ProgressReporter,
         mode: crate::trash::TrashMode,
+        web_approved: bool,
     ) -> Result<CleanResult> {
         let program = self.program;
         let args = self.args;
@@ -538,7 +564,7 @@ impl CliCleaner {
             Some(detect_dir)
                 if !self.runner.exists(program) && self.fallback_delete && detect_dir.exists() =>
             {
-                self.fallback_delete_dir(dry_run, detect_dir, reporter, mode)
+                self.fallback_delete_dir(dry_run, detect_dir, reporter, mode, web_approved)
             }
             // Concept A: the external tool does the cleaning — run_tool
             // also owns the not-found skip and the dry-run prints for both
@@ -680,6 +706,7 @@ impl CliCleaner {
         detect_dir: &Path,
         reporter: &dyn ProgressReporter,
         mode: crate::trash::TrashMode,
+        web_approved: bool,
     ) -> Result<CleanResult> {
         let size_before = if detect_dir.exists() {
             dir_size(detect_dir)
@@ -707,7 +734,7 @@ impl CliCleaner {
         // that declare a confirm are gated: the run-CLI
         // path (a real `colima prune`) is a tool
         // invocation, not the deletion.
-        if self.confirm_message.is_some() && !prompt::is_interactive() {
+        if self.confirm_message.is_some() && !web_approved && !prompt::is_interactive() {
             let _ = crate::prompt::write_not_a_terminal_remedy(
                 &mut std::io::stderr(),
                 self.display_name,
@@ -942,6 +969,7 @@ mod tests {
             older_than_days: None,
             larger_than_mb: None,
             trash_mode: crate::trash::TrashMode::Permanent,
+            ..Default::default()
         };
         let reporter = crate::progress::DeepSuppressReporter;
         let result = cleaner.clean(false, &reporter, &opts).unwrap();
@@ -1142,6 +1170,7 @@ mod tests {
             older_than_days: None,
             larger_than_mb: None,
             trash_mode: crate::trash::TrashMode::Permanent,
+            ..Default::default()
         };
         let reporter = crate::progress::DeepSuppressReporter;
         let result = cleaner.clean(false, &reporter, &opts).unwrap();
@@ -1174,6 +1203,7 @@ mod tests {
             older_than_days: None,
             larger_than_mb: None,
             trash_mode: crate::trash::TrashMode::Trash,
+            ..Default::default()
         };
         let reporter = crate::progress::DeepSuppressReporter;
         let result = cleaner.clean(false, &reporter, &opts).unwrap();
@@ -1214,6 +1244,7 @@ mod tests {
             older_than_days: None,
             larger_than_mb: None,
             trash_mode: crate::trash::TrashMode::default(),
+            ..Default::default()
         };
         let reporter = crate::progress::DeepSuppressReporter;
         let result = cleaner.clean(false, &reporter, &opts).unwrap();
@@ -2010,6 +2041,7 @@ mod tests {
             older_than_days: None,
             larger_than_mb: None,
             trash_mode: crate::trash::TrashMode::Trash,
+            ..Default::default()
         };
         let reporter = crate::progress::DeepSuppressReporter;
         let result = cleaner.clean(false, &reporter, &opts).unwrap();
@@ -2058,5 +2090,77 @@ mod tests {
             result.skipped.is_empty(),
             "nonexistent targets record no skip"
         );
+    }
+
+    struct PromptDisableGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl PromptDisableGuard {
+        fn new() -> Self {
+            let lock = crate::context::TEST_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            crate::prompt::set_prompts_disabled(true);
+            Self { _lock: lock }
+        }
+    }
+
+    impl Drop for PromptDisableGuard {
+        fn drop(&mut self) {
+            crate::prompt::set_prompts_disabled(false);
+        }
+    }
+
+    #[test]
+    fn colima_web_confirmations_and_approved_fallback_delete() {
+        let _guard = PromptDisableGuard::new();
+        let npm = CliCleaner::npm(Box::new(MissingToolRunner));
+        assert!(npm.web_confirmations(None, None).is_empty());
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let disk = tmp.path().join(".colima/_lima/colima/disk");
+        fs::create_dir_all(disk.parent().unwrap()).unwrap();
+        fs::write(&disk, b"vm disk bytes").unwrap();
+
+        let colima = CliCleaner::colima_prune(
+            tmp.path(),
+            Box::new(
+                crate::test_helpers::MockRunner::new()
+                    .with_not_found()
+                    .with_success("chflags"),
+            ),
+        );
+        let reqs = colima.web_confirmations(None, None);
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].id, "colima_full_delete");
+        assert_eq!(reqs[0].target, "colima");
+
+        let refused = colima
+            .clean(
+                false,
+                &crate::progress::DeepSuppressReporter,
+                &CleanOptions {
+                    trash_mode: crate::trash::TrashMode::Permanent,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(refused.bytes_freed, 0);
+        assert!(disk.exists());
+
+        let approved = colima
+            .clean(
+                false,
+                &crate::progress::DeepSuppressReporter,
+                &CleanOptions {
+                    trash_mode: crate::trash::TrashMode::Permanent,
+                    approved_confirmations: vec!["colima_full_delete".to_string()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(approved.bytes_freed > 0);
+        assert!(!disk.exists());
     }
 }

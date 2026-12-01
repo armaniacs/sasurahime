@@ -1112,6 +1112,20 @@ fn clean_by_name(
     reporter: &dyn ProgressReporter,
     opts: &CleanOptions,
 ) -> anyhow::Result<CleanResult> {
+    clean_by_name_with_thin(home, config, name, sub, None, dry_run, reporter, opts)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clean_by_name_with_thin(
+    home: &std::path::Path,
+    config: &config::Config,
+    name: &str,
+    sub: Option<&str>,
+    apfs_thin: Option<(u64, u32)>,
+    dry_run: bool,
+    reporter: &dyn ProgressReporter,
+    opts: &CleanOptions,
+) -> anyhow::Result<CleanResult> {
     if name == "xcode" {
         if let Some(sub) = sub {
             // The seam shares the CLI arm's runner: the parse, the unknown
@@ -1131,6 +1145,23 @@ fn clean_by_name(
         // hints target, exactly like the `CleanTarget::Hints` arm.
         let subs = sub.map(|s| vec![s.to_string()]);
         return run_hints_clean(home, subs.as_deref(), dry_run, reporter, opts);
+    }
+    if name == "apfs-snapshot" {
+        if let Some((target_bytes, urgency)) = apfs_thin {
+            let cleaner =
+                cleaners::apfs_snapshot::ApfsSnapshotCleaner::new(Box::new(SystemCommandRunner))
+                    .with_mode(cleaners::apfs_snapshot::SnapshotMode::Thin {
+                        target_bytes,
+                        urgency,
+                    });
+            return run_clean_target(
+                cleaner.name(),
+                |dry, rep, opts| cleaner.clean(dry, rep, opts),
+                dry_run,
+                reporter,
+                opts,
+            );
+        }
     }
     let registry = core_cleaners(home, config);
     // Identity boundary (PBI 59): the standard targets' typed identity is the
@@ -1238,6 +1269,7 @@ fn run_auto_flow(
         older_than_days: config.policy.older_than_days,
         larger_than_mb: config.policy.larger_than_mb,
         trash_mode,
+        ..Default::default()
     };
     let cleaners_list = all_cleaners(home, config);
     // PBI 74: the run/skip classification is owned by
@@ -1419,6 +1451,7 @@ fn run_all_flow(
         older_than_days: older_than,
         larger_than_mb: larger_than,
         trash_mode,
+        ..Default::default()
     };
     let cleaners_list = all_cleaners(home, config);
     // PBI 74: the classification is owned by
@@ -1816,13 +1849,17 @@ fn run_web_flow(
     let config_for_list = config_owned.clone();
     let home_for_clean = home_owned.clone();
     let config_for_clean = config_owned.clone();
+    let home_for_opts = home_owned.clone();
+    let config_for_opts = config_owned.clone();
     let config_path_for_list = config_path.clone();
     let config_path_for_clean = config_path.clone();
+    let config_path_for_opts = config_path.clone();
     let clean_opts = CleanOptions {
         trash_mode,
         ..Default::default()
     };
     let clean_opts_for_clean = clean_opts.clone();
+    let clean_opts_for_opts = clean_opts;
     // WHY reload per call: PUT /api/config writes the file mid-process, so
     // startup captures would silently ignore GUI edits. Falls back to the
     // startup copy when the file is missing or unparsable. TrashMode follows
@@ -1860,21 +1897,56 @@ fn run_web_flow(
             };
             clean_by_name(&home_for_clean, &cfg, name, sub, dry, rep, &opts)
         }),
+        clean_with_options: Some(Arc::new(move |name, params, dry, rep| {
+            let cfg = config::Config::load_from_path(&config_path_for_opts)
+                .unwrap_or_else(|_| config_for_opts.clone());
+            let mode = if cfg.trash_mode {
+                sasurahime::trash::TrashMode::Trash
+            } else {
+                sasurahime::trash::TrashMode::Permanent
+            };
+            let opts = CleanOptions {
+                trash_mode: mode,
+                selected_items: params.selected_items.clone(),
+                approved_confirmations: params.approved_confirmations.clone(),
+                ..clean_opts_for_opts.clone()
+            };
+            clean_by_name_with_thin(
+                &home_for_opts,
+                &cfg,
+                name,
+                params.sub.as_deref(),
+                params.apfs_thin,
+                dry,
+                rep,
+                &opts,
+            )
+        })),
         target_list,
+        hint_runner: Arc::new(sasurahime::command::SystemCommandRunner),
+        explore_runner: Arc::new(sasurahime::command::SystemCommandRunner),
         config_path,
     };
     let token = sasurahime::web::auth::generate_token();
     let state = Arc::new(sasurahime::web::AppState {
         deps,
         token: token.clone(),
+        resume_secret: sasurahime::web::auth::generate_resume_secret(),
+        stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         exchange: Mutex::new(sasurahime::web::auth::ExchangeStore::new(token)),
         snapshot: Mutex::new(sasurahime::web::ScanSnapshot {
             targets_json: "[]".to_string(),
+            advisories_json: "[]".to_string(),
+            notes_json: "[]".to_string(),
+            hints_apps_json: "[]".to_string(),
             total_reclaimable_bytes: 0,
             computed_at_secs: 0,
             stale: true,
         }),
         jobs: Mutex::new(sasurahime::web::jobs::JobRegistry::default()),
+        scan_progress: Mutex::new(sasurahime::web::jobs::ScanStreamState::default()),
+        explore: Mutex::new(sasurahime::web::jobs::ExploreStreamState::default()),
+        batches: Mutex::new(sasurahime::web::jobs::BatchRegistry::default()),
         config_lock: Mutex::new(()),
     });
     sasurahime::web::server::serve(state)
@@ -3205,5 +3277,23 @@ mod tests {
             err.to_string().contains("unknown xcode subcategory"),
             "got: {err}"
         );
+    }
+
+    #[test]
+    fn clean_by_name_with_thin_routes_apfs_snapshot_dry_run() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let result = clean_by_name_with_thin(
+            tmp.path(),
+            &config::Config::default(),
+            "apfs-snapshot",
+            None,
+            Some((10_000_000_000, 2)),
+            true,
+            &sasurahime::progress::DeepSuppressReporter,
+            &CleanOptions::default(),
+        )
+        .expect("apfs-snapshot thin dry-run through the seam must succeed");
+        assert_eq!(result.name, "apfs-snapshot");
+        assert_eq!(result.bytes_freed, 0);
     }
 }

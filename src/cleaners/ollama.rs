@@ -1,4 +1,4 @@
-use crate::cleaner::{CleanResult, Cleaner, ScanResult, ScanStatus};
+use crate::cleaner::{CleanResult, Cleaner, ScanResult, ScanStatus, SelectableItem};
 use crate::command::CommandRunner;
 use crate::format::{dir_size, parse_size_str, SizeUnits};
 use crate::progress::ProgressReporter;
@@ -109,12 +109,85 @@ impl Cleaner for OllamaCleaner {
         r
     }
 
+    fn supports_item_selection(&self) -> bool {
+        true
+    }
+
+    fn selectable_items(&self) -> Result<Vec<SelectableItem>> {
+        if self.runner.exists("ollama") {
+            if let Ok(models) = self.list_models() {
+                if !models.is_empty() {
+                    return Ok(models
+                        .into_iter()
+                        .map(|m| SelectableItem {
+                            id: m.name.clone(),
+                            label: m.name,
+                            detail: Some("ollama rm".into()),
+                            size_bytes: Some(m.size),
+                            default_selected: true,
+                            running: false,
+                            warning: None,
+                        })
+                        .collect());
+                }
+            }
+        }
+        if self.models_dir.exists() {
+            let size = dir_size(&self.models_dir);
+            if size > 0 {
+                return Ok(vec![SelectableItem {
+                    id: "models-dir".into(),
+                    label: "models (~/.ollama/models)".into(),
+                    detail: Some("ディレクトリ削除".into()),
+                    size_bytes: Some(size),
+                    default_selected: false,
+                    running: false,
+                    warning: None,
+                }]);
+            }
+        }
+        Ok(vec![])
+    }
+
     fn clean(
         &self,
         dry_run: bool,
         reporter: &dyn ProgressReporter,
         opts: &crate::cleaner::CleanOptions,
     ) -> Result<CleanResult> {
+        if let Some(ref ids) = opts.selected_items {
+            if ids.is_empty() {
+                return Ok(CleanResult::empty(self.name()));
+            }
+            if self.runner.exists("ollama") {
+                let models = self.list_models()?;
+                if !models.is_empty() {
+                    let selected: Vec<OllamaModel> = models
+                        .into_iter()
+                        .filter(|m| ids.iter().any(|id| id == &m.name))
+                        .collect();
+                    if selected.is_empty() {
+                        return Ok(CleanResult::empty(self.name()));
+                    }
+                    if dry_run {
+                        let bytes_freed = selected.iter().map(|m| m.size).sum();
+                        return Ok(CleanResult::freed(self.name(), bytes_freed, false));
+                    }
+                    return Ok(self.delete_models(&selected, reporter));
+                }
+            }
+            if self.models_dir.exists() {
+                let size = dir_size(&self.models_dir);
+                if size > 0 && ids.iter().any(|id| id == "models-dir") {
+                    if dry_run {
+                        return Ok(CleanResult::freed(self.name(), size, false));
+                    }
+                    return self.clean_fallback(false, opts.trash_mode, reporter);
+                }
+            }
+            return Ok(CleanResult::empty(self.name()));
+        }
+
         if self.runner.exists("ollama") {
             let models = self.list_models()?;
             if models.is_empty() {
@@ -157,37 +230,9 @@ impl Cleaner for OllamaCleaner {
                 return Ok(CleanResult::empty(self.name()));
             };
 
-            let items: Vec<(PathBuf, u64)> = selections
-                .iter()
-                .map(|&i| {
-                    let m = &models[i];
-                    (self.models_dir.join(&m.name), m.size)
-                })
-                .collect();
-
-            // The CLI deletion rides the same delete ledger as the
-            // path-based cleaners: this closure is the CLI adapter
-            // (`ollama rm`), and a failure keeps its prose reason — never
-            // disguised as a DeleteError (the ledger records it as
-            // SkippedEntry(SkipCause::Reason)). `ollama rm` never uses the
-            // Trash, so a successful deletion reports uses_trash false
-            // (PBI 43 truth).
-            return Ok(crate::trash::delete_ledger(
-                self.name(),
-                reporter,
-                &items,
-                |path: &Path, _size: u64| {
-                    let name = path
-                        .strip_prefix(&self.models_dir)
-                        .unwrap_or(path)
-                        .to_string_lossy()
-                        .to_string();
-                    match Self::remove_model(self.runner.as_ref(), &name) {
-                        Ok(()) => Ok(crate::trash::DeletionOutcome::Deleted { uses_trash: false }),
-                        Err(reason) => Ok(crate::trash::DeletionOutcome::SkippedReason(reason)),
-                    }
-                },
-            ));
+            let selected: Vec<OllamaModel> =
+                selections.into_iter().map(|i| models[i].clone()).collect();
+            return Ok(self.delete_models(&selected, reporter));
         }
 
         self.clean_fallback(dry_run, opts.trash_mode, reporter)
@@ -195,6 +240,36 @@ impl Cleaner for OllamaCleaner {
 }
 
 impl OllamaCleaner {
+    fn delete_models(
+        &self,
+        selected: &[OllamaModel],
+        reporter: &dyn ProgressReporter,
+    ) -> CleanResult {
+        let items: Vec<(PathBuf, u64)> = selected
+            .iter()
+            .map(|m| (self.models_dir.join(&m.name), m.size))
+            .collect();
+
+        // The CLI deletion rides the same delete ledger as the
+        // path-based cleaners: this closure is the CLI adapter
+        // (`ollama rm`), and a failure keeps its prose reason — never
+        // disguised as a DeleteError (the ledger records it as
+        // SkippedEntry(SkipCause::Reason)). `ollama rm` never uses the
+        // Trash, so a successful deletion reports uses_trash false
+        // (PBI 43 truth).
+        crate::trash::delete_ledger(self.name(), reporter, &items, |path: &Path, _size: u64| {
+            let name = path
+                .strip_prefix(&self.models_dir)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .to_string();
+            match Self::remove_model(self.runner.as_ref(), &name) {
+                Ok(()) => Ok(crate::trash::DeletionOutcome::Deleted { uses_trash: false }),
+                Err(reason) => Ok(crate::trash::DeletionOutcome::SkippedReason(reason)),
+            }
+        })
+    }
+
     /// Removes a model, checking the exit code (PBI 53): a non-zero exit
     /// or a spawn error must not count as a successful removal.
     fn remove_model(runner: &dyn CommandRunner, name: &str) -> std::result::Result<(), String> {
@@ -502,5 +577,188 @@ mod tests {
             result.bytes_freed, 0,
             "non-terminal stdin must skip the interactive select"
         );
+    }
+
+    struct RecordingOllamaRunner {
+        list_output: String,
+        calls: std::sync::Mutex<Vec<Vec<String>>>,
+    }
+
+    impl CommandRunner for RecordingOllamaRunner {
+        fn run(&self, program: &str, args: &[&str]) -> Result<std::process::Output> {
+            assert_eq!(program, "ollama");
+            self.calls
+                .lock()
+                .unwrap()
+                .push(args.iter().map(|s| s.to_string()).collect());
+            if args == ["list"] {
+                Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: self.list_output.as_bytes().to_vec(),
+                    stderr: vec![],
+                })
+            } else if args.first() == Some(&"rm") {
+                Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: vec![],
+                    stderr: vec![],
+                })
+            } else {
+                panic!("unexpected args: {args:?}");
+            }
+        }
+        fn exists(&self, program: &str) -> bool {
+            program == "ollama"
+        }
+    }
+
+    #[test]
+    fn selectable_items_enumerates_cli_models_and_falls_back_to_models_dir() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let runner = RecordingOllamaRunner {
+            list_output: "NAME\tID\tSIZE\tMODIFIED\nllama3.2:3b\tabc\t2.0GB\t2 days ago\ncodellama:7b\tdef\t4.0GB\t1 day ago\n".to_string(),
+            calls: std::sync::Mutex::new(vec![]),
+        };
+        let cleaner = OllamaCleaner::new(tmp.path(), Box::new(runner));
+        assert!(cleaner.supports_item_selection());
+        let items = cleaner.selectable_items().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].id, "llama3.2:3b");
+        assert_eq!(items[0].detail.as_deref(), Some("ollama rm"));
+        assert!(items[0].default_selected);
+        assert_eq!(items[1].id, "codellama:7b");
+
+        let fallback = fallback_cleaner(&tmp);
+        let expected_fb = dir_size(&tmp.path().join(".ollama/models"));
+        let fb_items = fallback.selectable_items().unwrap();
+        assert_eq!(fb_items.len(), 1);
+        assert_eq!(fb_items[0].id, "models-dir");
+        assert!(!fb_items[0].default_selected);
+        assert_eq!(fb_items[0].size_bytes, Some(expected_fb));
+    }
+
+    #[test]
+    fn selected_items_clean_dry_run_and_subset_delete() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let list_output = "NAME\tID\tSIZE\tMODIFIED\nllama3.2:3b\tabc\t2.0GB\t2 days ago\ncodellama:7b\tdef\t4.0GB\t1 day ago\n";
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
+
+        struct SharedRunner {
+            list_output: String,
+            calls: std::sync::Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+        }
+        impl CommandRunner for SharedRunner {
+            fn run(&self, program: &str, args: &[&str]) -> Result<std::process::Output> {
+                assert_eq!(program, "ollama");
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(args.iter().map(|s| s.to_string()).collect());
+                if args == ["list"] {
+                    Ok(std::process::Output {
+                        status: std::process::ExitStatus::from_raw(0),
+                        stdout: self.list_output.as_bytes().to_vec(),
+                        stderr: vec![],
+                    })
+                } else {
+                    Ok(std::process::Output {
+                        status: std::process::ExitStatus::from_raw(0),
+                        stdout: vec![],
+                        stderr: vec![],
+                    })
+                }
+            }
+            fn exists(&self, program: &str) -> bool {
+                program == "ollama"
+            }
+        }
+
+        let cleaner = OllamaCleaner::new(
+            tmp.path(),
+            Box::new(SharedRunner {
+                list_output: list_output.to_string(),
+                calls: std::sync::Arc::clone(&calls),
+            }),
+        );
+
+        let dry = cleaner
+            .clean(
+                true,
+                &crate::progress::DeepSuppressReporter,
+                &crate::cleaner::CleanOptions {
+                    selected_items: Some(vec!["llama3.2:3b".to_string()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(dry.bytes_freed, (2.0_f64 * 1_073_741_824.0) as u64);
+        assert!(calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|args| args.first().map(String::as_str) != Some("rm")));
+
+        let empty = cleaner
+            .clean(
+                false,
+                &crate::progress::DeepSuppressReporter,
+                &crate::cleaner::CleanOptions {
+                    selected_items: Some(vec![]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(empty.bytes_freed, 0);
+
+        calls.lock().unwrap().clear();
+        let real = cleaner
+            .clean(
+                false,
+                &crate::progress::DeepSuppressReporter,
+                &crate::cleaner::CleanOptions {
+                    selected_items: Some(vec!["llama3.2:3b".to_string()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(real.bytes_freed, (2.0_f64 * 1_073_741_824.0) as u64);
+        assert!(!real.uses_trash);
+        let recorded = calls.lock().unwrap();
+        assert!(recorded.contains(&vec!["rm".to_string(), "llama3.2:3b".to_string()]));
+        assert!(!recorded.contains(&vec!["rm".to_string(), "codellama:7b".to_string()]));
+    }
+
+    #[test]
+    fn selected_items_fallback_deletes_only_when_models_dir_selected() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cleaner = fallback_cleaner(&tmp);
+        let expected_fb = dir_size(&tmp.path().join(".ollama/models"));
+        let ignored = cleaner
+            .clean(
+                false,
+                &crate::progress::DeepSuppressReporter,
+                &crate::cleaner::CleanOptions {
+                    trash_mode: crate::trash::TrashMode::Permanent,
+                    selected_items: Some(vec!["other".to_string()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(ignored.bytes_freed, 0);
+        assert!(tmp.path().join(".ollama/models/keep.bin").exists());
+
+        let deleted = cleaner
+            .clean(
+                false,
+                &crate::progress::DeepSuppressReporter,
+                &crate::cleaner::CleanOptions {
+                    trash_mode: crate::trash::TrashMode::Permanent,
+                    selected_items: Some(vec!["models-dir".to_string()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(deleted.bytes_freed, expected_fb);
+        assert!(!tmp.path().join(".ollama/models/keep.bin").exists());
     }
 }

@@ -12,8 +12,12 @@ pub struct HuggingFaceCleaner(crate::cli_fallback::CliFallbackCleaner);
 
 fn config() -> crate::cli_fallback::CliFallbackConfig<'static> {
     crate::cli_fallback::CliFallbackConfig {
-        tool: "huggingface-cli",
-        args: &["delete-cache", "--yes"],
+        // delete-cache is an interactive-only TUI command (multiselect +
+        // confirm): it has no non-interactive mode -- `--yes` never existed
+        // and the run failed with exit 2 on every installed version. The
+        // cleaner never runs it: the direct delete of the resolved hub/
+        // directory is the unattended path.
+        tool: crate::cli_fallback::CliTool::InteractiveOnly,
         recreate: true,
     }
 }
@@ -115,41 +119,18 @@ mod tests {
         }
     }
 
-    /// A runner that reports huggingface-cli as available (simulates CLI path).
-    struct CliToolRunner;
+    /// A runner that reports huggingface-cli as installed but must never be
+    /// asked to run it: the cleaner deletes directly regardless
+    /// (delete-cache is interactive-only).
+    struct ToolPresentNeverRunRunner;
 
-    impl CommandRunner for CliToolRunner {
-        fn run(&self, program: &str, _args: &[&str]) -> Result<Output> {
-            assert_eq!(
-                program, "huggingface-cli",
-                "CliToolRunner: unexpected program {program}"
-            );
-            use std::os::unix::process::ExitStatusExt;
-            Ok(std::process::Output {
-                status: std::process::ExitStatus::from_raw(0),
-                stdout: vec![],
-                stderr: vec![],
-            })
-        }
-        fn exists(&self, program: &str) -> bool {
-            matches!(program, "huggingface-cli" | "chflags")
-        }
-    }
-
-    struct CliToolRunnerFailing;
-
-    impl CommandRunner for CliToolRunnerFailing {
-        fn run(&self, program: &str, _args: &[&str]) -> Result<Output> {
-            assert_eq!(
-                program, "huggingface-cli",
-                "CliToolRunnerFailing: unexpected program {program}"
-            );
-            use std::os::unix::process::ExitStatusExt;
-            Ok(std::process::Output {
-                status: std::process::ExitStatus::from_raw(1),
-                stdout: vec![],
-                stderr: vec![],
-            })
+    impl CommandRunner for ToolPresentNeverRunRunner {
+        fn run(&self, program: &str, args: &[&str]) -> Result<Output> {
+            assert_eq!(program, "chflags", "unexpected program {program}");
+            std::process::Command::new("chflags")
+                .args(args)
+                .output()
+                .map_err(|e| anyhow::anyhow!("chflags failed: {e}"))
         }
         fn exists(&self, program: &str) -> bool {
             matches!(program, "huggingface-cli" | "chflags")
@@ -246,33 +227,47 @@ mod tests {
     }
 
     #[test]
-    fn clean_uses_cli_when_tool_available() {
+    fn clean_deletes_directly_even_when_the_tool_is_installed() {
+        // delete-cache is an interactive-only TUI command with no
+        // non-interactive mode (--yes never existed; the run failed with
+        // exit 2). The cleaner must never run it: the direct delete is the
+        // only unattended path.
         let tmp = TempDir::new().unwrap();
         let reporter = crate::progress::VerboseProgress::new();
         let hub = tmp.path().join(".cache/huggingface/hub");
         fs::create_dir_all(&hub).unwrap();
         fs::write(hub.join("model.bin"), b"dummy").unwrap();
+        let before = crate::format::dir_size(&hub);
 
-        let cleaner = HuggingFaceCleaner::with_cache_dir(hub.clone(), Box::new(CliToolRunner));
+        let cleaner =
+            HuggingFaceCleaner::with_cache_dir(hub.clone(), Box::new(ToolPresentNeverRunRunner));
         let result = cleaner
             .clean(false, &reporter, &crate::cleaner::CleanOptions::default())
             .unwrap();
-        assert!(result.bytes_freed > 0, "CLI path should report freed bytes");
+        assert_eq!(
+            result.bytes_freed, before,
+            "freed must equal the pre-delete dir_size (spec §4: freed = 事前サイズ)"
+        );
+        assert!(hub.exists(), "hub/ should be recreated");
+        assert!(
+            !hub.join("model.bin").exists(),
+            "contents should be removed"
+        );
     }
 
     #[test]
-    fn clean_dry_run_uses_cli_when_tool_available() {
+    fn clean_dry_run_does_not_run_the_tool_or_delete() {
         let tmp = TempDir::new().unwrap();
         let reporter = crate::progress::VerboseProgress::new();
         let hub = tmp.path().join(".cache/huggingface/hub");
         fs::create_dir_all(&hub).unwrap();
         fs::write(hub.join("model.bin"), b"dummy").unwrap();
 
-        let cleaner = HuggingFaceCleaner::with_cache_dir(hub.clone(), Box::new(CliToolRunner));
-        let result = cleaner
+        let cleaner =
+            HuggingFaceCleaner::with_cache_dir(hub.clone(), Box::new(ToolPresentNeverRunRunner));
+        cleaner
             .clean(true, &reporter, &crate::cleaner::CleanOptions::default())
             .unwrap();
-        assert_eq!(result.bytes_freed, 0, "dry-run must report 0 freed");
         assert!(
             hub.join("model.bin").exists(),
             "dry-run must not delete files"
@@ -349,25 +344,6 @@ mod tests {
             dir,
             tmp.path().join(".cache/huggingface/hub"),
             "HF_HOME=/ must fall back to the default, not the root-adjacent /hub"
-        );
-    }
-
-    #[test]
-    fn clean_returns_error_when_cli_fails() {
-        let tmp = TempDir::new().unwrap();
-        let reporter = crate::progress::VerboseProgress::new();
-        let hub = tmp.path().join(".cache/huggingface/hub");
-        fs::create_dir_all(&hub).unwrap();
-        fs::write(hub.join("model.bin"), b"dummy").unwrap();
-
-        let cleaner =
-            HuggingFaceCleaner::with_cache_dir(hub.clone(), Box::new(CliToolRunnerFailing));
-        let result = cleaner.clean(false, &reporter, &crate::cleaner::CleanOptions::default());
-        assert!(result.is_err(), "CLI failure should propagate as error");
-        let msg = format!("{:#}", result.unwrap_err());
-        assert!(
-            msg.contains("exit code") || msg.contains("1"),
-            "error should mention exit code: {msg}"
         );
     }
 

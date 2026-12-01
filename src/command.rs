@@ -31,6 +31,21 @@ pub fn open_path(runner: &dyn CommandRunner, path: &std::path::Path) -> Result<(
     Ok(())
 }
 
+/// Reveals `path` in Finder (`open -R <path>`) through `runner`. Non-zero exit
+/// is an error; a non-UTF-8 path is rejected because `open` takes a UTF-8 argument.
+pub fn open_reveal(runner: &dyn CommandRunner, path: &std::path::Path) -> Result<()> {
+    let path = path
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("path is not valid UTF-8: {}", path.display()))?;
+    let output = runner.run("open", &["-R", path])?;
+    anyhow::ensure!(
+        output.status.success(),
+        "open -R returned non-zero status: {:?}",
+        output.status.code()
+    );
+    Ok(())
+}
+
 /// One owner of the tool-failure warning wording (PBI 81): the warning line
 /// with the exit code, the stderr relay, and the optional remedy. Only the
 /// wording is shared — the outcome policy stays at the call site
@@ -291,6 +306,42 @@ mod tests {
         let runner = OpenRunner::new(0);
         let path = std::path::PathBuf::from(OsString::from_vec(vec![b'/', 0xff, b'x']));
         assert!(open_path(&runner, &path).is_err());
+        assert!(runner.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn open_reveal_calls_open_with_dash_r_and_path() {
+        let runner = OpenRunner::new(0);
+        let path = std::path::PathBuf::from("/tmp/Gone App");
+        open_reveal(&runner, &path).unwrap();
+        assert_eq!(
+            *runner.calls.lock().unwrap(),
+            vec![(
+                "open".to_string(),
+                vec!["-R".to_string(), "/tmp/Gone App".to_string()]
+            )]
+        );
+    }
+
+    #[test]
+    fn open_reveal_errors_on_non_zero_exit_and_propagates_runner_error() {
+        let runner = OpenRunner::new(1);
+        let err = open_reveal(&runner, std::path::Path::new("/tmp/x")).unwrap_err();
+        assert!(err.to_string().contains("non-zero"), "{err}");
+        assert!(err.to_string().contains("1"), "{err}");
+
+        let err2 = open_reveal(&BrokenRunner, std::path::Path::new("/tmp/x")).unwrap_err();
+        assert!(err2.to_string().contains("failed to spawn"), "{err2}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_reveal_rejects_a_non_utf8_path() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let runner = OpenRunner::new(0);
+        let path = std::path::PathBuf::from(OsString::from_vec(vec![b'/', 0xff, b'x']));
+        assert!(open_reveal(&runner, &path).is_err());
         assert!(runner.calls.lock().unwrap().is_empty());
     }
 

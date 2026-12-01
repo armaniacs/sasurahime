@@ -355,9 +355,9 @@ fn gated_post_clean_note(
 ///
 /// | 種 | 意味 | anchor |
 /// |---|---|---|
-/// | (a) ledger 総和 | caller 提供の per-item size(計測は待ち窓の後、対話 select 経路)の和、成功分だけ | src/trash.rs:293-295 + :333 |
+/// | (a) ledger 総和 | caller 提供の per-item size(計測は待ち窓の後、対話 select 経路)の和、成功分だけ | src/trash.rs:298-300 + :338 |
 /// | (b) 差分 | 外部ツール実行前後の dir_size 差 | src/cleaners/generic.rs:640 / src/cleaners/uv.rs:158 |
-/// | (c) 実行前全量 | CLI 実行成功時に実行前のディレクトリ全量を freed として報告 | src/cli_fallback.rs:147 + :168 |
+/// | (c) 実行前全量 | CLI 実行成功時に実行前のディレクトリ全量を freed として報告 | src/cli_fallback.rs:165 + :182 |
 /// | (d) 検証済み上限 | plugin の claimed freed を削除後の残り実測サイズで上限切り | src/cleaners/plugin.rs:431-438 |
 /// | 解釈 | Trash 軸の分離表示(Logical/Physical) | src/batch.rs(本 doc) |
 pub fn freed_message(bytes_freed: u64, uses_trash: bool, trash_mode: bool) -> String {

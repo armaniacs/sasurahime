@@ -1,27 +1,30 @@
-// Boot: exchange gate, tab switching, frozen banner.
-import { exchange, req, setToken } from "./api.js";
+// Boot: exchange gate, cookie session resume, shutdown wiring, tab switching.
+import { exchange, resume, req, setToken, shutdown } from "./api.js";
 import {
   bindGate,
+  bindShutdown,
   initTabs,
   loadAll,
   setFrozen,
   setMetaSummary,
   showApp,
   showGate,
+  showShutdownDone,
 } from "./views.js";
 import { T } from "./i18n.js";
 
 boot();
 
-function boot() {
+async function boot() {
   initTabs();
   bindGate(onManualCode);
+  bindShutdown(onShutdown);
   const code = readHashCode();
   if (code) {
     scrubHash();
-    doExchange(code);
+    await doExchange(code);
   } else {
-    showGate(T.gateMissing);
+    await tryResume();
   }
 }
 
@@ -42,6 +45,18 @@ function scrubHash() {
   }
 }
 
+async function tryResume() {
+  try {
+    await resume();
+    showApp();
+    await loadMeta();
+    await loadAll();
+  } catch (_e) {
+    setToken(null);
+    showGate(T.gateMissing);
+  }
+}
+
 async function doExchange(code) {
   try {
     await exchange(code);
@@ -56,6 +71,12 @@ async function doExchange(code) {
 
 async function onManualCode(code) {
   await doExchange(code);
+}
+
+async function onShutdown() {
+  await shutdown();
+  setToken(null);
+  showShutdownDone();
 }
 
 async function loadMeta() {

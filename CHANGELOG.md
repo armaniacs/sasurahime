@@ -21,6 +21,14 @@ All notable changes to sasurahime will be documented in this file. The format is
   port), `--frozen` (read-only: browsing and previews work, changes are
   refused). Stop it with `Ctrl-C`. New dependencies: `tiny_http`,
   `getrandom`, `ctrlc`.
+- **Web UI: selection-based deletion and per-app analysis.** Scan rows gain
+  checkboxes (pruneable rows only) that turn selections into deletion job
+  candidates with a dry-run preview and one sequential batch confirm. The
+  hints row expands into a per-app breakdown (sizes, running state, manual
+  commands with copy) so a single app cache can be cleaned via a validated
+  sub-target job; running apps warn that cleaning quits them via osascript.
+  A Notes card surfaces the CLI advisories (colima, vm-swap, mtime-only) in
+  the browser.
 
 ### Changed
 
@@ -38,6 +46,21 @@ All notable changes to sasurahime will be documented in this file. The format is
   second format copy appears). `history.json` timestamps keep their
   exact shape.
 - **Dependency updates:** `rstest` 0.28→0.29 (dev).
+
+### Fixed
+
+- **Web jobs no longer block on terminal prompts.** The server disables
+  prompt stdin at boot: the browser confirm flow is the only consent
+  surface. colima's `Proceed?` confirm (which fired even on dry-run
+  previews) and the per-cleaner selection pickers resolve
+  non-interactively (colima's fallback full-delete refusal intact), and
+  xcode's running-Xcode check aborts instead of waiting on stdin.
+- **The huggingface cleaner no longer fails on every run.** It ran
+  `huggingface-cli delete-cache --yes`, but the flag does not exist in any
+  CLI version (exit 2 every time). `delete-cache` is an interactive-only
+  TUI command, so the cleaner now always deletes the resolved HF `hub/`
+  directory directly (the same behavior as machines without the CLI) and
+  recreates the empty directory.
 
 ---
 

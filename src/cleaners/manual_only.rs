@@ -1,4 +1,6 @@
-use crate::cleaner::{CleanOptions, CleanResult, Cleaner, ScanResult};
+use crate::cleaner::{
+    CleanOptions, CleanResult, Cleaner, ConfirmationRequirement, ScanResult, SelectableItem,
+};
 use crate::progress::ProgressReporter;
 use anyhow::Result;
 
@@ -61,6 +63,22 @@ impl Cleaner for ManualOnly {
         // unattended selection through it, or `auto` / `clean all` would run
         // it behind the wrapper.
         self.inner.quits_running_apps()
+    }
+
+    fn supports_item_selection(&self) -> bool {
+        self.inner.supports_item_selection()
+    }
+
+    fn selectable_items(&self) -> Result<Vec<SelectableItem>> {
+        self.inner.selectable_items()
+    }
+
+    fn web_confirmations(
+        &self,
+        selected_items: Option<&[String]>,
+        sub: Option<&str>,
+    ) -> Vec<ConfirmationRequirement> {
+        self.inner.web_confirmations(selected_items, sub)
     }
 }
 
@@ -170,5 +188,57 @@ mod tests {
                 .bytes_freed,
             7
         );
+    }
+
+    #[test]
+    fn manual_only_delegates_item_selection_and_web_confirmations() {
+        struct SelectableStub;
+        impl Cleaner for SelectableStub {
+            fn name(&self) -> &'static str {
+                "selectable"
+            }
+            fn detect(&self) -> ScanResult {
+                ScanResult::new("selectable", ScanStatus::Clean)
+            }
+            fn clean(
+                &self,
+                _: bool,
+                _: &dyn ProgressReporter,
+                _: &CleanOptions,
+            ) -> Result<CleanResult> {
+                Ok(CleanResult::empty("selectable"))
+            }
+            fn supports_item_selection(&self) -> bool {
+                true
+            }
+            fn selectable_items(&self) -> Result<Vec<SelectableItem>> {
+                Ok(vec![SelectableItem {
+                    id: "a".into(),
+                    label: "A".into(),
+                    detail: None,
+                    size_bytes: Some(10),
+                    default_selected: false,
+                    running: false,
+                    warning: None,
+                }])
+            }
+            fn web_confirmations(
+                &self,
+                _: Option<&[String]>,
+                _: Option<&str>,
+            ) -> Vec<ConfirmationRequirement> {
+                vec![ConfirmationRequirement {
+                    id: "c1".into(),
+                    target: "selectable".into(),
+                    title: "Title".into(),
+                    message: "Msg".into(),
+                }]
+            }
+        }
+
+        let wrapped = ManualOnly::new(Box::new(SelectableStub));
+        assert!(wrapped.supports_item_selection());
+        assert_eq!(wrapped.selectable_items().unwrap().len(), 1);
+        assert_eq!(wrapped.web_confirmations(None, None).len(), 1);
     }
 }

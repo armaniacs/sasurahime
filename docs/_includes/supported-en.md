@@ -633,14 +633,15 @@ recent version of each cached artifact.
 2. Reports the total `dir_size` as pruneable.
 
 **How clean works:**
-1. Attempts CLI first: runs `huggingface-cli delete-cache --yes`.
-2. If `huggingface-cli` is not in PATH, falls back to deleting `hub/` contents
-   directly (recreates the `hub/` directory after deletion).
+1. Deletes the resolved `hub/` directory contents directly (recreates the
+   `hub/` directory after deletion).
+2. `huggingface-cli delete-cache` is an interactive-only TUI command with no
+   non-interactive mode, so sasurahime never runs it.
 3. `$HF_HOME` is validated against `is_safe_delete_target` ― unsafe paths cause
    a fallback to the default.
 
 **Safety:** `$HF_HOME` is validated against a blocklist of system paths.
-CLI takes precedence over direct deletion.
+Deletion targets the resolved `hub/` directory only.
 
 ---
 

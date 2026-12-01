@@ -6,6 +6,7 @@
 //! GET /styles.css
 //! GET /api.js
 //! GET /app.js
+//! GET /flow.js
 //! GET /views.js
 //! GET /charts.js
 //! GET /i18n.js
@@ -23,6 +24,7 @@ pub static ASSET_TABLE: &[(&str, &str, &str)] = &[
     ("/styles.css", MIME_CSS, "styles.css"),
     ("/api.js", MIME_JS, "api.js"),
     ("/app.js", MIME_JS, "app.js"),
+    ("/flow.js", MIME_JS, "flow.js"),
     ("/views.js", MIME_JS, "views.js"),
     ("/charts.js", MIME_JS, "charts.js"),
     ("/i18n.js", MIME_JS, "i18n.js"),
@@ -34,6 +36,7 @@ fn embedded_body(url_path: &str) -> Option<&'static str> {
         "/styles.css" => Some(include_str!("assets/styles.css")),
         "/api.js" => Some(include_str!("assets/api.js")),
         "/app.js" => Some(include_str!("assets/app.js")),
+        "/flow.js" => Some(include_str!("assets/flow.js")),
         "/views.js" => Some(include_str!("assets/views.js")),
         "/charts.js" => Some(include_str!("assets/charts.js")),
         "/i18n.js" => Some(include_str!("assets/i18n.js")),
@@ -164,5 +167,251 @@ mod tests {
     fn dev_dir_missing_file_is_not_found() {
         let tmp = tempfile::TempDir::new().unwrap();
         assert!(serve_asset("/app.js", Some(tmp.path())).is_err());
+    }
+
+    #[test]
+    fn assets_contain_no_forbidden_storage_dom_or_external_urls() {
+        let forbidden = [
+            "localStorage",
+            "sessionStorage",
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "eval(",
+            "new Function",
+            "http://",
+            "https://",
+        ];
+        for (path, body) in asset_bodies() {
+            for needle in forbidden {
+                assert!(
+                    !body.contains(needle),
+                    "asset {path} must not contain forbidden substring {needle:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn assets_include_wave2_auth_resume_and_shutdown() {
+        let api_js = embedded_body("/api.js").expect("/api.js");
+        assert!(api_js.contains("/api/auth/resume"));
+        assert!(api_js.contains("X-Sasurahime-Intent"));
+        assert!(api_js.contains("same-origin"));
+        assert!(api_js.contains("/api/server/shutdown"));
+
+        let app_js = embedded_body("/app.js").expect("/app.js");
+        assert!(app_js.contains("resume"));
+
+        let all_bodies: String = asset_bodies()
+            .into_iter()
+            .map(|(_, body)| body)
+            .collect::<Vec<_>>()
+            .join("\n");
+        for marker in ["終了する", "停止を確定する", "サーバーを終了しました"]
+        {
+            assert!(
+                all_bodies.contains(marker),
+                "bundle missing shutdown marker {marker:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn assets_include_wave2_guided_flow_and_japanese_badges() {
+        let all_bodies: String = asset_bodies()
+            .into_iter()
+            .map(|(_, body)| body)
+            .collect::<Vec<_>>()
+            .join("\n");
+        for marker in [
+            "対象を選ぶ",
+            "試算を確認",
+            "実行・結果",
+            "初回スキャンを実行中です",
+            "削除可能のみ",
+            "すべて",
+            "診断タブで確認する",
+            "設定・方針試算",
+            "スキャン・掃除",
+            "履歴・書き出し",
+            "この項目だけ試算",
+            "対象選択に戻る",
+            "削除可能",
+            "クリーン",
+            "未導入",
+            "権限不足",
+            "サイズ非計測",
+            "取得済み",
+            "除外",
+            "失敗",
+            "完了",
+            "実行中",
+            "試算済み",
+            "取り消し",
+            "安全",
+            "中程度",
+            "要注意",
+            "手動確認",
+        ] {
+            assert!(
+                all_bodies.contains(marker),
+                "bundle missing Wave 2 UI marker {marker:?}"
+            );
+        }
+
+        let views_js = embedded_body("/views.js").expect("/views.js");
+        assert!(
+            !views_js.contains("renderJobs("),
+            "views.js must remove the duplicate renderJobs form from #panel-scan"
+        );
+        assert!(
+            views_js.contains("renderPolicyPreview(root, data)"),
+            "views.js must integrate renderPolicyPreview into #panel-config"
+        );
+    }
+
+    #[test]
+    fn assets_include_wave2_live_activity_and_digest_streaming() {
+        let api_js = embedded_body("/api.js").expect("/api.js");
+        assert!(api_js.contains("/api/views/scan/events"));
+        assert!(api_js.contains("/api/batches/"));
+        assert!(api_js.contains("subscribeScanEvents"));
+        assert!(api_js.contains("subscribeBatchEvents"));
+
+        let views_js = embedded_body("/views.js").expect("/views.js");
+        assert!(views_js.contains("/api/views/scan/status"));
+        assert!(views_js.contains("/api/batches"));
+        assert!(views_js.contains("latest_digest"));
+        assert!(views_js.contains("1000"));
+        assert!(!views_js.contains("renderJobs("));
+        assert!(views_js.contains("renderPolicyPreview(root, data)"));
+
+        let all_bodies: String = asset_bodies()
+            .into_iter()
+            .map(|(_, body)| body)
+            .collect::<Vec<_>>()
+            .join("\n");
+        for marker in ["activity-bar", "最終更新:", "待機中", "直近"] {
+            assert!(
+                all_bodies.contains(marker),
+                "bundle missing Wave 2 live activity marker {marker:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn assets_include_wave2_pbi03_item_selection_confirmations_and_results() {
+        let views_js = embedded_body("/views.js").expect("/views.js");
+        for marker in [
+            "/api/targets/",
+            "/items",
+            "/confirm",
+            "/api/jobs/",
+            "confirmed_warnings",
+            "confirmations_required",
+            "skipped_details",
+            "error_summary",
+            "sudo_commands",
+            "apfs-snapshot",
+            "thin",
+        ] {
+            assert!(
+                views_js.contains(marker),
+                "views.js missing Wave 2 PBI 03 marker {marker:?}"
+            );
+        }
+
+        let flow_js = embedded_body("/flow.js").expect("/flow.js");
+        for marker in [
+            "SELECTABLE_ITEM_TARGETS",
+            "MULTI_SELECT_REQUIRED_TARGETS",
+            "dedupeConfirmations",
+            "skippedCategoryLabel",
+        ] {
+            assert!(
+                flow_js.contains(marker),
+                "flow.js missing Wave 2 PBI 03 helper {marker:?}"
+            );
+        }
+
+        let all_bodies: String = asset_bodies()
+            .into_iter()
+            .map(|(_, body)| body)
+            .collect::<Vec<_>>()
+            .join("\n");
+        for marker in [
+            "個別項目を選ぶ",
+            "個別項目を閉じる",
+            "実行前の必須確認",
+            "スキップされた項目の内訳",
+            "権限不足",
+            "使用中",
+            "ゴミ箱移動拒否",
+            "管理者権限 (sudo) が必要な手順",
+            "コピー",
+        ] {
+            assert!(
+                all_bodies.contains(marker),
+                "bundle missing Wave 2 PBI 03 UI marker {marker:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn assets_include_wave2_pbi04_explore_overhaul() {
+        let api_js = embedded_body("/api.js").expect("/api.js");
+        assert!(api_js.contains("/api/explore/events"));
+        assert!(api_js.contains("subscribeExploreEvents"));
+
+        let views_js = embedded_body("/views.js").expect("/views.js");
+        for marker in [
+            "subscribeExploreEvents",
+            "/api/explore/scan",
+            "/api/explore/results",
+            "/api/explore/clean",
+            "/api/explore/reveal",
+            "/api/views/explore-map",
+            "explore-live-notice",
+            "explore-preview-card",
+            "explore-clean-outcome",
+            "dry_run",
+            "uses_trash",
+            "managed_target",
+            "skipped_details",
+        ] {
+            assert!(
+                views_js.contains(marker),
+                "views.js missing Wave 2 PBI 04 marker {marker:?}"
+            );
+        }
+
+        let all_bodies: String = asset_bodies()
+            .into_iter()
+            .map(|(_, body)| body)
+            .collect::<Vec<_>>()
+            .join("\n");
+        for marker in [
+            "探索ルート",
+            "探索を開始する",
+            "管理対象ディレクトリ",
+            "管理対象外ディレクトリ",
+            "管理対象",
+            "未管理",
+            "スキャンタブで開く",
+            "Finderで開く",
+            "試算して削除",
+            "確認して削除を実行する",
+            "ごみ箱へ移動",
+            "完全削除",
+            "自動管理パターン対応表",
+            "探索日時",
+            "探索パターンがありません",
+        ] {
+            assert!(
+                all_bodies.contains(marker),
+                "bundle missing Wave 2 PBI 04 UI marker {marker:?}"
+            );
+        }
     }
 }
