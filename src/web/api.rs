@@ -1863,6 +1863,9 @@ fn handle_jobs_create(req: &RawRequest, state: &AppState) -> RawResponse {
             return resp;
         }
     }
+    if let Err(resp) = ensure_not_serving_browser(req, &target, sub.as_deref(), items.as_deref()) {
+        return resp;
+    }
     match req_bool(&value, "dry_run") {
         Ok(true) => {}
         _ => return bad_request("invalid_body", "invalid body"),
@@ -1994,6 +1997,48 @@ fn handle_jobs_confirm(req: &RawRequest, path: &str, state: &AppState) -> RawRes
     }
 }
 
+/// Targets whose whole-clean run sweeps browser-family cache entries.
+const BROWSER_FAMILY_CARRIER_TARGETS: &[&str] = &["hints", "library-caches", "app-support"];
+
+fn serving_family_hits(
+    family: crate::web::browser::BrowserFamily,
+    target: &str,
+    sub: Option<&str>,
+    items: Option<&[String]>,
+) -> bool {
+    use crate::hint::apps::{browser_family_for_hint_name, browser_family_for_path};
+    let family = family.as_str();
+    if family == "unknown" {
+        return false;
+    }
+    if let Some(sub) = sub {
+        return browser_family_for_hint_name(sub) == Some(family);
+    }
+    if let Some(items) = items {
+        return items
+            .iter()
+            .any(|id| browser_family_for_path(id) == Some(family));
+    }
+    // Bare whole-cleaner job: refuse the known carriers outright. The Web UI
+    // never sends this shape; this is the API backstop (conservative by
+    // design — a whole-clean of these targets would touch the serving
+    // browser's caches).
+    BROWSER_FAMILY_CARRIER_TARGETS.contains(&target)
+}
+
+fn ensure_not_serving_browser(
+    req: &RawRequest,
+    target: &str,
+    sub: Option<&str>,
+    items: Option<&[String]>,
+) -> Result<(), RawResponse> {
+    let family = crate::web::browser::classify_browser(&req.headers);
+    if serving_family_hits(family, target, sub, items) {
+        return Err(conflict("serving_browser"));
+    }
+    Ok(())
+}
+
 fn validate_target_and_sub(
     target: &str,
     sub: Option<&str>,
@@ -2053,6 +2098,9 @@ fn handle_jobs_preview(req: &RawRequest, state: &AppState) -> RawResponse {
         if let Err(resp) = validate_selected_items(&target, item_ids, &state.deps) {
             return resp;
         }
+    }
+    if let Err(resp) = ensure_not_serving_browser(req, &target, sub.as_deref(), items.as_deref()) {
+        return resp;
     }
     let confirmations =
         resolve_confirmations(&target, sub.as_deref(), items.as_deref(), thin, &state.deps);
@@ -2235,6 +2283,14 @@ fn handle_batches_create(req: &RawRequest, state: &AppState) -> RawResponse {
             if let Err(resp) = validate_selected_items(&item.target, item_ids, &state.deps) {
                 return resp;
             }
+        }
+        if let Err(resp) = ensure_not_serving_browser(
+            req,
+            &item.target,
+            item.sub.as_deref(),
+            item.items.as_deref(),
+        ) {
+            return resp;
         }
     }
     let first_target = items[0].target.clone();
@@ -3126,6 +3182,54 @@ mod tests {
         assert_eq!(resp.status, 200);
         let value: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
         assert_eq!(value["serving_browser"], "unknown");
+    }
+
+    #[test]
+    fn jobs_reject_the_serving_browsers_caches() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        // test_state_in の target_list は ["uv"] のみ: ガードはバリデーション
+        // 通過後に置かれるため "hints" はそこで 404 になり 409 が観測できない。
+        // jobs_create_with_valid_sub_previews と同じ型にはめ、hints を受理可能
+        // にしてからガードを検証する。
+        let mut deps = test_deps_in(&tmp);
+        deps.target_list = vec![("hints".to_string(), "Known app hints".to_string())];
+        deps.clean_by_name =
+            Arc::new(|_, _, _, _| Ok(crate::cleaner::CleanResult::freed("hints", 0, false)));
+        let state = test_state_with_deps(deps);
+        let token = state.token.hex();
+        let brave = [("Sec-CH-UA", "\"Brave\";v=\"1.83\"")];
+
+        // 形状①: sub ジョブ
+        let req = request_with_headers(HttpMethod::Post, "/api/jobs", 8471, &token, &brave);
+        let mut req = req;
+        req.body = br#"{"target":"hints","sub":"Brave Browser","dry_run":true}"#.to_vec();
+        let resp = handle_api(&req, &state, 0);
+        assert_eq!(resp.status, 409);
+        assert!(String::from_utf8_lossy(&resp.body).contains("serving_browser"));
+
+        // 形状③: 裸ターゲット (UI は送らないが API は受理する)
+        let req = request_with_headers(HttpMethod::Post, "/api/jobs", 8471, &token, &brave);
+        let mut req = req;
+        req.body = br#"{"target":"hints","dry_run":true}"#.to_vec();
+        let resp = handle_api(&req, &state, 0);
+        assert_eq!(resp.status, 409);
+
+        // 接続中でないファミリーは通る
+        let req = request_with_headers(HttpMethod::Post, "/api/jobs", 8471, &token, &brave);
+        let mut req = req;
+        req.body = br#"{"target":"hints","sub":"Google Chrome","dry_run":true}"#.to_vec();
+        let resp = handle_api(&req, &state, 0);
+        assert_ne!(resp.status, 409);
+
+        // Unknown ヘッダでは何も拒否されない (fail-open)
+        let req = post(
+            "/api/jobs",
+            br#"{"target":"hints","sub":"Brave Browser","dry_run":true}"#.to_vec(),
+            8471,
+            &token,
+        );
+        let resp = handle_api(&req, &state, 0);
+        assert_ne!(resp.status, 409);
     }
 
     #[test]

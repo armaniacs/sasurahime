@@ -281,7 +281,6 @@ pub const MANAGED_BY_HINTS_TAG: &str = "  [managed by hints]";
 /// entries may quit or disrupt the running browser, so the Web UI refuses
 /// them for the browser that is currently serving the page.
 /// Add a new browser by adding rows here — nowhere else.
-#[cfg_attr(not(test), expect(dead_code))] // temporary until the web 409 guard (task 2) calls these
 pub(crate) const BROWSER_FAMILY_PATH_SUFFIXES: &[(&str, &[&str])] = &[
     ("brave", &["BraveSoftware"]),
     ("chrome", &["Google/Chrome"]),
@@ -290,7 +289,6 @@ pub(crate) const BROWSER_FAMILY_PATH_SUFFIXES: &[(&str, &[&str])] = &[
 
 /// Browser family per hint display name (must stay in sync with the
 /// path table above).
-#[cfg_attr(not(test), expect(dead_code))] // temporary until the web 409 guard (task 2) calls these
 pub(crate) const BROWSER_FAMILY_DISPLAY_NAMES: &[(&str, &[&str])] = &[
     ("brave", &["Brave Browser"]),
     ("chrome", &["Google Chrome"]),
@@ -298,7 +296,6 @@ pub(crate) const BROWSER_FAMILY_DISPLAY_NAMES: &[(&str, &[&str])] = &[
 ];
 
 /// Returns the browser family a cache path belongs to, if any.
-#[cfg_attr(not(test), expect(dead_code))] // temporary until the web 409 guard (task 2) calls these
 pub(crate) fn browser_family_for_path(path: &str) -> Option<&'static str> {
     BROWSER_FAMILY_PATH_SUFFIXES
         .iter()
@@ -307,7 +304,6 @@ pub(crate) fn browser_family_for_path(path: &str) -> Option<&'static str> {
 }
 
 /// Returns the browser family a hint display name belongs to, if any.
-#[cfg_attr(not(test), expect(dead_code))] // temporary until the web 409 guard (task 2) calls these
 pub(crate) fn browser_family_for_hint_name(name: &str) -> Option<&'static str> {
     BROWSER_FAMILY_DISPLAY_NAMES
         .iter()
