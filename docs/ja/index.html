@@ -8,10 +8,10 @@ layout: none
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="color-scheme" content="dark" />
   <title>macOS 開発者向けキャッシュクリーナー | sasurahime</title>
-  <meta name="description" content="55個のツールの古いキャッシュを、ひとつのターミナルコマンドからスキャン・選択・削除。" />
-  <meta name="theme-color" content="#0d1117" />
+  <meta name="description" content="56個の開発ツールの古いキャッシュを、ひとつのターミナルコマンドからスキャン・選択・削除。" />
+  <meta name="theme-color" content="#14101a" />
   <meta property="og:title" content="macOS 開発者向けキャッシュクリーナー | sasurahime" />
-  <meta property="og:description" content="55個のツールの古いキャッシュを、ひとつのターミナルコマンドからスキャン・選択・削除。" />
+  <meta property="og:description" content="56個の開発ツールの古いキャッシュを、ひとつのターミナルコマンドからスキャン・選択・削除。" />
   <meta property="og:type" content="website" />
   <meta property="og:locale" content="ja_JP" />
   <meta property="og:url" content="https://armaniacs.github.io/sasurahime/ja/" />
@@ -25,8 +25,9 @@ layout: none
 
 <a class="skip-link" href="#content">メインコンテンツへスキップ</a>
 
+<!-- NAV -->
 <nav aria-label="メインナビゲーション">
-  <span class="nav-logo">sasurahime <span aria-hidden="true">✦</span></span>
+  <span class="nav-logo">sasurahime <span aria-hidden="true">❀</span></span>
   <ul class="nav-links">
     <li><a href="HOWTO-USE">ドキュメント</a></li>
     <li><a href="SUPPORTED">ターゲット一覧</a></li>
@@ -47,69 +48,93 @@ layout: none
 </nav>
 
 <main id="content">
+<!-- HERO -->
+<div class="hero-sky" aria-hidden="true">
+  <svg class="hero-art" viewBox="0 0 600 460" fill="none" focusable="false">
+    <defs>
+      <path id="petal" d="M0 0 C 7 -2 11 -11 5.5 -16.5 L 0 -13.5 L -5.5 -16.5 C -11 -11 -7 -2 0 0 Z"/>
+      <g id="bloom">
+        <use href="#petal"/>
+        <use href="#petal" transform="rotate(72)"/>
+        <use href="#petal" transform="rotate(144)"/>
+        <use href="#petal" transform="rotate(216)"/>
+        <use href="#petal" transform="rotate(288)"/>
+        <circle r="2.6" fill="#e08bb4"/>
+      </g>
+    </defs>
+    <path d="M604 34 C 540 60 500 58 452 92 C 418 116 404 148 366 164 C 340 175 316 172 296 186" stroke="#332847" stroke-width="9" stroke-linecap="round"/>
+    <path d="M452 92 C 448 120 458 142 448 168 C 442 184 430 194 428 210" stroke="#332847" stroke-width="5" stroke-linecap="round"/>
+    <path d="M366 164 C 356 190 362 214 352 238 C 346 252 336 260 334 274" stroke="#332847" stroke-width="4" stroke-linecap="round"/>
+    <path d="M296 186 C 268 196 252 214 226 218" stroke="#332847" stroke-width="4" stroke-linecap="round"/>
+    <use href="#bloom" transform="translate(560 44) scale(1.5)" fill="#f5aacb" opacity="0.95"/>
+    <use href="#bloom" transform="translate(500 76) scale(1.15) rotate(20)" fill="#f5aacb" opacity="0.8"/>
+    <use href="#bloom" transform="translate(448 148) scale(1.35) rotate(-14)" fill="#f9c3da" opacity="0.9"/>
+    <use href="#bloom" transform="translate(414 196) scale(1.05) rotate(30)" fill="#f5aacb" opacity="0.7"/>
+    <use href="#bloom" transform="translate(352 226) scale(1.5) rotate(12)" fill="#f5aacb" opacity="0.95"/>
+    <use href="#bloom" transform="translate(300 262) scale(1.2) rotate(-24)" fill="#f9c3da" opacity="0.85"/>
+    <use href="#bloom" transform="translate(238 214) scale(1)" fill="#f5aacb" opacity="0.75"/>
+    <circle cx="470" cy="120" r="5" fill="#f9c3da" opacity="0.85"/>
+    <circle cx="392" cy="248" r="4" fill="#f9c3da" opacity="0.7"/>
+    <circle cx="252" cy="196" r="3.5" fill="#f9c3da" opacity="0.6"/>
+    <use href="#petal" transform="translate(330 330) rotate(140) scale(0.62)" fill="#f5aacb" opacity="0.4"/>
+    <use href="#petal" transform="translate(418 320) rotate(96) scale(0.5)" fill="#f9c3da" opacity="0.32"/>
+    <use href="#petal" transform="translate(248 300) rotate(170) scale(0.45)" fill="#f5aacb" opacity="0.28"/>
+    <use href="#petal" transform="translate(296 388) rotate(120) scale(0.55)" fill="#f9c3da" opacity="0.22"/>
+  </svg>
+</div>
+
 <div class="hero">
-  <div class="hero-badge">macOS 開発者向けキャッシュクリーナー · Rust 製</div>
   <h1>ディスクを取り戻す。<br><em>ひとコマンドで。</em></h1>
-  <p>uv、Homebrew、mise、Docker、Cargo、Go など 55 個のツールの古いキャッシュを、スキャン・選択・削除。</p>
+  <p class="hero-lede">uv、Homebrew、mise、Docker、Cargo、Go など 56 個のツールの古いキャッシュを、スキャン・選択・削除。</p>
   <div class="hero-cta">
-    <a class="btn-primary" href="https://github.com/armaniacs/sasurahime/releases/latest" target="_blank" rel="noopener">最新リリースをダウンロード</a>
-    <a class="btn-secondary" href="HOWTO-USE">ドキュメントを見る</a>
+    <a class="btn-primary" href="https://github.com/armaniacs/sasurahime/releases/latest" target="_blank" rel="noopener">macOS 向けダウンロード</a>
   </div>
   <pre class="hero-code" tabindex="0" role="region" aria-label="インストールコマンド"><code><span class="prompt" aria-hidden="true">$</span><span class="cmd">brew tap armaniacs/sasurahime</span><br><span class="prompt" aria-hidden="true">$</span><span class="cmd">brew install sasurahime</span></code></pre>
 </div>
 
 <hr class="divider" />
 
+<!-- FEATURES -->
 <section>
   <div class="section-inner">
-    <div class="section-label">機能</div>
     <h2 class="section-title">必要な機能が、すべて揃っています</h2>
     <p class="section-sub">ディスク領域を取り戻すことだけに集中した、無駄のないツールです。</p>
     <div class="features-grid">
       <div class="feature-card">
-        <div class="feature-icon" aria-hidden="true">🎯</div>
-        <h3>55 個のクリーンターゲット</h3>
+        <h3>56 個のクリーンターゲット</h3>
         <p>uv、brew、mise、ブラウザ、cargo、go、pip、npm、yarn、pnpm、docker、rustup、gradle、ollama、Xcode など。</p>
       </div>
       <div class="feature-card">
-        <div class="feature-icon" aria-hidden="true">🖥️</div>
         <h3>インタラクティブ TUI</h3>
-        <p>スペースキーでターゲットを選択し、解放容量を確認してからクリーン。ターミナルを離れずに完結。</p>
+        <p>スペースキーでターゲットを選択し、解放容量を確認してからクリーン。ターミナルを離れずに完結します。</p>
       </div>
       <div class="feature-card">
-        <div class="feature-icon" aria-hidden="true">🗑️</div>
         <h3>デフォルトで安全</h3>
-        <p>削除ファイルは macOS のゴミ箱へ（「戻す」が出ないことがあるため、その場合はゴミ箱からドラッグして復元）。<code>--permanent</code> で完全削除。</p>
+        <p>削除ファイルは macOS のゴミ箱へ。Finder で「戻す」が出ないことがあるため、その場合はゴミ箱からドラッグして復元してください。<code>--permanent</code> で完全削除。</p>
       </div>
       <div class="feature-card">
-        <div class="feature-icon" aria-hidden="true">🔍</div>
         <h3>ドライラン対応</h3>
         <p>すべての clean コマンドで <code>--dry-run</code> を使えば、実際に削除する前に結果をプレビューできます。</p>
       </div>
       <div class="feature-card">
-        <div class="feature-icon" aria-hidden="true">📌</div>
         <h3>mise ピン保護</h3>
-        <p><code>~/.config/mise/config.toml</code> や <code>.mise.toml</code> にピン留めされたバージョンは削除しません。</p>
+        <p><code>~/.config/<wbr>mise/<wbr>config.toml</code> や <code>.mise.toml</code> にピン留めされたバージョンは削除しません。</p>
       </div>
       <div class="feature-card">
-        <div class="feature-icon" aria-hidden="true">⚙️</div>
         <h3>設定ファイル</h3>
-        <p><code>~/.config/sasurahime/config.toml</code> でデフォルト値を設定し、毎日のワークフローをゼロ摩擦に。</p>
+        <p><code>~/.config/<wbr>sasurahime/<wbr>config.toml</code> でデフォルト値を設定し、毎日のワークフローを零摩擦に。</p>
       </div>
       <div class="feature-card">
-        <div class="feature-icon" aria-hidden="true">📊</div>
         <h3>統計と履歴</h3>
         <p><code>sasurahime stats</code> で累計削除量と実行履歴を表示。どれだけディスクを取り戻したかがひと目でわかります。</p>
       </div>
       <div class="feature-card">
-        <div class="feature-icon" aria-hidden="true">⚡</div>
         <h3>並列スキャン</h3>
         <p>全ターゲットを <code>rayon</code> で並列スキャン。待ち時間は最も遅いクリーナーに依存するため、逐次より大幅に高速です。</p>
       </div>
       <div class="feature-card">
-        <div class="feature-icon" aria-hidden="true">📂</div>
         <h3>Xcode 部分削除</h3>
-        <p>DerivedData だけ、Archives だけ、あるいは両方を選んで削除。全部消す必要がないときも安心。</p>
+        <p>DerivedData だけ、Archives だけ、あるいは両方を選んで削除。全部消す必要がないときも安心です。</p>
       </div>
     </div>
   </div>
@@ -117,9 +142,9 @@ layout: none
 
 <hr class="divider" />
 
+<!-- TARGETS -->
 <section>
   <div class="section-inner">
-    <div class="section-label">対応ターゲット</div>
     <h2 class="section-title">スタック全体をカバー</h2>
     <p class="section-sub">完全なリストは <code>sasurahime targets</code> で確認できます。</p>
     <div class="targets-wrap" tabindex="0" role="region" aria-label="カテゴリ別のキャッシュターゲット">
@@ -146,8 +171,8 @@ layout: none
             <td><span class="tag">xcode</span><span class="tag">device-support</span><span class="tag">simulator</span><span class="tag">jetbrains</span><span class="tag">vscode-extensions</span><span class="tag">ios-backup</span></td>
           </tr>
           <tr>
-            <th scope="row">AI/ML / CI</th>
-            <td><span class="tag">huggingface</span><span class="tag">ollama</span><span class="tag">act</span><span class="tag">pre-commit</span></td>
+            <th scope="row">AI / ML / CI</th>
+            <td><span class="tag">ai-agents</span><span class="tag">huggingface</span><span class="tag">ollama</span><span class="tag">act</span><span class="tag">pre-commit</span></td>
           </tr>
           <tr>
             <th scope="row">ログ / その他</th>
@@ -161,9 +186,9 @@ layout: none
 
 <hr class="divider" />
 
+<!-- HOW IT WORKS -->
 <section>
   <div class="section-inner">
-    <div class="section-label">仕組み</div>
     <h2 class="section-title">シンプルな 3 ステップ</h2>
     <p class="section-sub">インストールからクリーンまで、1 分以内に完了します。</p>
     <div class="steps">
@@ -194,15 +219,15 @@ layout: none
 
 <hr class="divider" />
 
+<!-- INSTALL -->
 <section>
   <div class="section-inner">
-    <div class="section-label">インストール</div>
     <h2 class="section-title">今すぐ始める</h2>
     <p class="section-sub">macOS (arm64 または x86_64) が必要です。Homebrew Tap からは自動的にソースビルドされます。</p>
     <pre class="install-block" tabindex="0" role="region" aria-label="Homebrew でのインストール"><code><span class="prompt" aria-hidden="true"># </span>Homebrew 経由（推奨）<br><span class="prompt" aria-hidden="true">$ </span><span class="cmd">brew tap armaniacs/sasurahime</span><br><span class="prompt" aria-hidden="true">$ </span><span class="cmd">brew install sasurahime</span></code></pre>
-    <div class="or-divider">— または —</div>
+    <div class="or-divider">または</div>
     <pre class="install-block" tabindex="0" role="region" aria-label="Cargo でのインストール"><code><span class="prompt" aria-hidden="true"># </span>Cargo 経由<br><span class="prompt" aria-hidden="true">$ </span><span class="cmd">cargo install sasurahime</span></code></pre>
-    <div class="or-divider">— または —</div>
+    <div class="or-divider">または</div>
     <div style="text-align:center">
       <a class="btn-primary" href="https://github.com/armaniacs/sasurahime/releases/latest" target="_blank" rel="noopener">ビルド済みバイナリをダウンロード</a>
     </div>
@@ -211,12 +236,13 @@ layout: none
 
 <hr class="divider" />
 
+<!-- NAME -->
 <section>
-  <div class="section-inner" style="max-width:680px">
-    <div class="section-label">名前の由来</div>
-    <h2 class="section-title">速佐須良比売</h2>
-    <p style="color:var(--text-muted)">
-      <em>sasurahime</em> は、神道の大祓詞（おおはらえのことば）に登場する女神、<strong>速佐須良比売（はやさすらひめ）</strong>にちなんでいます。
+  <div class="name-inner">
+    <div class="name-watermark" aria-hidden="true">夜桜</div>
+    <h2 class="section-title">速佐須良比売（はやさすらひめ）</h2>
+    <p class="name-body">
+      <em>sasurahime</em> は、神道の大祓詞（おおはらえのことば）に登場する女神、<strong>速佐須良比売</strong>にちなんでいます。
       川から海、そして根の国へと穢れを流し、跡形もなく消し去る神です。<br><br>
       つまり、古いキャッシュの究極の消滅者です。
     </p>
@@ -225,6 +251,7 @@ layout: none
 
 </main>
 
+<!-- FOOTER -->
 <footer>
   <p>
     <a href="https://github.com/armaniacs/sasurahime" target="_blank" rel="noopener">GitHub</a> ·
@@ -235,6 +262,17 @@ layout: none
   </p>
   <p style="margin-top:0.5rem">© 2025 sasurahime contributors</p>
 </footer>
+
+<script>
+  /* スクロールしたら透過ナビに面を出す */
+  (function () {
+    var n = document.querySelector('nav');
+    if (!n) return;
+    var update = function () { n.classList.toggle('scrolled', window.scrollY > 24); };
+    window.addEventListener('scroll', update, { passive: true });
+    update();
+  })();
+</script>
 
 </body>
 </html>

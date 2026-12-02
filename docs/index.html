@@ -8,10 +8,10 @@ layout: none
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="color-scheme" content="dark" />
   <title>macOS Developer Cache Cleaner | sasurahime</title>
-  <meta name="description" content="Scan, choose, and wipe stale caches from 55 tools — all from a single terminal command." />
-  <meta name="theme-color" content="#0d1117" />
+  <meta name="description" content="Scan, choose, and wipe stale caches from 56 developer tools, all from a single terminal command." />
+  <meta name="theme-color" content="#14101a" />
   <meta property="og:title" content="macOS Developer Cache Cleaner | sasurahime" />
-  <meta property="og:description" content="Scan, choose, and wipe stale caches from 55 tools — all from a single terminal command." />
+  <meta property="og:description" content="Scan, choose, and wipe stale caches from 56 developer tools, all from a single terminal command." />
   <meta property="og:type" content="website" />
   <meta property="og:locale" content="en_US" />
   <meta property="og:url" content="https://armaniacs.github.io/sasurahime/" />
@@ -27,9 +27,9 @@ layout: none
 
 <!-- NAV -->
 <nav aria-label="Main navigation">
-  <span class="nav-logo">sasurahime <span aria-hidden="true">✦</span></span>
+  <span class="nav-logo">sasurahime <span aria-hidden="true">❀</span></span>
   <ul class="nav-links">
-    <li><a href="HOWTO-USE">HOW TO USE</a></li>
+    <li><a href="HOWTO-USE">How to use</a></li>
     <li><a href="SUPPORTED">Targets</a></li>
     <li><a href="WEB-UI">Web UI</a></li>
     <li>
@@ -49,13 +49,45 @@ layout: none
 
 <main id="content">
 <!-- HERO -->
+<div class="hero-sky" aria-hidden="true">
+  <svg class="hero-art" viewBox="0 0 600 460" fill="none" focusable="false">
+    <defs>
+      <path id="petal" d="M0 0 C 7 -2 11 -11 5.5 -16.5 L 0 -13.5 L -5.5 -16.5 C -11 -11 -7 -2 0 0 Z"/>
+      <g id="bloom">
+        <use href="#petal"/>
+        <use href="#petal" transform="rotate(72)"/>
+        <use href="#petal" transform="rotate(144)"/>
+        <use href="#petal" transform="rotate(216)"/>
+        <use href="#petal" transform="rotate(288)"/>
+        <circle r="2.6" fill="#e08bb4"/>
+      </g>
+    </defs>
+    <path d="M604 34 C 540 60 500 58 452 92 C 418 116 404 148 366 164 C 340 175 316 172 296 186" stroke="#332847" stroke-width="9" stroke-linecap="round"/>
+    <path d="M452 92 C 448 120 458 142 448 168 C 442 184 430 194 428 210" stroke="#332847" stroke-width="5" stroke-linecap="round"/>
+    <path d="M366 164 C 356 190 362 214 352 238 C 346 252 336 260 334 274" stroke="#332847" stroke-width="4" stroke-linecap="round"/>
+    <path d="M296 186 C 268 196 252 214 226 218" stroke="#332847" stroke-width="4" stroke-linecap="round"/>
+    <use href="#bloom" transform="translate(560 44) scale(1.5)" fill="#f5aacb" opacity="0.95"/>
+    <use href="#bloom" transform="translate(500 76) scale(1.15) rotate(20)" fill="#f5aacb" opacity="0.8"/>
+    <use href="#bloom" transform="translate(448 148) scale(1.35) rotate(-14)" fill="#f9c3da" opacity="0.9"/>
+    <use href="#bloom" transform="translate(414 196) scale(1.05) rotate(30)" fill="#f5aacb" opacity="0.7"/>
+    <use href="#bloom" transform="translate(352 226) scale(1.5) rotate(12)" fill="#f5aacb" opacity="0.95"/>
+    <use href="#bloom" transform="translate(300 262) scale(1.2) rotate(-24)" fill="#f9c3da" opacity="0.85"/>
+    <use href="#bloom" transform="translate(238 214) scale(1)" fill="#f5aacb" opacity="0.75"/>
+    <circle cx="470" cy="120" r="5" fill="#f9c3da" opacity="0.85"/>
+    <circle cx="392" cy="248" r="4" fill="#f9c3da" opacity="0.7"/>
+    <circle cx="252" cy="196" r="3.5" fill="#f9c3da" opacity="0.6"/>
+    <use href="#petal" transform="translate(330 330) rotate(140) scale(0.62)" fill="#f5aacb" opacity="0.4"/>
+    <use href="#petal" transform="translate(418 320) rotate(96) scale(0.5)" fill="#f9c3da" opacity="0.32"/>
+    <use href="#petal" transform="translate(248 300) rotate(170) scale(0.45)" fill="#f5aacb" opacity="0.28"/>
+    <use href="#petal" transform="translate(296 388) rotate(120) scale(0.55)" fill="#f9c3da" opacity="0.22"/>
+  </svg>
+</div>
+
 <div class="hero">
-  <div class="hero-badge">macOS Developer Cache Cleaner · Written in Rust</div>
   <h1>Reclaim disk space.<br><em>Effortlessly.</em></h1>
-  <p>Scan, choose, and wipe stale caches from uv, Homebrew, mise, Docker, Cargo, Go, and 55 other tools — all from a single terminal command.</p>
+  <p class="hero-lede">Scan, choose, and wipe stale caches from 56 developer tools, all from a single terminal command.</p>
   <div class="hero-cta">
-    <a class="btn-primary" href="https://github.com/armaniacs/sasurahime/releases/latest" target="_blank" rel="noopener">Download latest release</a>
-    <a class="btn-secondary" href="HOWTO-USE">View Documentation</a>
+    <a class="btn-primary" href="https://github.com/armaniacs/sasurahime/releases/latest" target="_blank" rel="noopener">Download for macOS</a>
   </div>
   <pre class="hero-code" tabindex="0" role="region" aria-label="Install commands"><code><span class="prompt" aria-hidden="true">$</span><span class="cmd">brew tap armaniacs/sasurahime</span><br><span class="prompt" aria-hidden="true">$</span><span class="cmd">brew install sasurahime</span></code></pre>
 </div>
@@ -65,54 +97,44 @@ layout: none
 <!-- FEATURES -->
 <section>
   <div class="section-inner">
-    <div class="section-label">Features</div>
     <h2 class="section-title">Everything you need, nothing you don't</h2>
     <p class="section-sub">A focused tool that does one thing well: get your disk space back.</p>
     <div class="features-grid">
       <div class="feature-card">
-        <div class="feature-icon" aria-hidden="true">🎯</div>
-        <h3>55 Clean Targets</h3>
+        <h3>56 clean targets</h3>
         <p>uv, brew, mise, browsers, cargo, go, pip, npm, yarn, pnpm, docker, rustup, gradle, ollama, Xcode, and more.</p>
       </div>
       <div class="feature-card">
-        <div class="feature-icon" aria-hidden="true">🖥️</div>
         <h3>Interactive TUI</h3>
-        <p>Pick targets with spacebar, preview estimated freed space, then confirm — all without leaving the terminal.</p>
+        <p>Pick targets with spacebar, preview estimated freed space, then confirm, all without leaving the terminal.</p>
       </div>
       <div class="feature-card">
-        <div class="feature-icon" aria-hidden="true">🗑️</div>
-        <h3>Safe by Default</h3>
-        <p>Deleted files go to macOS Trash; Finder may not offer Put Back, so restore by dragging them out. Use <code>--permanent</code> to bypass.</p>
+        <h3>Safe by default</h3>
+        <p>Deleted files go to macOS Trash. Finder may not offer Put Back, so restore by dragging them out. Use <code>--permanent</code> to bypass.</p>
       </div>
       <div class="feature-card">
-        <div class="feature-icon" aria-hidden="true">🔍</div>
-        <h3>Dry-Run Support</h3>
+        <h3>Dry-run support</h3>
         <p>Every clean command supports <code>--dry-run</code> to preview what would be removed before committing.</p>
       </div>
       <div class="feature-card">
-        <div class="feature-icon" aria-hidden="true">📌</div>
-        <h3>mise Pin Protection</h3>
-        <p>Versions pinned in <code>~/.config/mise/config.toml</code> or any <code>.mise.toml</code> are never deleted.</p>
+        <h3>mise pin protection</h3>
+        <p>Versions pinned in <code>~/.config/<wbr>mise/<wbr>config.toml</code> or any <code>.mise.toml</code> are never deleted.</p>
       </div>
       <div class="feature-card">
-        <div class="feature-icon" aria-hidden="true">⚙️</div>
-        <h3>Config File</h3>
-        <p>Set defaults in <code>~/.config/sasurahime/config.toml</code> for a zero-friction daily workflow.</p>
+        <h3>Config file</h3>
+        <p>Set defaults in <code>~/.config/<wbr>sasurahime/<wbr>config.toml</code> for a zero-friction daily workflow.</p>
       </div>
       <div class="feature-card">
-        <div class="feature-icon" aria-hidden="true">📊</div>
-        <h3>Stats & History</h3>
+        <h3>Stats and history</h3>
         <p><code>sasurahime stats</code> shows how much space you've reclaimed over time, with per-run details.</p>
       </div>
       <div class="feature-card">
-        <div class="feature-icon" aria-hidden="true">⚡</div>
-        <h3>Parallel Scan</h3>
-        <p>Scans all targets concurrently via rayon — total scan time is bounded by the slowest cleaner, not the sum.</p>
+        <h3>Parallel scan</h3>
+        <p>Scans all targets concurrently via rayon. Total scan time is bounded by the slowest cleaner, not the sum.</p>
       </div>
       <div class="feature-card">
-        <div class="feature-icon" aria-hidden="true">📂</div>
-        <h3>Partial Xcode Clean</h3>
-        <p>Clean only DerivedData, only Archives, or both — no need to nuke everything when you only need one.</p>
+        <h3>Partial Xcode clean</h3>
+        <p>Clean only DerivedData, only Archives, or both. No need to nuke everything when you only need one.</p>
       </div>
     </div>
   </div>
@@ -123,7 +145,6 @@ layout: none
 <!-- TARGETS -->
 <section>
   <div class="section-inner">
-    <div class="section-label">Supported Targets</div>
     <h2 class="section-title">Covers your whole stack</h2>
     <p class="section-sub">Run <code>sasurahime targets</code> for the complete up-to-date list.</p>
     <div class="targets-wrap" tabindex="0" role="region" aria-label="Cache targets by category">
@@ -150,8 +171,8 @@ layout: none
             <td><span class="tag">xcode</span><span class="tag">device-support</span><span class="tag">simulator</span><span class="tag">jetbrains</span><span class="tag">vscode-extensions</span><span class="tag">ios-backup</span></td>
           </tr>
           <tr>
-            <th scope="row">AI/ML / CI</th>
-            <td><span class="tag">huggingface</span><span class="tag">ollama</span><span class="tag">act</span><span class="tag">pre-commit</span></td>
+            <th scope="row">AI / ML / CI</th>
+            <td><span class="tag">ai-agents</span><span class="tag">huggingface</span><span class="tag">ollama</span><span class="tag">act</span><span class="tag">pre-commit</span></td>
           </tr>
           <tr>
             <th scope="row">Logs / Other</th>
@@ -168,7 +189,6 @@ layout: none
 <!-- HOW IT WORKS -->
 <section>
   <div class="section-inner">
-    <div class="section-label">How It Works</div>
     <h2 class="section-title">Simple 3-step workflow</h2>
     <p class="section-sub">From install to a clean disk in under a minute.</p>
     <div class="steps">
@@ -183,7 +203,7 @@ layout: none
         <div class="step-num">2</div>
         <div>
           <h3>Scan</h3>
-          <p>Run <code>sasurahime scan</code> to see a table of all detected caches and their sizes — no deletion happens.</p>
+          <p>Run <code>sasurahime scan</code> to see a table of all detected caches and their sizes. No deletion happens.</p>
         </div>
       </div>
       <div class="step">
@@ -202,13 +222,12 @@ layout: none
 <!-- INSTALL -->
 <section>
   <div class="section-inner">
-    <div class="section-label">Installation</div>
     <h2 class="section-title">Get started now</h2>
     <p class="section-sub">Requires macOS (arm64 or x86_64). The Homebrew tap builds from source automatically.</p>
     <pre class="install-block" tabindex="0" role="region" aria-label="Install via Homebrew"><code><span class="prompt" aria-hidden="true"># </span>Via Homebrew (recommended)<br><span class="prompt" aria-hidden="true">$ </span><span class="cmd">brew tap armaniacs/sasurahime</span><br><span class="prompt" aria-hidden="true">$ </span><span class="cmd">brew install sasurahime</span></code></pre>
-    <div class="or-divider">— or —</div>
+    <div class="or-divider">or</div>
     <pre class="install-block" tabindex="0" role="region" aria-label="Install via Cargo"><code><span class="prompt" aria-hidden="true"># </span>Via Cargo<br><span class="prompt" aria-hidden="true">$ </span><span class="cmd">cargo install sasurahime</span></code></pre>
-    <div class="or-divider">— or —</div>
+    <div class="or-divider">or</div>
     <div style="text-align:center">
       <a class="btn-primary" href="https://github.com/armaniacs/sasurahime/releases/latest" target="_blank" rel="noopener">Download prebuilt binary</a>
     </div>
@@ -219,12 +238,12 @@ layout: none
 
 <!-- NAME -->
 <section>
-  <div class="section-inner" style="max-width:680px">
-    <div class="section-label">Name</div>
-    <h2 class="section-title">速佐須良比売 — Hayasasurahi-me</h2>
-    <p style="color:var(--text-muted)">
+  <div class="name-inner">
+    <div class="name-watermark" aria-hidden="true">夜桜</div>
+    <h2 class="section-title">速佐須良比売 (Hayasasurahime)</h2>
+    <p class="name-body">
       <em>sasurahime</em> is named after a goddess from the <em>Oharae-no-Kotoba</em> (Great Purification Words) of Shinto tradition.
-      She receives impurities carried downstream — from river to sea to the underworld — and makes them vanish without a trace.<br><br>
+      She receives impurities carried downstream, from river to sea to the underworld, and makes them vanish without a trace.<br><br>
       In other words: the ultimate destructor of stale caches.
     </p>
   </div>
@@ -243,6 +262,17 @@ layout: none
   </p>
   <p style="margin-top:0.5rem">© 2025 sasurahime contributors</p>
 </footer>
+
+<script>
+  /* surface the fixed-height transparent nav once the page scrolls */
+  (function () {
+    var n = document.querySelector('nav');
+    if (!n) return;
+    var update = function () { n.classList.toggle('scrolled', window.scrollY > 24); };
+    window.addEventListener('scroll', update, { passive: true });
+    update();
+  })();
+</script>
 
 </body>
 </html>

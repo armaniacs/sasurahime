@@ -7,7 +7,7 @@
   <title>{{ page.title }} | sasurahime</title>
   {% assign meta_desc = page.description | default: site.description %}
   <meta name="description" content="{{ meta_desc }}" />
-  <meta name="theme-color" content="#0d1117" />
+  <meta name="theme-color" content="#14101a" />
   <meta property="og:title" content="{{ page.title }} | sasurahime" />
   <meta property="og:description" content="{{ meta_desc }}" />
   <meta property="og:type" content="article" />
@@ -95,12 +95,12 @@
       margin: 1.25rem 0 0.4rem;
       color: var(--accent);
     }
-    .doc-body p { margin-bottom: 0.75rem; font-size: 0.9rem; color: var(--text-muted); }
+    .doc-body p { margin-bottom: 0.75rem; font-size: 0.9375rem; color: var(--text-muted); }
     .doc-body p code, .doc-body li code { color: var(--text); }
     .doc-body ul, .doc-body ol {
       padding-left: 1.5rem;
       margin-bottom: 0.75rem;
-      font-size: 0.9rem;
+      font-size: 0.9375rem;
       color: var(--text-muted);
     }
     .doc-body li { margin-bottom: 0.25rem; }
@@ -210,6 +210,15 @@
 </footer>
 
 <script>
+  /* surface the sticky nav once the page scrolls (same as the landing pages) */
+  (function () {
+    var n = document.querySelector('nav');
+    if (!n) return;
+    var update = function () { n.classList.toggle('scrolled', window.scrollY > 24); };
+    window.addEventListener('scroll', update, { passive: true });
+    update();
+  })();
+
   /* S3: explicit language switcher (no inline handlers; data-lang driven).
      Buttons carry data-lang, sections carry details[data-lang]; the two
      scopes are queried separately so they never collide. */
