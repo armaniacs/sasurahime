@@ -136,7 +136,7 @@ Tip ブロックはサイズ降順で最大 **5 件** 表示します。64 MB �
 | `browsers`      | 古い Puppeteer Chrome / Playwright（`ms-playwright*`）ビルド           |
 | `bun`           | `bun pm cache rm`                                                    |
 | `cargo`         | Cargo レジストリキャッシュ + `target/` ディレクトリ                      |
-| `cocoa-pods`    | `pod cache clean --all`                                              |
+| `cocoapods`     | `pod cache clean --all`                                               |
 | `colima`        | Colima VM ディスクキャッシュ（`colima prune --all --force`）            |
 | `conda`         | `conda clean --all -y`                                               |
 | `caches`        | すべての汎用キャッシュ（bun, go, pip, node-gyp, npm, yarn, pnpm）     |

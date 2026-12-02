@@ -42,7 +42,7 @@ sasurahime は **56 のクリーンターゲット** を提供しています。
 | `device-support` | 古い Xcode DeviceSupport ディレクトリ（最新 N を保持） |
 | `simulator` | `xcrun simctl delete unavailable` |
 | `spm` | SwiftPM キャッシュディレクトリ |
-| `cocoa-pods` | `pod cache clean --all` |
+| `cocoapods` | `pod cache clean --all` |
 | `gradle` | Gradle の古いバージョンキャッシュ |
 | `maven` | `mvn dependency:purge-local-repository` |
 | `sbt` | Scala/sbt + Ivy キャッシュ |
@@ -431,7 +431,7 @@ sasurahime は **56 のクリーンターゲット** を提供しています。
 
 ---
 
-## 17. `sasurahime clean cocoa-pods`
+## 17. `sasurahime clean cocoapods`
 
 **カテゴリ:** Sprint 5
 
@@ -1200,7 +1200,7 @@ Time Machine スナップショット（`<date>` は `YYYY-MM-DD-HHMMSS`）。
 | `node-gyp` | `node-gyp` |
 | `org.swift.swiftpm` | `spm` |
 | `JetBrains` | `jetbrains` |
-| `CocoaPods` | `cocoa-pods` |
+| `CocoaPods` | `cocoapods` |
 | `Yarn` | `yarn` |
 | `pip` | `pip` |
 | `go-build` | `go` |

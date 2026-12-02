@@ -137,7 +137,7 @@ Clean a single cache target. Replace `<target>` with one of the names below.
 | `browsers`      | Old Puppeteer Chrome / Playwright (`ms-playwright*`) builds            |
 | `bun`           | `bun pm cache rm`                                                     |
 | `cargo`         | Cargo registry cache + `target/` directories                          |
-| `cocoa-pods`    | `pod cache clean --all`                                               |
+| `cocoapods`     | `pod cache clean --all`                                               |
 | `colima`        | Colima VM disk cache (`colima prune --all --force`)                   |
 | `conda`         | `conda clean --all -y`                                                |
 | `caches`        | All generic caches (bun, go, pip, node-gyp, npm, yarn, pnpm)         |
