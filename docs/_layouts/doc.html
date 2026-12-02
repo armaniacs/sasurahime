@@ -97,6 +97,17 @@
     }
     .doc-body p { margin-bottom: 0.75rem; font-size: 0.9375rem; color: var(--text-muted); }
     .doc-body p code, .doc-body li code { color: var(--text); }
+    /* WIP notice banner (e.g. WEB-UI: feature under active development) */
+    .wip-note {
+      background: rgba(245, 170, 203, 0.09);
+      border-left: 3px solid var(--accent);
+      border-radius: 6px;
+      padding: 0.65rem 0.9rem;
+      margin: 1rem 0 1.25rem;
+      font-size: 0.9rem;
+      color: var(--text-muted);
+    }
+    .wip-note strong { color: var(--accent); }
     .doc-body ul, .doc-body ol {
       padding-left: 1.5rem;
       margin-bottom: 0.75rem;

@@ -3,9 +3,16 @@
 
 <div class="doc-body" markdown="1">
 
-**sasurahime web** opens a local browser UI for everything the TUI can do,
-plus charts and policy previews. It runs only on your machine
-(`http://127.0.0.1`), needs no account, and sends nothing anywhere.
+<p class="wip-note">🚧 <strong>Under development</strong>: sasurahime web is still in active development. Screens, flags, and behavior may change between releases without notice. Found something odd? Please tell us on <a href="https://github.com/armaniacs/sasurahime/issues">GitHub Issues</a>.</p>
+
+**sasurahime web** is a browser UI that mirrors the command-line tool: the same
+scan, targets, history, and doctor views, plus charts, a per-app cleanup
+breakdown, and policy previews that are easier to show on screen than to print
+in a terminal.
+
+It runs only on your machine (`http://127.0.0.1`), needs no account, and sends
+nothing anywhere. Cleanup goes through the exact same safety checks as the CLI,
+with Trash-first removal by default.
 
 ---
 
