@@ -4,6 +4,54 @@ All notable changes to sasurahime will be documented in this file. The format is
 
 ---
 
+## [0.5.1] - 2026-12-02
+
+### Added
+
+- **`sasurahime clean ai-agents`: cleans up Claude Code leftovers
+  in `~/.claude`.** Two candidate families, both age-gated (default
+  30 days): session records (`projects/<encoded-project>/<uuid>.jsonl`
+  plus the sibling `<uuid>/` directory as one unit) are picked
+  interactively with nothing preselected, while cache directories
+  (`shell-snapshots/`, `backups/`, `cache/`, `paste-cache/`,
+  `telemetry/`) are age-checked and preselected. Allowlist-based and
+  fail-closed: settings, credentials, and user-installed files
+  (`skills/`, `plugins/`, `commands/`) never match a candidate,
+  symlinks are refused at every path component, and deletions go
+  through the trash seam with `uchg` handling inherited. Never runs
+  under `--yes`. Override the age with
+  `[cleaner.ai-agents] older_than_days`.
+
+### Changed
+
+- **The in-crate Web UI gets the yozakura theme.** Plum-ink and
+  sakura-pink palette, fixed three-size typography, segment tabs,
+  and a mobile layout; charts pick the theme up through a shared
+  class and the page declares a matching `theme-color`.
+- **The public site matches.** The GitHub Pages site (en/ja) is
+  rebuilt on the same theme, internal links point at real URLs, and
+  the user-facing Japanese docs (Web UI guide, HOW-TO-USE, the
+  SUPPORTED catalog, and the top page) are reworded to align with
+  the actual UI strings.
+
+### Fixed
+
+- **The serving browser's 409 path is complete in the page.**
+  Recommended-item buttons no longer appear on serving-browser rows,
+  and a refused clean of the serving browser's own caches renders
+  its card instead of dead-ending (finishing the 0.5.0 rule end to
+  end).
+- **Bare carrier jobs are judged by the serving family's cache
+  roots.** A carrier job with no explicit targets checks the serving
+  browser family's roots and is refused when the cache root cannot
+  be stat'd, matching the documented run-set and 409 body contract.
+
+### Internal
+
+- Sweep em dashes from the review-scope source files.
+
+---
+
 ## [0.5.0] - 2026-11-29
 
 ### Added
