@@ -31,20 +31,20 @@ Rust 1.70+ と macOS（arm64 または x86_64）が必要です。Linux/Windows 
 
 `sasurahime web` は v0.5.0 以降で使えます。それより前のバージョンでは次節の CLI 手順を使ってください。
 
-1. **ターミナルで起動します。** ブラウザが自動で開き、URL に一度だけ使えるサインインコードが付きます。
+1. ターミナルで起動します。ブラウザが自動で開き、URL に一度だけ使える接続コードが付きます。
    ```bash
    sasurahime web
    ```
 
-2. **ブラウザで走査結果を見ます。** 対象ごとのキャッシュ量と、削除できる量の合計が表示されます。
+2. ブラウザでスキャン結果を見ます。ターゲットごとのキャッシュ量と、削除できる量の合計が表示されます。
 
-3. **対象を選び、まず `dry_run` で削除内容を確かめます。**
+3. ターゲットを選び、まず **試算** で削除内容を確かめます。
 
-4. **内容に納得してから確定を押します。** 削除したファイルは既定で macOS のゴミ箱に入るので、Finder から復元できます。
+4. 内容に納得してから**まとめて確認して削除**を押します。削除したファイルは既定で macOS のゴミ箱に入るので、Finder から復元できます。
 
 停止はターミナルで `Ctrl-C` を押します。待ち受けるのは `127.0.0.1` だけで、外部への送信はありません。
 
-詳しくは [Web UI]({% if page.lang == 'ja' %}{{ '/ja/WEB-UI' | relative_url }}{% else %}{{ '/WEB-UI' | relative_url }}{% endif %}) を参照してください。
+詳しくは [Web UI]({% if page.lang == 'ja' %}{{ '/ja/WEB-UI.html' | relative_url }}{% else %}{{ '/WEB-UI.html' | relative_url }}{% endif %}) を参照してください。
 
 ---
 
@@ -52,17 +52,17 @@ Rust 1.70+ と macOS（arm64 または x86_64）が必要です。Linux/Windows 
 
 ターミナルだけで済ませたいときや、スクリプトに組み込むときは次の手順を使います。
 
-1. **スキャンして、何がディスクを使っているかを確かめる（削除はしない）:**
+1. スキャンして、何がディスクを使っているかを確かめる（削除はしない）:
    ```bash
    sasurahime scan
    ```
 
-2. **削除前にプレビュー:**
+2. 削除前にプレビュー:
    ```bash
    sasurahime clean brew --dry-run
    ```
 
-3. **対象を指定してクリーン:**
+3. ターゲットを指定してクリーン:
    ```bash
    sasurahime clean brew
    ```
@@ -83,7 +83,7 @@ sasurahime web --port 8080    # ポートを固定する (既定は空きポー�
 sasurahime web --frozen       # 読み取り専用モード: 閲覧と試算は動き、変更は拒否する
 ```
 
-詳しくは [Web UI]({% if page.lang == 'ja' %}{{ '/ja/WEB-UI' | relative_url }}{% else %}{{ '/WEB-UI' | relative_url }}{% endif %}) を参照してください。
+詳しくは [Web UI]({% if page.lang == 'ja' %}{{ '/ja/WEB-UI.html' | relative_url }}{% else %}{{ '/WEB-UI.html' | relative_url }}{% endif %}) を参照してください。
 
 ### `sasurahime scan`
 
@@ -121,7 +121,7 @@ Quit Claude (desktop) and clear cache? (428 MB will be freed, delete ~/Library/A
 
 `y` と答えると `osascript` でアプリを終了し、キャッシュを削除し、適切であれば再起動します。`n`（または Enter）でスキップします。自動再起動しないアプリ（Slack、Zoom、Claude）は手動で再起動してください。
 
-Tip ブロックはサイズ降順で最大 **5 件** 表示します。64 MB 未満（ログは 1 MB 未満）のエントリは非表示。GeoServices など OS 管理のキャッシュは常に除外されます。
+Tip ブロックはサイズ降順で最大 **5 件** 表示します。64 MB 未満（ログは 1 MB 未満）のエントリは表示されません。GeoServices など OS 管理のキャッシュは常に除外されます。
 
 ### `sasurahime clean <target>`
 
@@ -226,7 +226,7 @@ Select unmanaged entries to inspect:
   [ ] ~/Library/Application Support/Spotify   3.2 GB
 ```
 
-出力は2つのセクションに分かれています：
+出力は2つのセクションに分かれています。
 
 - **Managed（管理済み）**: sasurahime にクリーン方法が登録されているパス。エントリを選択すると即座に `sasurahime clean <target>` を実行します。クリーン後はテーブルが更新されたサイズで再表示されます。
 - **Not managed（未管理）**: それ以外のすべて。エントリを選択するとフルパスを表示（コピー用）し、Finder でフォルダを開くか確認します。
@@ -352,7 +352,7 @@ sasurahime clean logs --keep-days 14
 
 ### `--permanent`
 
-ゴミ箱を経由せず、ファイルを完全に削除します。デフォルトではすべてのクリーナーは安全のため削除ファイルを macOS のゴミ箱に送ります。
+ゴミ箱を経由せず、ファイルを完全に削除します。デフォルトではすべてのクリーナーは安全のため削除したファイルを macOS のゴミ箱に送ります。
 
 ```bash
 # uv キャッシュを完全に削除（ゴミ箱を経由しない）
@@ -425,7 +425,7 @@ path = "~/work/.cache"
 
 カスタムターゲットは `scan` や TUI で通常のクリーナーと同様に表示されます。
 `sasurahime clean my-project` で個別にクリーンできます。ディレクトリの
-中身のみ削除され（ルートディレクトリは維持）、`uchg` フラグは自動処理されます。
+中身のみ削除され（ルートディレクトリは維持）、`uchg` フラグは自動的に処理されます。
 
 ### 例：クリーナーごとのフィルタ
 
@@ -448,7 +448,7 @@ older_than_days = 14
 効かないフィルタは起動時に stderr へ 1 回だけまとめて表示されます。対象は
 コマンドベースのクリーナー（uv, brew, bun 等）、対話型のクリーナー
 （orphan-containers, library-caches, app-support）、`logs` の
-`larger_than_mb`、存在しないクリーナー名です。例:
+`larger_than_mb`、存在しないクリーナー名です。
 
     [config] some [cleaner.*] settings have no effect:
       - [docker] older_than_days: this cleaner has no per-cleaner filters
@@ -509,7 +509,7 @@ exclude = ["access.log"]
 
 ### ゴミ箱モード（デフォルト）
 
-デフォルトでは削除されたすべてのファイルが macOS のゴミ箱に送られます。以下を行わない限り、完全に消去されることはありません：
+デフォルトでは削除されたすべてのファイルが macOS のゴミ箱に送られます。以下を行わない限り、完全に消去されることはありません。
 
 - `--permanent` フラグを渡す
 - `~/.config/sasurahime/config.toml` で `trash_mode = false` を設定する
@@ -518,11 +518,11 @@ exclude = ["access.log"]
 
 ### まず `--dry-run`
 
-すべての `clean` サブコマンドは `--dry-run` をサポートしています。削除前に必ずプレビューしましょう。`--dry-run` 使用時の副作用ゼロは CI で検証済みです。
+すべての `clean` サブコマンドは `--dry-run` をサポートしています。削除前に必ずプレビューしましょう。`--dry-run` 実行時に副作用がないことは CI で検証済みです。
 
 ### `.mise.toml` のピン留め
 
-mise ランタイムの削除は、バージョンを削除する前にグローバルの `~/.config/mise/config.toml` と HOME 下のすべての `.mise.toml`（最大深さ 5）をクロスチェックします。これらのファイルのいずれかに固定 (pinned) されているバージョンは決して削除されません。
+mise ランタイムの削除はバージョンを削除する前にグローバルの `~/.config/mise/config.toml` と HOME 下のすべての `.mise.toml`（最大深さ 5）をクロスチェックします。これらのファイルのいずれかに固定 (pinned) されているバージョンは決して削除されません。
 
 ### macOS 不変フラグ（`uchg`）
 
@@ -550,7 +550,7 @@ mise ランタイムの削除は、バージョンを削除する前にグロー
 ## 実行例
 
 ```bash
-# ブラウザで走査結果を見て掃除する
+# ブラウザでスキャン結果を見て掃除する
 sasurahime web
 
 # 回収可能な容量の概要を表示
@@ -584,7 +584,7 @@ sasurahime
 
 ---
 
-📖 関連ドキュメント: [対応ターゲット一覧]({% if page.lang == 'ja' %}{{ '/ja/SUPPORTED' | relative_url }}{% else %}{{ '/SUPPORTED' | relative_url }}{% endif %}) · [ターゲット追加方法]({% if page.lang == 'ja' %}{{ '/ja/HOWTO-ADD-target' | relative_url }}{% else %}{{ '/HOWTO-ADD-target' | relative_url }}{% endif %}) · [Web UI]({% if page.lang == 'ja' %}{{ '/ja/WEB-UI' | relative_url }}{% else %}{{ '/WEB-UI' | relative_url }}{% endif %})
+関連ドキュメント: [対応ターゲット一覧]({% if page.lang == 'ja' %}{{ '/ja/SUPPORTED.html' | relative_url }}{% else %}{{ '/SUPPORTED.html' | relative_url }}{% endif %}) · [ターゲット追加方法]({% if page.lang == 'ja' %}{{ '/ja/HOWTO-ADD-target.html' | relative_url }}{% else %}{{ '/HOWTO-ADD-target.html' | relative_url }}{% endif %}) · [Web UI]({% if page.lang == 'ja' %}{{ '/ja/WEB-UI.html' | relative_url }}{% else %}{{ '/WEB-UI.html' | relative_url }}{% endif %})
 
 </div>
 
