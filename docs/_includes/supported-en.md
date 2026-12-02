@@ -43,7 +43,7 @@ The target list is generated from the `define_cleaners!` definition table in
 | `device-support` | Old Xcode DeviceSupport dirs (keeps recent N) |
 | `simulator` | `xcrun simctl delete unavailable` |
 | `spm` | SwiftPM cache dirs |
-| `cocoa-pods` | `pod cache clean --all` |
+| `cocoapods` | `pod cache clean --all` |
 | `gradle` | Old Gradle version caches |
 | `maven` | `mvn dependency:purge-local-repository` |
 | `sbt` | Scala/sbt + Ivy cache |
@@ -489,7 +489,7 @@ local runner cache (`~/.cache/act/`, or `$ACT_CACHE_DIR` if set).
 
 ---
 
-## 17. `sasurahime clean cocoa-pods`
+## 17. `sasurahime clean cocoapods`
 
 **Category:** Sprint 5
 
@@ -1347,7 +1347,7 @@ the per-app directories directly under `~/Library/Caches/`.
 | `node-gyp` | `node-gyp` |
 | `org.swift.swiftpm` | `spm` |
 | `JetBrains` | `jetbrains` |
-| `CocoaPods` | `cocoa-pods` |
+| `CocoaPods` | `cocoapods` |
 | `Yarn` | `yarn` |
 | `pip` | `pip` |
 | `go-build` | `go` |
@@ -1406,7 +1406,7 @@ Apple-provided folders and vendor parent folders (`Google`, `Microsoft`,
 
 **What it removes:** Leftovers that [Claude Code](https://claude.com/claude-code)
 accumulates under `~/.claude`. There are two candidate families, and only
-entries strictly older than keep_days (default 30 days) become candidates:
+entries strictly older than `older_than_days` (default 30 days) become candidates:
 
 - **Session recordings:** `projects/<encoded-project>/<uuid>.jsonl` plus the
   sibling `<uuid>/` directory (`subagents/`, `tool-results/`, and similar).
