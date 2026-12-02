@@ -3,7 +3,7 @@
 
 <div class="doc-body" markdown="1">
 
-sasurahime provides **55 clean targets**. Every target supports both `detect`
+sasurahime provides **56 clean targets**. Every target supports both `detect`
 (read-only, no side effects) and `clean` (removal). All `clean` subcommands
 accept `--dry-run`. Only caches and old versions are removed ― active runtimes
 and packages are never touched.
@@ -67,6 +67,7 @@ The target list is generated from the `define_cleaners!` definition table in
 | `orphan-containers` | Leftover `~/Library/Containers` and `~/Library/Group Containers` of uninstalled apps - interactive only, never in `--yes` |
 | `library-caches` | `~/Library/Caches/` per-app listing; known app caches removable - interactive only, never in `--yes` |
 | `app-support` | Cache dirs of known apps in `~/Library/Application Support/` - interactive only, never in `--yes` |
+| `ai-agents` | Claude Code leftovers in `~/.claude` (old sessions + caches) - interactive only, never in `--yes` |
 | `trash` | Reports `~/.Trash` size (scan only) |
 
 ---
@@ -1399,7 +1400,66 @@ Apple-provided folders and vendor parent folders (`Google`, `Microsoft`,
 
 ---
 
-## 52. `sasurahime stats`
+## 52. `sasurahime clean ai-agents`
+
+**Category:** AI agents
+
+**What it removes:** Leftovers that [Claude Code](https://claude.com/claude-code)
+accumulates under `~/.claude`. There are two candidate families, and only
+entries strictly older than keep_days (default 30 days) become candidates:
+
+- **Session recordings:** `projects/<encoded-project>/<uuid>.jsonl` plus the
+  sibling `<uuid>/` directory (`subagents/`, `tool-results/`, and similar).
+  One candidate is the jsonl + its sibling directory as a single unit, and
+  **only sessions you explicitly select** are removed. Sessions are never
+  pre-selected in the choice UI.
+- **Caches:** files in `shell-snapshots/` and `.claude.json.backup.*` files in
+  `backups/` are aged per file; the `cache/`, `paste-cache/` and `telemetry/`
+  directories are aged as a whole (their newest content). Aged caches are
+  pre-selected in the choice UI.
+
+**How detect works:**
+1. Without `~/.claude`, reports "not found".
+2. Walks only the allowlisted shapes and sums the candidate sizes.
+3. With no candidates reports clean, otherwise pruneable with the total.
+
+**How clean works:**
+1. `--dry-run` lists the candidates and exits.
+2. Otherwise opens `dialoguer::MultiSelect` with the aged caches pre-selected
+   and the sessions unselected.
+3. Only the selected candidates are moved to the Trash (`--permanent` deletes
+   them instead).
+4. With a non-TTY stdin the selection is skipped and nothing is removed.
+
+**Retention override:**
+
+```toml
+[cleaner.ai-agents]
+older_than_days = 14
+```
+
+The default is 30 days. When a run-level global age filter also applies
+(`sasurahime clean --older-than N`, or the `auto` policy), the stricter
+(larger) value wins.
+
+**Safety:**
+- Allowlist only, fail-closed: settings and credentials at the root of
+  `~/.claude` (`.claude.json`, `.credentials.json`, `settings.json`, and
+  similar) as well as user-installed content (`skills/`, `plugins/`,
+  `commands/`, and similar) match no shape, never become candidates and are
+  never deleted.
+- `..`, absolute paths and symbolic links are rejected; a symlink is rejected
+  at any path component.
+- **Never runs under `--yes`.** Interactive or Web UI only; a non-TTY
+  invocation removes nothing.
+- `debug/`, `statsig/`, `file-history/` and similar trees are not candidates.
+  Only caches that Claude Code regenerates automatically and the old session
+  recordings you select are ever removed.
+- `--dry-run` has no side effects.
+
+---
+
+## 53. `sasurahime stats`
 
 **Category:** Sprint 5
 

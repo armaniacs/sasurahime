@@ -1,3 +1,4 @@
+pub mod ai_agents;
 pub mod apfs_snapshot;
 pub mod app_support;
 pub mod brew;

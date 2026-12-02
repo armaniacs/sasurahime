@@ -3,7 +3,7 @@
 
 <div class="doc-body" markdown="1">
 
-sasurahime は **55 のクリーンターゲット** を提供しています。すべてのターゲットは
+sasurahime は **56 のクリーンターゲット** を提供しています。すべてのターゲットは
 `detect`（読み取り専用、副作用なし）と `clean`（削除）の両方に対応しており、
 すべての `clean` サブコマンドは `--dry-run` をサポートしています。
 削除されるのはキャッシュや古いバージョンのみで、現在使用中のランタイムやパッケージには触れません。
@@ -66,6 +66,7 @@ sasurahime は **55 のクリーンターゲット** を提供しています。
 | `orphan-containers` | アンインストール済みアプリの `~/Library/Containers` と `~/Library/Group Containers` の残骸（対話的のみ、`--yes` では非実行） |
 | `library-caches` | `~/Library/Caches/` のアプリ別一覧。既知アプリのキャッシュのみ削除可能（対話的のみ、`--yes` では非実行） |
 | `app-support` | `~/Library/Application Support/` 内の既知アプリのキャッシュ（対話的のみ、`--yes` では非実行） |
+| `ai-agents` | Claude Code の残骸 `~/.claude`（古いセッション記録とキャッシュ。対話的のみ、`--yes` では非実行） |
 | `trash` | `~/.Trash` のサイズを報告（スキャンのみ） |
 
 ---
@@ -1250,7 +1251,60 @@ Local Storage、ワークスペースには一切触れません。
 
 ---
 
-## 52. `sasurahime stats`
+## 52. `sasurahime clean ai-agents`
+
+**カテゴリ:** AI エージェント
+
+**削除対象:** [Claude Code](https://claude.com/claude-code) が `~/.claude` に
+溜める残骸。候補は 2 系統あり、どちらも keep_days(既定 30 日)より古いものだけが
+対象です。
+
+- **セッション記録:** `projects/<エンコード済みプロジェクト>/<uuid>.jsonl` と、
+  同じ uuid の兄弟ディレクトリ `<uuid>/`(`subagents/`、`tool-results/` など)。
+  1 候補 = jsonl + 兄弟ディレクトリの 1 単位で、**対話選択したものだけ**を
+  削除します。選択画面で未選択が既定です。
+- **キャッシュ系:** `shell-snapshots/` と `backups/`(`.claude.json.backup.*` のみ)
+  はファイルごとに、`cache/`、`paste-cache/`、`telemetry/` はディレクトリ全体で
+  年齢判定します。候補は選択画面で選択済みが既定です。
+
+**detect の動作:**
+1. `~/.claude` が無い場合は「未導入」を返します。
+2. 許可リストに一致する候補だけを走査し、合計サイズを測ります。
+3. 候補が 0 件なら「クリーン」、1 件以上あれば「要確認(合計)」を返します。
+
+**clean の動作:**
+1. `--dry-run` は候補を表示して終了します。
+2. それ以外は `dialoguer::MultiSelect` を開きます。キャッシュ候補は選択済み、
+   セッション候補は未選択が既定です。
+3. 選択した候補だけをゴミ箱へ移動します(`--permanent` では完全削除)。
+4. 非 TTY では選択がスキップされ、何も削除しません。
+
+**keep_days の上書き:**
+
+```toml
+[cleaner.ai-agents]
+older_than_days = 14
+```
+
+既定は 30 日です。`sasurahime clean --older-than N` や `auto` のポリシーなど、
+実行時の全体フィルタと併用した場合は厳しい方(大きい日数)が採用されます。
+
+**安全性:**
+- 許可リスト方式(フェイルクローズド)。`~/.claude` 直下の設定と認証
+  (`.claude.json`、`.credentials.json`、`settings.json` など)も、ユーザー導入物
+  (`skills/`、`plugins/`、`commands/` など)も許可形状に一致しないため候補に
+  上がらず、絶対に削除されません。
+- `..`、絶対パス、シンボリックリンクは拒否します。シンボリックリンクはパスの
+  どの要素にあっても拒否します。
+- **`--yes` では決して実行されません。** 対話または Web UI からのみ実行できます。
+- `debug/`、`statsig/`、`file-history/` などは削除候補に含まれません。削除して
+  よいのは、Claude Code が自動で再生成するキャッシュと、対話で選んだ古い
+  セッション記録だけです。
+- `--dry-run` は副作用ゼロです。
+
+---
+
+## 53. `sasurahime stats`
 
 **カテゴリ:** Sprint 5
 
