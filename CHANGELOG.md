@@ -4,6 +4,24 @@ All notable changes to sasurahime will be documented in this file. The format is
 
 ---
 
+## [Unreleased]
+
+### Fixed
+
+- **Docs pointed at a command that does not exist.** The SUPPORTED
+  catalog (en/ja), HOW-TO-USE (en/ja), and the site tag chips all said
+  `sasurahime clean cocoa-pods`; the actual target name is `cocoapods`
+  (verified against `sasurahime targets`).
+
+### Changed
+
+- **The Japanese ai-agents docs use the code's names.** The section now
+  references the real config key `older_than_days` (not `keep_days`,
+  which belongs to `[logs]`) and the scan statuses `NotFound`, `Clean`,
+  and `Pruneable`, matching the English section.
+
+---
+
 ## [0.5.1] - 2026-12-02
 
 ### Added
