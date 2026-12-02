@@ -48,14 +48,13 @@ export function renderTimeseries(container, timeseries) {
   axis.setAttribute("y1", String(height - pad));
   axis.setAttribute("x2", String(width - pad));
   axis.setAttribute("y2", String(height - pad));
-  axis.setAttribute("stroke", "#333c48");
+  axis.setAttribute("class", "chart-axis");
   svg.appendChild(axis);
 
   const topLabel = document.createElementNS(SVG_NS, "text");
   topLabel.setAttribute("x", String(pad));
   topLabel.setAttribute("y", String(14));
-  topLabel.setAttribute("fill", "#a7b0bd");
-  topLabel.setAttribute("font-size", "11");
+  topLabel.setAttribute("class", "chart-label");
   topLabel.textContent = formatBytes(max);
   svg.appendChild(topLabel);
 
@@ -70,7 +69,8 @@ export function renderTimeseries(container, timeseries) {
     rect.setAttribute("y", String(y));
     rect.setAttribute("width", String(barW));
     rect.setAttribute("height", String(Math.max(h, 1)));
-    rect.setAttribute("fill", "#6aa8ff");
+    rect.setAttribute("class", "chart-bar");
+    rect.setAttribute("rx", "3");
     const title = document.createElementNS(SVG_NS, "title");
     title.textContent = String(row.day) + " " + formatBytes(v);
     rect.appendChild(title);
@@ -79,8 +79,7 @@ export function renderTimeseries(container, timeseries) {
       const label = document.createElementNS(SVG_NS, "text");
       label.setAttribute("x", String(x));
       label.setAttribute("y", String(height - 8));
-      label.setAttribute("fill", "#a7b0bd");
-      label.setAttribute("font-size", "9");
+      label.setAttribute("class", "chart-label");
       label.textContent = shortDay(String(row.day));
       svg.appendChild(label);
     }

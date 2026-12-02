@@ -339,6 +339,9 @@ define_cleaners! {
     AppSupport : "app-support" => "Cache dirs of known apps in ~/Library/Application Support (interactive)";
     (|home, _config| cleaners::app_support::AppSupportCleaner::new(home, Box::new(SystemCommandRunner))),
 
+    AiAgents : "ai-agents" => "Claude Code leftovers in ~/.claude - old sessions (interactive) and caches";
+    (|home, config| cleaners::ai_agents::AiAgentsCleaner::new(home, Box::new(SystemCommandRunner)).with_config(config)),
+
     ;
     Caches : "caches"
         => "Clean all generic caches (bun, go, pip, node-gyp, npm, yarn, pnpm)" ;
@@ -2386,6 +2389,7 @@ mod tests {
         "device-support",
         "ios-backup",
         "apfs-snapshot",
+        "ai-agents",
     ];
 
     fn names_of(cleaners: &[Box<dyn cleaner::Cleaner>]) -> Vec<&'static str> {
@@ -2483,6 +2487,10 @@ mod tests {
         // purpose (never Safe): hint cleaning quits running apps and removes
         // their caches, so it never runs unattended.
         ("hints", cleaner::Risk::Moderate),
+        // PBI 2026-12-02-01: Claude Code leftovers. Moderate on purpose
+        // (never Safe): session recordings are user-visible data and the
+        // session family is selection-only, so it never runs unattended.
+        ("ai-agents", cleaner::Risk::Moderate),
     ];
 
     #[test]

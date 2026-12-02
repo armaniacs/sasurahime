@@ -592,6 +592,10 @@ mod tests {
                 include_str!("cleaners/app_support.rs"),
             ),
             (
+                "cleaners/ai_agents.rs",
+                include_str!("cleaners/ai_agents.rs"),
+            ),
+            (
                 "cleaners/ios_backup.rs",
                 include_str!("cleaners/ios_backup.rs"),
             ),
@@ -676,6 +680,10 @@ mod tests {
             (
                 "cleaners/app_support.rs",
                 include_str!("cleaners/app_support.rs"),
+            ),
+            (
+                "cleaners/ai_agents.rs",
+                include_str!("cleaners/ai_agents.rs"),
             ),
             ("cleaners/brew.rs", include_str!("cleaners/brew.rs")),
             ("cleaners/browser.rs", include_str!("cleaners/browser.rs")),
