@@ -45,7 +45,7 @@ Requires Rust 1.70+ and macOS (arm64 or x86_64). No Linux/Windows support.
 
 Stop the server with `Ctrl-C` in the terminal. It listens on `127.0.0.1` only and sends nothing anywhere.
 
-See [Web UI]({{ '/WEB-UI' | relative_url }}) for details.
+See [Web UI]({{ '/WEB-UI.html' | relative_url }}) for details.
 
 ---
 
@@ -84,7 +84,7 @@ sasurahime web --port 8080    # fixed port (default is an empty one picked by th
 sasurahime web --frozen       # read-only mode: browsing and previews work, changes are refused
 ```
 
-See [Web UI]({{ '/WEB-UI' | relative_url }}) for details.
+See [Web UI]({{ '/WEB-UI.html' | relative_url }}) for details.
 
 ### `sasurahime scan`
 
@@ -621,7 +621,7 @@ sasurahime
 
 ---
 
-📖 See also: [Supported Targets]({{ '/SUPPORTED' | relative_url }}) · [How to Add a Target]({{ '/HOWTO-ADD-target' | relative_url }}) · [Web UI]({{ '/WEB-UI' | relative_url }})
+📖 See also: [Supported Targets]({{ '/SUPPORTED.html' | relative_url }}) · [How to Add a Target]({{ '/HOWTO-ADD-target.html' | relative_url }}) · [Web UI]({{ '/WEB-UI.html' | relative_url }})
 
 </div>
 

@@ -44,7 +44,7 @@ Rust 1.70+ と macOS（arm64 または x86_64）が必要です。Linux/Windows 
 
 停止はターミナルで `Ctrl-C` を押します。待ち受けるのは `127.0.0.1` だけで、外部への送信はありません。
 
-詳しくは [Web UI]({% if page.lang == 'ja' %}{{ '/ja/WEB-UI' | relative_url }}{% else %}{{ '/WEB-UI' | relative_url }}{% endif %}) を参照してください。
+詳しくは [Web UI]({% if page.lang == 'ja' %}{{ '/ja/WEB-UI.html' | relative_url }}{% else %}{{ '/WEB-UI.html' | relative_url }}{% endif %}) を参照してください。
 
 ---
 
@@ -83,7 +83,7 @@ sasurahime web --port 8080    # ポートを固定する (既定は空きポー�
 sasurahime web --frozen       # 読み取り専用モード: 閲覧と試算は動き、変更は拒否する
 ```
 
-詳しくは [Web UI]({% if page.lang == 'ja' %}{{ '/ja/WEB-UI' | relative_url }}{% else %}{{ '/WEB-UI' | relative_url }}{% endif %}) を参照してください。
+詳しくは [Web UI]({% if page.lang == 'ja' %}{{ '/ja/WEB-UI.html' | relative_url }}{% else %}{{ '/WEB-UI.html' | relative_url }}{% endif %}) を参照してください。
 
 ### `sasurahime scan`
 
@@ -584,7 +584,7 @@ sasurahime
 
 ---
 
-📖 関連ドキュメント: [対応ターゲット一覧]({% if page.lang == 'ja' %}{{ '/ja/SUPPORTED' | relative_url }}{% else %}{{ '/SUPPORTED' | relative_url }}{% endif %}) · [ターゲット追加方法]({% if page.lang == 'ja' %}{{ '/ja/HOWTO-ADD-target' | relative_url }}{% else %}{{ '/HOWTO-ADD-target' | relative_url }}{% endif %}) · [Web UI]({% if page.lang == 'ja' %}{{ '/ja/WEB-UI' | relative_url }}{% else %}{{ '/WEB-UI' | relative_url }}{% endif %})
+📖 関連ドキュメント: [対応ターゲット一覧]({% if page.lang == 'ja' %}{{ '/ja/SUPPORTED.html' | relative_url }}{% else %}{{ '/SUPPORTED.html' | relative_url }}{% endif %}) · [ターゲット追加方法]({% if page.lang == 'ja' %}{{ '/ja/HOWTO-ADD-target.html' | relative_url }}{% else %}{{ '/HOWTO-ADD-target.html' | relative_url }}{% endif %}) · [Web UI]({% if page.lang == 'ja' %}{{ '/ja/WEB-UI.html' | relative_url }}{% else %}{{ '/WEB-UI.html' | relative_url }}{% endif %})
 
 </div>
 
