@@ -22,10 +22,13 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 pub use super::jobs::format_event;
 use super::jobs::{
     safe_display_name, BatchItemResult, BatchItemSpec, DigestCollector, ErrorSummary,
-    ExploreCleanPreviewItem, ExploreItemView, PreviewSummary, ProgressDigest, SkippedDetail,
+    ExploreCleanPreviewItem, ExploreItemView, JobRegistry, PreviewSummary, ProgressDigest,
+    SkippedDetail,
 };
 use super::{invoke_clean, AppState, ScanSnapshot, WebCleanParams, WebDeps};
-use crate::cleaner::{Cleaner, ConfirmationRequirement, DeleteError, SkipCause, SkippedEntry};
+use crate::cleaner::{
+    CleanResult, Cleaner, ConfirmationRequirement, DeleteError, SkipCause, SkippedEntry,
+};
 use crate::web::http::{self, HttpMethod, RawRequest, RawResponse, WebError};
 
 fn err(status: u16, code: &str, message: &str) -> RawResponse {
@@ -283,6 +286,29 @@ where
     }
 }
 
+/// Runs `work` on the calling thread inside a scoped heartbeat: a background
+/// thread feeds collector digests to `on_digest` every 200 ms until the work
+/// finishes (or a stop is requested), then is joined before returning.
+fn run_with_heartbeat<T, F, G>(
+    state: &AppState,
+    collector: &Mutex<DigestCollector>,
+    start: Instant,
+    on_digest: F,
+    work: G,
+) -> T
+where
+    F: Fn(ProgressDigest) + Send,
+    G: FnOnce() -> T,
+{
+    let signal = HeartbeatSignal::new();
+    std::thread::scope(|scope| {
+        let hb = spawn_scoped_heartbeat(scope, &signal, collector, &state.stop, start, on_digest);
+        let out = work();
+        drop(hb);
+        out
+    })
+}
+
 pub struct WebProgressReporter<'a> {
     state: &'a AppState,
     job_id: u64,
@@ -390,30 +416,32 @@ pub fn refresh_snapshot_with_progress(state: &AppState, now_secs: u64) {
             sp.push_digest(init);
         }
     }
-    let signal = HeartbeatSignal::new();
-    let results = std::thread::scope(|scope| {
-        let hb = spawn_scoped_heartbeat(scope, &signal, &collector, &state.stop, start, |digest| {
+    let results = run_with_heartbeat(
+        state,
+        &collector,
+        start,
+        |digest| {
             if let Ok(mut sp) = state.scan_progress.lock() {
                 sp.push_digest(digest);
             }
-        });
-        let outcome = crate::scanner::detect_selected_with_progress(
-            &cleaners,
-            &available,
-            |name, completed, total, total_bytes| {
-                let maybe_digest = collector.lock().ok().and_then(|mut c| {
-                    c.record_snapshot_tick(name, completed, total, total_bytes, start.elapsed())
-                });
-                if let Some(digest) = maybe_digest {
-                    if let Ok(mut sp) = state.scan_progress.lock() {
-                        sp.push_digest(digest);
+        },
+        || {
+            crate::scanner::detect_selected_with_progress(
+                &cleaners,
+                &available,
+                |name, completed, total, total_bytes| {
+                    let maybe_digest = collector.lock().ok().and_then(|mut c| {
+                        c.record_snapshot_tick(name, completed, total, total_bytes, start.elapsed())
+                    });
+                    if let Some(digest) = maybe_digest {
+                        if let Ok(mut sp) = state.scan_progress.lock() {
+                            sp.push_digest(digest);
+                        }
                     }
-                }
-            },
-        );
-        drop(hb);
-        outcome
-    });
+                },
+            )
+        },
+    );
     let fresh = build_snapshot(&state.deps, &cleaners, &results, &available, now_secs);
     let total_bytes = fresh.total_reclaimable_bytes;
     let count = available.len();
@@ -961,31 +989,39 @@ pub fn run_explore_scan(state: &AppState) {
     if let Ok(mut c) = collector.lock() {
         let _ = c.record_init(&preset, 0, Duration::ZERO);
     }
-    let signal = HeartbeatSignal::new();
-    let (managed_raw, unmanaged_raw) = std::thread::scope(|scope| {
-        let hb = spawn_scoped_heartbeat(scope, &signal, &collector, &state.stop, start, |digest| {
+    let (managed_raw, unmanaged_raw) = run_with_heartbeat(
+        state,
+        &collector,
+        start,
+        |digest| {
             if let Ok(mut ex) = state.explore.lock() {
                 ex.push_digest(digest);
             }
-        });
-        let outcome = crate::explorer::explore_results_with_progress(
-            &state.deps.home,
-            &opts,
-            |path, _size, completed, total, total_bytes| {
-                let name = safe_display_name(path);
-                let maybe_digest = collector.lock().ok().and_then(|mut c| {
-                    c.record_snapshot_tick(&name, completed, total, total_bytes, start.elapsed())
-                });
-                if let Some(digest) = maybe_digest {
-                    if let Ok(mut ex) = state.explore.lock() {
-                        ex.push_digest(digest);
+        },
+        || {
+            crate::explorer::explore_results_with_progress(
+                &state.deps.home,
+                &opts,
+                |path, _size, completed, total, total_bytes| {
+                    let name = safe_display_name(path);
+                    let maybe_digest = collector.lock().ok().and_then(|mut c| {
+                        c.record_snapshot_tick(
+                            &name,
+                            completed,
+                            total,
+                            total_bytes,
+                            start.elapsed(),
+                        )
+                    });
+                    if let Some(digest) = maybe_digest {
+                        if let Ok(mut ex) = state.explore.lock() {
+                            ex.push_digest(digest);
+                        }
                     }
-                }
-            },
-        );
-        drop(hb);
-        outcome
-    });
+                },
+            )
+        },
+    );
     let managed = to_explore_item_views(managed_raw, &state.deps.home);
     let unmanaged = to_explore_item_views(unmanaged_raw, &state.deps.home);
     if let Ok(mut ex) = state.explore.lock() {
@@ -1199,28 +1235,30 @@ fn handle_explore_clean(req: &RawRequest, state: &AppState) -> RawResponse {
 
     let start = Instant::now();
     let collector = Mutex::new(DigestCollector::new("clean", "explore"));
-    let signal = HeartbeatSignal::new();
     let runner = crate::command::SystemCommandRunner;
-    let clean_result = std::thread::scope(|scope| {
-        let hb = spawn_scoped_heartbeat(scope, &signal, &collector, &state.stop, start, |digest| {
+    let clean_result = run_with_heartbeat(
+        state,
+        &collector,
+        start,
+        |digest| {
             if let Ok(mut ex) = state.explore.lock() {
                 ex.push_digest(digest);
             }
-        });
-        let reporter = ExploreCleanReporter {
-            state,
-            collector: &collector,
-            start,
-        };
-        let res = crate::trash::delete_ledger(
-            "explore",
-            &reporter,
-            &delete_items,
-            crate::trash::seam_delete(&runner, trash_mode),
-        );
-        drop(hb);
-        res
-    });
+        },
+        || {
+            let reporter = ExploreCleanReporter {
+                state,
+                collector: &collector,
+                start,
+            };
+            crate::trash::delete_ledger(
+                "explore",
+                &reporter,
+                &delete_items,
+                crate::trash::seam_delete(&runner, trash_mode),
+            )
+        },
+    );
 
     let skipped_details = build_skipped_details(&clean_result.skipped, &state.deps.home);
     if clean_result.bytes_freed > 0 {
@@ -1827,6 +1865,207 @@ fn classify_error_summary(err: &anyhow::Error) -> ErrorSummary {
     }
 }
 
+/// Artifacts computed from a successful clean outcome. Single definition of
+/// the skipped-details build and of the apfs-snapshot sudo special case,
+/// shared by every consumer of a clean outcome.
+struct CleanOkArtifacts {
+    freed: u64,
+    skipped: usize,
+    skipped_details: Vec<SkippedDetail>,
+    sudo_commands: Vec<String>,
+}
+
+fn clean_outcome_artifacts(target: &str, result: &CleanResult, home: &Path) -> CleanOkArtifacts {
+    CleanOkArtifacts {
+        freed: result.bytes_freed,
+        skipped: result.skipped.len(),
+        skipped_details: build_skipped_details(&result.skipped, home),
+        sudo_commands: if target == "apfs-snapshot" {
+            extract_apfs_sudo_commands(&result.skipped)
+        } else {
+            Vec::new()
+        },
+    }
+}
+
+/// What callers still need from a successful outcome once the owner has
+/// updated the registry: the freed byte count and the skipped entry count.
+struct CleanOkTotals {
+    freed: u64,
+    skipped: usize,
+}
+
+/// How the caller wants the job registry updated once a clean outcome is
+/// known. Each variant mirrors one runner's exact finish call and event
+/// sequence.
+#[derive(Clone, Copy)]
+enum CleanOutcomeMode<'a> {
+    /// run_job: terminal clean; finish_with_details + one `done` event.
+    Final,
+    /// run_preview_job: finish_preview_with_details + `preview` and `done`.
+    JobPreview {
+        confirmations: &'a [ConfirmationRequirement],
+    },
+    /// run_batch item: set_preview_details + one `preview` event.
+    BatchItemPreview {
+        confirmations: &'a [ConfirmationRequirement],
+    },
+}
+
+/// Single owner of everything that happens after a web clean outcome is
+/// known: skipped details, the apfs-snapshot sudo special case, the job
+/// registry transition, the emitted events and the error classification.
+/// run_job, run_preview_job and run_batch all route through here so future
+/// post-processing additions only need one edit.
+///
+/// `jobs` is the already-locked registry; `None` means the lock could not be
+/// taken. Registry-backed steps are then skipped exactly like the original
+/// per-site `if let Ok(mut jobs)` guards: run_job / run_preview_job stay
+/// fully silent on failure, while run_batch still logs and classifies the
+/// error and only skips the cancel of the submitted job.
+fn finish_clean_outcome(
+    jobs: Option<&mut JobRegistry>,
+    job_id: u64,
+    target: &str,
+    outcome: &Result<CleanResult, anyhow::Error>,
+    home: &Path,
+    log_subject: &str,
+    mode: CleanOutcomeMode<'_>,
+) -> Result<CleanOkTotals, ErrorSummary> {
+    let result = match outcome {
+        Ok(result) => result,
+        Err(e) => {
+            let summary = classify_error_summary(e);
+            let msg = summary.message.clone();
+            match mode {
+                CleanOutcomeMode::BatchItemPreview { .. } => {
+                    eprintln!("[web] {log_subject} failed: {e:#}");
+                    if let Some(jobs) = jobs {
+                        let _ = jobs.cancel(job_id);
+                    }
+                }
+                CleanOutcomeMode::Final => {
+                    if let Some(jobs) = jobs {
+                        eprintln!("[web] {log_subject} failed: {e:#}");
+                        jobs.push_event(
+                            job_id,
+                            format_event("error", &format!("clean failed: {msg}")),
+                        );
+                        jobs.finish_with_details(
+                            job_id,
+                            0,
+                            0,
+                            false,
+                            Vec::new(),
+                            Some(summary.clone()),
+                            Vec::new(),
+                        );
+                    }
+                }
+                CleanOutcomeMode::JobPreview { .. } => {
+                    if let Some(jobs) = jobs {
+                        eprintln!("[web] {log_subject} failed: {e:#}");
+                        if jobs.fail_preview_with_summary(job_id, summary.clone()) {
+                            jobs.push_event(
+                                job_id,
+                                format_event("error", &format!("preview failed: {msg}")),
+                            );
+                        }
+                    }
+                }
+            }
+            return Err(summary);
+        }
+    };
+    let artifacts = clean_outcome_artifacts(target, result, home);
+    if let Some(jobs) = jobs {
+        match mode {
+            CleanOutcomeMode::Final => {
+                jobs.finish_with_details(
+                    job_id,
+                    artifacts.freed,
+                    artifacts.skipped,
+                    result.uses_trash,
+                    artifacts.skipped_details,
+                    None,
+                    artifacts.sudo_commands,
+                );
+                jobs.push_event(
+                    job_id,
+                    format_event(
+                        "done",
+                        &format!(
+                            "freed_bytes {} skipped {}",
+                            artifacts.freed, artifacts.skipped
+                        ),
+                    ),
+                );
+            }
+            CleanOutcomeMode::JobPreview { confirmations } => {
+                if jobs.finish_preview_with_details(
+                    job_id,
+                    artifacts.freed,
+                    artifacts.skipped,
+                    confirmations.to_vec(),
+                    artifacts.skipped_details,
+                    artifacts.sudo_commands,
+                ) {
+                    jobs.push_event(
+                        job_id,
+                        format_event(
+                            "preview",
+                            &serde_json::json!({
+                                "job_id": job_id,
+                                "freed_bytes": artifacts.freed,
+                                "skipped": artifacts.skipped,
+                                "confirmations_required": confirmations,
+                            })
+                            .to_string(),
+                        ),
+                    );
+                    jobs.push_event(
+                        job_id,
+                        format_event(
+                            "done",
+                            &serde_json::json!({
+                                "job_id": job_id,
+                                "state": "preview",
+                                "freed_bytes": artifacts.freed,
+                                "skipped": artifacts.skipped,
+                            })
+                            .to_string(),
+                        ),
+                    );
+                }
+            }
+            CleanOutcomeMode::BatchItemPreview { confirmations } => {
+                jobs.set_preview_details(
+                    job_id,
+                    artifacts.freed,
+                    artifacts.skipped,
+                    confirmations.to_vec(),
+                    artifacts.skipped_details,
+                    artifacts.sudo_commands,
+                );
+                jobs.push_event(
+                    job_id,
+                    format_event(
+                        "preview",
+                        &format!(
+                            "freed_bytes {} skipped {}",
+                            artifacts.freed, artifacts.skipped
+                        ),
+                    ),
+                );
+            }
+        }
+    }
+    Ok(CleanOkTotals {
+        freed: artifacts.freed,
+        skipped: artifacts.skipped,
+    })
+}
+
 fn handle_jobs_create(req: &RawRequest, state: &AppState) -> RawResponse {
     if state.deps.frozen {
         return conflict("frozen_mode");
@@ -1901,14 +2140,7 @@ fn handle_jobs_create(req: &RawRequest, state: &AppState) -> RawResponse {
     let outcome = invoke_clean(&state.deps, &target, &params, true, &reporter);
     match outcome {
         Ok(result) => {
-            let freed = result.bytes_freed;
-            let skipped = result.skipped.len();
-            let skipped_details = build_skipped_details(&result.skipped, &state.deps.home);
-            let sudo_commands = if target == "apfs-snapshot" {
-                extract_apfs_sudo_commands(&result.skipped)
-            } else {
-                Vec::new()
-            };
+            let artifacts = clean_outcome_artifacts(&target, &result, &state.deps.home);
             let mut jobs = match lock_or_500(state.jobs.lock()) {
                 Ok(g) => g,
                 Err(e) => return e,
@@ -1920,26 +2152,32 @@ fn handle_jobs_create(req: &RawRequest, state: &AppState) -> RawResponse {
             }
             jobs.set_preview_details(
                 id,
-                freed,
-                skipped,
+                artifacts.freed,
+                artifacts.skipped,
                 confirmations.clone(),
-                skipped_details.clone(),
-                sudo_commands.clone(),
+                artifacts.skipped_details.clone(),
+                artifacts.sudo_commands.clone(),
             );
             jobs.push_event(
                 id,
-                format_event("preview", &format!("freed_bytes {freed} skipped {skipped}")),
+                format_event(
+                    "preview",
+                    &format!(
+                        "freed_bytes {} skipped {}",
+                        artifacts.freed, artifacts.skipped
+                    ),
+                ),
             );
             http::json(
                 202,
                 &serde_json::json!({
                     "job_id": id,
                     "preview": {
-                        "freed_bytes": freed,
-                        "skipped": skipped,
-                        "skipped_details": skipped_details,
+                        "freed_bytes": artifacts.freed,
+                        "skipped": artifacts.skipped,
+                        "skipped_details": artifacts.skipped_details,
                         "confirmations_required": confirmations,
-                        "sudo_commands": sudo_commands,
+                        "sudo_commands": artifacts.sudo_commands,
                     }
                 }),
             )
@@ -2197,18 +2435,20 @@ pub fn run_preview_job(state: &AppState, id: u64) {
     if let Ok(mut c) = collector.lock() {
         let _ = c.record_init(&target, 1, Duration::ZERO);
     }
-    let signal = HeartbeatSignal::new();
-    let outcome = std::thread::scope(|scope| {
-        let hb = spawn_scoped_heartbeat(scope, &signal, &collector, &state.stop, start, |digest| {
+    let outcome = run_with_heartbeat(
+        state,
+        &collector,
+        start,
+        |digest| {
             if let Ok(mut jobs) = state.jobs.lock() {
                 jobs.push_digest(id, digest);
             }
-        });
-        let reporter = WebProgressReporter::new(state, id, &collector, start);
-        let res = invoke_clean(&state.deps, &target, &params, true, &reporter);
-        drop(hb);
-        res
-    });
+        },
+        || {
+            let reporter = WebProgressReporter::new(state, id, &collector, start);
+            invoke_clean(&state.deps, &target, &params, true, &reporter)
+        },
+    );
     let confirmations = resolve_confirmations(
         &target,
         params.sub.as_deref(),
@@ -2216,63 +2456,17 @@ pub fn run_preview_job(state: &AppState, id: u64) {
         params.apfs_thin,
         &state.deps,
     );
-    if let Ok(mut jobs) = state.jobs.lock() {
-        match outcome {
-            Ok(result) => {
-                let freed = result.bytes_freed;
-                let skipped = result.skipped.len();
-                let skipped_details = build_skipped_details(&result.skipped, &state.deps.home);
-                let sudo_commands = if target == "apfs-snapshot" {
-                    extract_apfs_sudo_commands(&result.skipped)
-                } else {
-                    Vec::new()
-                };
-                if jobs.finish_preview_with_details(
-                    id,
-                    freed,
-                    skipped,
-                    confirmations.clone(),
-                    skipped_details,
-                    sudo_commands,
-                ) {
-                    jobs.push_event(
-                        id,
-                        format_event(
-                            "preview",
-                            &serde_json::json!({
-                                "job_id": id,
-                                "freed_bytes": freed,
-                                "skipped": skipped,
-                                "confirmations_required": confirmations,
-                            })
-                            .to_string(),
-                        ),
-                    );
-                    jobs.push_event(
-                        id,
-                        format_event(
-                            "done",
-                            &serde_json::json!({
-                                "job_id": id,
-                                "state": "preview",
-                                "freed_bytes": freed,
-                                "skipped": skipped,
-                            })
-                            .to_string(),
-                        ),
-                    );
-                }
-            }
-            Err(e) => {
-                eprintln!("[web] job {id} preview failed: {e:#}");
-                let summary = classify_error_summary(&e);
-                let msg = summary.message.clone();
-                if jobs.fail_preview_with_summary(id, summary) {
-                    jobs.push_event(id, format_event("error", &format!("preview failed: {msg}")));
-                }
-            }
-        }
-    }
+    let _ = finish_clean_outcome(
+        state.jobs.lock().ok().as_deref_mut(),
+        id,
+        &target,
+        &outcome,
+        &state.deps.home,
+        &format!("job {id} preview"),
+        CleanOutcomeMode::JobPreview {
+            confirmations: &confirmations,
+        },
+    );
 }
 
 fn parse_batch_items(value: &serde_json::Value) -> Result<Vec<BatchItemSpec>, RawResponse> {
@@ -2419,158 +2613,136 @@ pub fn run_batch(state: &AppState, id: u64) {
     let mut cumulative_bytes: u64 = 0;
     let mut any_ok = false;
 
-    let signal = HeartbeatSignal::new();
-    std::thread::scope(|scope| {
-        let hb = spawn_scoped_heartbeat(scope, &signal, &collector, &state.stop, start, |digest| {
+    run_with_heartbeat(
+        state,
+        &collector,
+        start,
+        |digest| {
             if let Ok(mut batches) = state.batches.lock() {
                 batches.push_digest(id, digest);
             }
-        });
-        let reporter = BatchProgressReporter {
-            state,
-            batch_id: id,
-            collector: &collector,
-            start,
-        };
-        for (idx, item) in items.iter().enumerate() {
-            if state.stop.load(Ordering::SeqCst) {
-                break;
-            }
-            let start_digest = collector.lock().ok().map(|mut c| {
-                c.set_target(&item.target, total);
-                c.set_progress(idx, total, cumulative_bytes);
-                c.force_digest(start.elapsed())
-            });
-            if let Some(d) = start_digest {
-                if let Ok(mut batches) = state.batches.lock() {
-                    batches.push_digest(id, d);
+        },
+        || {
+            let reporter = BatchProgressReporter {
+                state,
+                batch_id: id,
+                collector: &collector,
+                start,
+            };
+            for (idx, item) in items.iter().enumerate() {
+                if state.stop.load(Ordering::SeqCst) {
+                    break;
                 }
-            }
-            let confirmations = resolve_confirmations(
-                &item.target,
-                item.sub.as_deref(),
-                item.items.as_deref(),
-                item.thin,
-                &state.deps,
-            );
-            let job_res = state.jobs.lock().ok().map(|mut jobs| {
-                jobs.submit_with_options(
+                let start_digest = collector.lock().ok().map(|mut c| {
+                    c.set_target(&item.target, total);
+                    c.set_progress(idx, total, cumulative_bytes);
+                    c.force_digest(start.elapsed())
+                });
+                if let Some(d) = start_digest {
+                    if let Ok(mut batches) = state.batches.lock() {
+                        batches.push_digest(id, d);
+                    }
+                }
+                let confirmations = resolve_confirmations(
                     &item.target,
                     item.sub.as_deref(),
-                    item.items.clone(),
+                    item.items.as_deref(),
                     item.thin,
-                    confirmations.clone(),
-                )
-            });
-            let item_result = match job_res {
-                Some(Ok(job_id)) => {
-                    let params = WebCleanParams {
-                        sub: item.sub.clone(),
-                        selected_items: item.items.clone(),
-                        approved_confirmations: Vec::new(),
-                        apfs_thin: item.thin,
-                    };
-                    let outcome = invoke_clean(&state.deps, &item.target, &params, true, &reporter);
-                    match outcome {
-                        Ok(res) => {
-                            let freed = res.bytes_freed;
-                            let skipped = res.skipped.len();
-                            let skipped_details =
-                                build_skipped_details(&res.skipped, &state.deps.home);
-                            let sudo_commands = if item.target == "apfs-snapshot" {
-                                extract_apfs_sudo_commands(&res.skipped)
-                            } else {
-                                Vec::new()
-                            };
-                            cumulative_bytes = cumulative_bytes.saturating_add(freed);
-                            any_ok = true;
-                            if let Ok(mut jobs) = state.jobs.lock() {
-                                jobs.set_preview_details(
-                                    job_id,
-                                    freed,
-                                    skipped,
-                                    confirmations.clone(),
-                                    skipped_details,
-                                    sudo_commands,
-                                );
-                                jobs.push_event(
-                                    job_id,
-                                    format_event(
-                                        "preview",
-                                        &format!("freed_bytes {freed} skipped {skipped}"),
-                                    ),
-                                );
+                    &state.deps,
+                );
+                let job_res = state.jobs.lock().ok().map(|mut jobs| {
+                    jobs.submit_with_options(
+                        &item.target,
+                        item.sub.as_deref(),
+                        item.items.clone(),
+                        item.thin,
+                        confirmations.clone(),
+                    )
+                });
+                let item_result = match job_res {
+                    Some(Ok(job_id)) => {
+                        let params = WebCleanParams {
+                            sub: item.sub.clone(),
+                            selected_items: item.items.clone(),
+                            approved_confirmations: Vec::new(),
+                            apfs_thin: item.thin,
+                        };
+                        let outcome =
+                            invoke_clean(&state.deps, &item.target, &params, true, &reporter);
+                        match finish_clean_outcome(
+                            state.jobs.lock().ok().as_deref_mut(),
+                            job_id,
+                            &item.target,
+                            &outcome,
+                            &state.deps.home,
+                            &format!("batch {id} item {} preview", item.target),
+                            CleanOutcomeMode::BatchItemPreview {
+                                confirmations: &confirmations,
+                            },
+                        ) {
+                            Ok(totals) => {
+                                cumulative_bytes = cumulative_bytes.saturating_add(totals.freed);
+                                any_ok = true;
+                                BatchItemResult {
+                                    target: item.target.clone(),
+                                    sub: item.sub.clone(),
+                                    job_id: Some(job_id),
+                                    preview: Some(PreviewSummary {
+                                        freed_bytes: totals.freed,
+                                        skipped: totals.skipped,
+                                        confirmations_required: confirmations,
+                                    }),
+                                    error: None,
+                                    error_summary: None,
+                                }
                             }
-                            BatchItemResult {
-                                target: item.target.clone(),
-                                sub: item.sub.clone(),
-                                job_id: Some(job_id),
-                                preview: Some(PreviewSummary {
-                                    freed_bytes: freed,
-                                    skipped,
-                                    confirmations_required: confirmations,
-                                }),
-                                error: None,
-                                error_summary: None,
-                            }
-                        }
-                        Err(e) => {
-                            eprintln!(
-                                "[web] batch {id} item {} preview failed: {e:#}",
-                                item.target
-                            );
-                            if let Ok(mut jobs) = state.jobs.lock() {
-                                let _ = jobs.cancel(job_id);
-                            }
-                            let summary = classify_error_summary(&e);
-                            BatchItemResult {
+                            Err(summary) => BatchItemResult {
                                 target: item.target.clone(),
                                 sub: item.sub.clone(),
                                 job_id: None,
                                 preview: None,
                                 error: Some(summary.message.clone()),
                                 error_summary: Some(summary),
-                            }
+                            },
                         }
                     }
-                }
-                Some(Err(WebError::Conflict { code })) => BatchItemResult {
-                    target: item.target.clone(),
-                    sub: item.sub.clone(),
-                    job_id: None,
-                    preview: None,
-                    error: Some(code.to_string()),
-                    error_summary: None,
-                },
-                _ => BatchItemResult {
-                    target: item.target.clone(),
-                    sub: item.sub.clone(),
-                    job_id: None,
-                    preview: None,
-                    error: Some("internal".to_string()),
-                    error_summary: None,
-                },
-            };
-            if let Ok(mut batches) = state.batches.lock() {
-                batches.record_item(id, item_result);
-            }
-            let done_digest = collector.lock().ok().and_then(|mut c| {
-                c.record_snapshot_tick(
-                    &item.target,
-                    idx + 1,
-                    total,
-                    cumulative_bytes,
-                    start.elapsed(),
-                )
-            });
-            if let Some(d) = done_digest {
+                    Some(Err(WebError::Conflict { code })) => BatchItemResult {
+                        target: item.target.clone(),
+                        sub: item.sub.clone(),
+                        job_id: None,
+                        preview: None,
+                        error: Some(code.to_string()),
+                        error_summary: None,
+                    },
+                    _ => BatchItemResult {
+                        target: item.target.clone(),
+                        sub: item.sub.clone(),
+                        job_id: None,
+                        preview: None,
+                        error: Some("internal".to_string()),
+                        error_summary: None,
+                    },
+                };
                 if let Ok(mut batches) = state.batches.lock() {
-                    batches.push_digest(id, d);
+                    batches.record_item(id, item_result);
+                }
+                let done_digest = collector.lock().ok().and_then(|mut c| {
+                    c.record_snapshot_tick(
+                        &item.target,
+                        idx + 1,
+                        total,
+                        cumulative_bytes,
+                        start.elapsed(),
+                    )
+                });
+                if let Some(d) = done_digest {
+                    if let Ok(mut batches) = state.batches.lock() {
+                        batches.push_digest(id, d);
+                    }
                 }
             }
-        }
-        drop(hb);
-    });
+        },
+    );
 
     if let Ok(mut batches) = state.batches.lock() {
         batches.finish(id, !any_ok && !items.is_empty());
@@ -2596,52 +2768,29 @@ pub fn run_job(state: &AppState, id: u64) {
         }
         Err(_) => return,
     };
-    let signal = HeartbeatSignal::new();
-    let outcome = std::thread::scope(|scope| {
-        let hb = spawn_scoped_heartbeat(scope, &signal, &collector, &state.stop, start, |digest| {
+    let outcome = run_with_heartbeat(
+        state,
+        &collector,
+        start,
+        |digest| {
             if let Ok(mut jobs) = state.jobs.lock() {
                 jobs.push_digest(id, digest);
             }
-        });
-        let reporter = WebProgressReporter::new(state, id, &collector, start);
-        let res = invoke_clean(&state.deps, &target, &params, false, &reporter);
-        drop(hb);
-        res
-    });
-    if let Ok(mut jobs) = state.jobs.lock() {
-        match outcome {
-            Ok(result) => {
-                let freed = result.bytes_freed;
-                let skipped = result.skipped.len();
-                let skipped_details = build_skipped_details(&result.skipped, &state.deps.home);
-                let sudo_commands = if target == "apfs-snapshot" {
-                    extract_apfs_sudo_commands(&result.skipped)
-                } else {
-                    Vec::new()
-                };
-                jobs.finish_with_details(
-                    id,
-                    freed,
-                    skipped,
-                    result.uses_trash,
-                    skipped_details,
-                    None,
-                    sudo_commands,
-                );
-                jobs.push_event(
-                    id,
-                    format_event("done", &format!("freed_bytes {freed} skipped {skipped}")),
-                );
-            }
-            Err(e) => {
-                eprintln!("[web] job {id} clean failed: {e:#}");
-                let summary = classify_error_summary(&e);
-                let msg = summary.message.clone();
-                jobs.push_event(id, format_event("error", &format!("clean failed: {msg}")));
-                jobs.finish_with_details(id, 0, 0, false, Vec::new(), Some(summary), Vec::new());
-            }
-        }
-    }
+        },
+        || {
+            let reporter = WebProgressReporter::new(state, id, &collector, start);
+            invoke_clean(&state.deps, &target, &params, false, &reporter)
+        },
+    );
+    let _ = finish_clean_outcome(
+        state.jobs.lock().ok().as_deref_mut(),
+        id,
+        &target,
+        &outcome,
+        &state.deps.home,
+        &format!("job {id} clean"),
+        CleanOutcomeMode::Final,
+    );
 }
 
 fn handle_jobs_cancel(path: &str, state: &AppState) -> RawResponse {
