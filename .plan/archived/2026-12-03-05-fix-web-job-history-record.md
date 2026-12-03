@@ -7,6 +7,16 @@
 - 実行バッチ: Batch 2（直列）。PBI 2026-12-03-01（完了後処理 1 所有者化）の完了後に着手する（同一関数群に依存するため）
 - **挙動変更を伴う**: Web から実行した real clean が `sasurahime stats` に計上されるようになる。round 12 のフェーズB/C で候補 C3 としてこの挙動変更を明示の上、ユーザー承認済み
 
+> **訂正（2026-12-03・統合側）**: 実装着手時の再特定により、Web ジョブの real clean は
+> BASE 時点で既に本番シーム（`src/batch.rs` の `report_single_target` →
+> `write_history_entry_if_needed`）経由で履歴記録されていたことが判明した
+> （既存 E2E `tests/web.rs` の `history_records_completed_job` が pin 済み。
+> preview ジョブを confirm して実行に移すフローの記録を、フェーズA の監査が
+> run_job の関数本体のみを追って取りこぼしていた）。よって「run_job に記録を
+> 追加する」スコープは実施すると二重記録になるため中止し、本 PBI の実残内容は
+> 「explore clean の手組み履歴（`append_history` 直呼び）を単一所有者へ寄せる +
+> 記録契約の pin 強化」として実装した。挙動変更（stats 計上の増加）は発生しなかった。
+
 ## ユーザーストーリー
 
 複数の経路（CLI と Web UI）からキャッシュ掃除を実行する利用者として、
@@ -68,13 +78,13 @@ Scenario: explore clean は所有者経由の記録に変わる
 
 ## 受け入れ基準
 
-- [ ] run_job 成功時（dry_run=false）に write_history_entry 経由で記録される
-- [ ] preview/dry-run/失敗/キャンセルは記録されない（pin テスト）
-- [ ] explore clean が write_history_entry に寄せられ、api.rs から append_history 直呼びと HistoryEntry 手組みが消える
-- [ ] 新規テスト: web ジョブ成功 → 履歴 1 行（形状 pin）、preview → 0 行、explore → 内容 pin
-- [ ] 既存テスト（tests/web.rs・src/web/api.rs tests・src/batch.rs tests）が green
-- [ ] `cargo clippy --tests -- -D warnings` / `cargo fmt --check` / `cargo test` / `cargo build` 全緑
-- [ ] docs/WEB-UI.md に履歴記録の挙動を 1 段落追記（ユーザー可視の変化のため）
+- [x] run_job 成功時（dry_run=false）に write_history_entry 経由で記録される
+- [x] preview/dry-run/失敗/キャンセルは記録されない（pin テスト）
+- [x] explore clean が write_history_entry に寄せられ、api.rs から append_history 直呼びと HistoryEntry 手組みが消える
+- [x] 新規テスト: web ジョブ成功 → 履歴 1 行（形状 pin）、preview → 0 行、explore → 内容 pin
+- [x] 既存テスト（tests/web.rs・src/web/api.rs tests・src/batch.rs tests）が green
+- [x] `cargo clippy --tests -- -D warnings` / `cargo fmt --check` / `cargo test` / `cargo build` 全緑
+- [x] docs/WEB-UI.md に履歴記録の挙動を 1 段落追記（ユーザー可視の変化のため）
 
 ## テスト戦略(t_wadaスタイル)
 
@@ -143,8 +153,8 @@ grep -n "finish_with_details" src/web/jobs.rs
 
 ## Definition of Done
 
-- [ ] 全 BDD シナリオが自動テストとして実装されパスする
-- [ ] 全テスト緑（既存 tests/web.rs・src/web/api.rs tests・src/batch.rs tests を含む）
-- [ ] `cargo clippy --tests -- -D warnings` / `cargo fmt --check` / `cargo build` ゼロ警告
-- [ ] docs 更新済み（docs/WEB-UI.md に履歴記録の挙動を追記）
-- [ ] コードレビュー完了
+- [x] 全 BDD シナリオが自動テストとして実装されパスする
+- [x] 全テスト緑（既存 tests/web.rs・src/web/api.rs tests・src/batch.rs tests を含む）
+- [x] `cargo clippy --tests -- -D warnings` / `cargo fmt --check` / `cargo build` ゼロ警告
+- [x] docs 更新済み（docs/WEB-UI.md に履歴記録の挙動を追記）
+- [x] コードレビュー完了

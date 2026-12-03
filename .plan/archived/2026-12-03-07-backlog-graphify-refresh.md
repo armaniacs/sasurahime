@@ -40,9 +40,9 @@ Scenario: CLI 不在時の裁定
 
 ## 受け入れ基準
 
-- [ ] `graphify update .`（または相当コマンド）実行の実施記録（日時・コマンド・結果）が本 PBI に残る
-- [ ] GRAPH_REPORT.md のビルド元コミットが現行 HEAD と一致（または CLI 不在の裁定記録）
-- [ ] コミットは不要（gitignored 出力）である旨を確認済み
+- [x] `graphify update .`（または相当コマンド）実行の実施記録（日時・コマンド・結果）が本 PBI に残る
+- [x] GRAPH_REPORT.md のビルド元コミットが現行 HEAD と一致（または CLI 不在の裁定記録）
+- [x] コミットは不要（gitignored 出力）である旨を確認済み
 
 ## テスト戦略
 
@@ -57,9 +57,9 @@ Scenario: CLI 不在時の裁定
 
 ## Definition of Done
 
-- [ ] 実行記録（日時・コマンド・結果）が本 PBI に残っている
-- [ ] コミットハッシュ照合 or 裁定記録（CLI 不在時は台帳送り裁定）
-- [ ] リファクタリング完了（該当なし・「対象外」記載）
+- [x] 実行記録（日時・コマンド・結果）が本 PBI に残っている
+- [x] コミットハッシュ照合 or 裁定記録（CLI 不在時は台帳送り裁定）
+- [x] リファクタリング完了（該当なし・「対象外」記載）
 
 ## 制約
 
@@ -69,3 +69,12 @@ Scenario: CLI 不在時の裁定
 ## 経過記録
 
 - 2026-12-03: PBI 作成（round 12 台帳 C7 として切り出し）
+- 2026-12-03（統合側が直接実行・Batch 4）:
+  - 事前確認: HEAD `a2b74cc`、graphify CLI 実在（`/Users/yaar/.local/bin/graphify`・v0.9.112）、
+    旧グラフのビルド元 `f3366a4f`（2026-10-30）で陳腐化を確認（web モジュール等が不在の時点）
+  - 実行コマンド: `graphify update .`（LLM 不要・no API cost）
+  - 結果: 7741 nodes / 15717 edges / 441 communities（旧: 2880 nodes / 6988 edges / 134 communities）。
+    `graphify-out/GRAPH_REPORT.md` のビルド元コミットは `a2b74cce` となり現行 HEAD と一致
+  - コミット不要の確認: graphify-out/ は .gitignore 対象のため成果物はコミット対象外（本 PBI ファイルの
+    経過記録自体は Phase F のアーカイブコミットに含める）
+  - 注意: skill 更新の警告（graphify 0.9.74 → 0.9.112）は本 PBI のスコープ外として触らない

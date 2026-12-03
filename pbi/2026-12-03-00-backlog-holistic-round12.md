@@ -71,9 +71,12 @@
 
 ## 積み残しセクション
 
-- web モジュールの細部監査（`classify_error_summary` の網羅性、`build_snapshot` の serialize→parse 往復 `src/web/api.rs:468-477` 等）— C2 分割時に吸収想定。次ラウンド予約なし
+- web モジュールの細部監査（`classify_error_summary` の網羅性、`build_snapshot` の serialize→parse 往復 — round 12 終了時点で `src/web/api/snapshot.rs:129-135` に残存を最終全体レビューが確認。PBI 化不要・**トリガー: snapshot 周辺の変更時**。C2 分割では吸収されなかった）— 次ラウンドへ陽に繰り越し
 - round 10 の積み残し（クリーナー内部監査・小モジュール監査）はトリガー未発火のため引き継ぎ
 
 ## 経過記録
 
 - 2026-12-03: フェーズ0〜C 完了。ユーザー確認 2 回（候補リスト → RICE 承認）。フェーズA は直接検証 + explore サブエージェント 2 体並列。
+- 2026-12-03（統合中訂正）: C3 の前提「Web ジョブは履歴記録ゼロ」は誤測定だった。実装着手時の再特定で、real clean は共有シーム（`src/batch.rs` の `report_single_target` → `write_history_entry_if_needed`）で記録済みであり、既存 E2E（`tests/web.rs` の `history_records_completed_job`）が pin 済み。フェーズA の web 監査が run_job 本体のみを追い、confirm → 実行シームの記録を見落としたもの。実残は explore 迂回（`append_history` 直呼び）のみで、PBI 2026-12-03-05 は explore の単一所有者化 + 記録契約 pin 強化として実装。統合側で BASE の E2E 実在とシーム定義（`batch.rs:469,551`）を直接裏取り済み
+- 2026-12-03（実装完了）: Batch 1（01∥02∥03∥04 並列・worktree 分離）→ 統合 `5052481` / `a6bdec4` / `017245d` / `5b780d8`。Batch 2（05）→ `e8dbc5f`。Batch 3（06）→ `a2b74cc`。Batch 4（07）は `graphify update .` を直接実行しビルド元コミット `a2b74cce` = HEAD 一致（コミット不要）。タスクレビューは 6 PBI とも実施（01 は eprintln 退行で初回 ❌ → fix → 再レビュー ✅、03 は fixture ファミリー復元 fix、05 は恒真 pin fix、06 は合格）。最終ゲート: cargo check / fmt --check / clippy --tests -D warnings / build / cargo test **1632 passed（46 suites）**、テスト数 1615 → 1632 単調増加
+- 2026-12-03（最終全体レビュー）: 判定 **close after fixes** — コード修正 0 件・Critical/Important 0 件。統合シーム（finish_clean_outcome 3 ランナー接続・PBI 06 による PBI 01/05 コード無劣化・履歴記録所有権分離・watch ファクトリ ↔ SSE 対称性・後続コミットの巻き戻し無し）を確認。handle_explore_clean の完了後処理統合対象外判断は**裁定維持**（ヘルパー共有 + 記録ガード共有が正しいシーム形・次ラウンド統合候補から外す）。Minor バックログ 25 件の裁定: 受容 15 / 解消済み 4 / 次ラウンド PBI 化 2（`api/validation.rs` 分割・server.rs `pending_chunk` 統合、ともに低優先度・トリガー付き）/ ラウンド内 docs 修正 1（tests/AGENTS.md + src/AGENTS.md への追記は実施済み）/ ユーザー作業 1（PBI 04 手動確認 5 項目）。ユーザー向け手動確認は PBI 04 の「ユーザー作業」セクション 5 項目を最終報告で引き渡し

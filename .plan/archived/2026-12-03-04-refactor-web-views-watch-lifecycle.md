@@ -76,13 +76,13 @@ Scenario: 新しい ES module ファイルがブラウザから取得できる
 
 ## 受け入れ基準
 
-- [ ] `views.js` が関心別に分割され、単一ファイルの行数が概ね 1/3 以下になる（目安・機能維持が主目的）
-- [ ] 監視ライフサイクルが 1 ファクトリに統合され、5 系統の個別 timer/settle 変数が消える
-- [ ] `stream_events` の同型ループが統合され（Job/Batch・Scan/Explore）、WHY コメント（`server.rs:131-134` の replay 契約）が移設先に保持される
-- [ ] 新規 asset は `ASSET_TABLE`（SSOT）に登録済み
-- [ ] `tests/web.rs` が無修正で green
-- [ ] `cargo clippy --tests -- -D warnings` / `cargo fmt --check` / `cargo test` 全緑
-- [ ] 手動確認項目（ブラウザでの各タブ・監視表示）を本 PBI の「ユーザー作業」セクションで明記し、実施結果を記録する
+- [x] `views.js` が関心別に分割され、単一ファイルの行数が概ね 1/3 以下になる（目安・機能維持が主目的）
+- [x] 監視ライフサイクルが 1 ファクトリに統合され、5 系統の個別 timer/settle 変数が消える
+- [x] `stream_events` の同型ループが統合され（Job/Batch・Scan/Explore）、WHY コメント（`server.rs:131-134` の replay 契約）が移設先に保持される
+- [x] 新規 asset は `ASSET_TABLE`（SSOT）に登録済み
+- [x] `tests/web.rs` が無修正で green
+- [x] `cargo clippy --tests -- -D warnings` / `cargo fmt --check` / `cargo test` 全緑
+- [ ] 手動確認項目（ブラウザでの各タブ・監視表示）を本 PBI の「ユーザー作業」セクションで明記し、実施結果を記録する（明記は完了。実施はユーザー作業として round 12 クローズ時点で未実施）
 
 ## テスト戦略（t_wadaスタイル）
 
@@ -176,11 +176,11 @@ ls .plan/archived/ | grep -iE "web|views|watch"      # 重複実装の確認
 
 ## Definition of Done
 
-- [ ] `views.js` の関心別分割完了（単一ファイル概ね 1/3 以下）
-- [ ] 監視ライフサイクルの 1 ファクトリ統合完了（5 系統の個別 timer/settle 変数が消滅）
-- [ ] `server.rs` ループ統合完了（Job/Batch・Scan/Explore、WHY コメント保持）
-- [ ] 新規 asset の `ASSET_TABLE` 登録完了
-- [ ] `tests/web.rs` 無修正で green、`cargo test` / `cargo clippy --tests -- -D warnings` / `cargo fmt --check` 全緑
-- [ ] コードレビュー完了
-- [ ] 手動確認項目の明示と実施記録
-- [ ] リファクタリング完了
+- [x] `views.js` の関心別分割完了（単一ファイル概ね 1/3 以下）
+- [x] 監視ライフサイクルの 1 ファクトリ統合完了（5 系統の個別 timer/settle 変数が消滅）
+- [x] `server.rs` ループ統合完了（Job/Batch・Scan/Explore、WHY コメント保持）
+- [x] 新規 asset の `ASSET_TABLE` 登録完了
+- [x] `tests/web.rs` 無修正で green、`cargo test` / `cargo clippy --tests -- -D warnings` / `cargo fmt --check` 全緑
+- [x] コードレビュー完了
+- [ ] 手動確認項目の明示と実施記録（明示は完了・実施はユーザー作業として未実施。上記「ユーザー作業」参照）
+- [x] リファクタリング完了

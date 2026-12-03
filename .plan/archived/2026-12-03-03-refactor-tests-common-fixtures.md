@@ -93,11 +93,11 @@ Scenario: UnsetEnvGuard 削除後も HOME 未設定系テストが green であ�
 
 ## 受け入れ基準
 
-- [ ] `tests/common/mod.rs` が設立され、クラスタ 1/3/4/5/6/7 が統合されている（コピー数: spawn 39→1、installer 8→1、config writer 8→1〜2、debris 8→1 家族、combined_output 4→1、seam mocks 2→1）
-- [ ] 全移設は byte-identical（テスト本文は `common::` 参照への差し替えのみ。テストロジックの書き換えをしない）
-- [ ] クラスタ 2 は本 PBI の裁定（set_mtime を tests/common に 1 コピー）どおりに実施している
-- [ ] UnsetEnvGuard が削除され、陳腐化コメントも除去されている
-- [ ] `cargo clippy --tests -- -D warnings` / `cargo fmt --check` / `cargo test` 全緑（テスト数の総数が減らないこと）
+- [x] `tests/common/mod.rs` が設立され、クラスタ 1/3/4/5/6/7 が統合されている（コピー数: spawn 39→1、installer 8→1、config writer 8→1〜2、debris 8→1 家族、combined_output 4→1、seam mocks 2→1）
+- [x] 全移設は byte-identical（テスト本文は `common::` 参照への差し替えのみ。テストロジックの書き換えをしない）
+- [x] クラスタ 2 は本 PBI の裁定（set_mtime を tests/common に 1 コピー）どおりに実施している
+- [x] UnsetEnvGuard が削除され、陳腐化コメントも除去されている
+- [x] `cargo clippy --tests -- -D warnings` / `cargo fmt --check` / `cargo test` 全緑（テスト数の総数が減らないこと）
 
 ## テスト戦略
 
@@ -177,12 +177,12 @@ grep -rn "UnsetEnvGuard" src/               # safety.rs のみ
 
 ## Definition of Done
 
-- [ ] 全クラスタ統合完了（受け入れ基準のコピー数目標を達成）
-- [ ] テスト総数が維持されている（`cargo test` 同数 green）
-- [ ] `cargo clippy --tests -- -D warnings` / `cargo fmt --check` / `cargo test` 全緑
-- [ ] コードレビュー完了
-- [ ] リファクタリング完了（green 後の追加整理を含む）
-- [ ] ドキュメント更新不要を確認（ユーザー向け挙動の変化なし）
+- [x] 全クラスタ統合完了（受け入れ基準のコピー数目標を達成）
+- [x] テスト総数が維持されている（`cargo test` 同数 green）
+- [x] `cargo clippy --tests -- -D warnings` / `cargo fmt --check` / `cargo test` 全緑
+- [x] コードレビュー完了
+- [x] リファクタリング完了（green 後の追加整理を含む）
+- [x] ドキュメント更新不要を確認（ユーザー向け挙動の変化なし）
 
 ## 制約
 

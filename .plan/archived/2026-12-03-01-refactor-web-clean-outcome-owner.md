@@ -46,11 +46,11 @@ Scenario: クリーンが Err で終わった場合もエラー後処理が従�
 
 ## 受け入れ基準
 
-- [ ] Ok/Err 後段が 1 関数（例: `finish_clean_outcome` 的な 1 所有者）に集約され、`run_job` / `run_preview_job` / `run_batch` から呼ばれる
-- [ ] 外部挙動（HTTP 応答・イベント列・registry 状態・eprintln 文言）は byte 等価。parity テストを先に pin してから統合する
-- [ ] apfs-snapshot sudo 特例の所有者が 1 箇所になる
-- [ ] `cargo clippy --tests -- -D warnings` / `cargo fmt --check` / 対象テスト（web 関連）全緑
-- [ ] 既存の api.rs 内 tests（3112 行以降の `mod tests`）が無修正で green 維持
+- [x] Ok/Err 後段が 1 関数（例: `finish_clean_outcome` 的な 1 所有者）に集約され、`run_job` / `run_preview_job` / `run_batch` から呼ばれる
+- [x] 外部挙動（HTTP 応答・イベント列・registry 状態・eprintln 文言）は byte 等価。parity テストを先に pin してから統合する
+- [x] apfs-snapshot sudo 特例の所有者が 1 箇所になる
+- [x] `cargo clippy --tests -- -D warnings` / `cargo fmt --check` / 対象テスト（web 関連）全緑
+- [x] 既存の api.rs 内 tests（3112 行以降の `mod tests`）が無修正で green 維持
 
 ## テスト戦略（t_wadaスタイル）
 
@@ -121,8 +121,8 @@ grep -n "spawn_scoped_heartbeat\|thread::scope" src/web/api.rs
 
 ## Definition of Done
 
-- [ ] 全 BDD シナリオが自動テストとして実装されパスする
-- [ ] parity pin で byte 等価を確認する
-- [ ] `cargo clippy --tests -- -D warnings` / `cargo fmt --check` ゼロ警告
-- [ ] コードレビュー完了
-- [ ] リファクタリング完了（Ok/Err 後段の 1 所有者化）
+- [x] 全 BDD シナリオが自動テストとして実装されパスする
+- [x] parity pin で byte 等価を確認する
+- [x] `cargo clippy --tests -- -D warnings` / `cargo fmt --check` ゼロ警告
+- [x] コードレビュー完了
+- [x] リファクタリング完了（Ok/Err 後段の 1 所有者化）

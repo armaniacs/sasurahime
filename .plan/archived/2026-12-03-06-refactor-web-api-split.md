@@ -80,12 +80,12 @@ Scenario: TOML 編集の検証ステップが分割後も同一順序で動く
 
 ## 受け入れ基準
 
-- [ ] api.rs がルーター+検証ヘルパーに縮小し、責務ごとのサブモジュールへ移設済み（各サブモジュール 1500 行未満を目安）
-- [ ] TOML エディタは web/config_store.rs に 1 所有者化され、マルチライン値の golden 防御テストが付く
-- [ ] 全テスト無修正 green（テスト本文の use 文調整は可）
-- [ ] WHY コメント（CLI parity 契約・replay 契約等）が移設先に保持される
-- [ ] `cargo clippy --tests -- -D warnings` / `cargo fmt --check` / `cargo test` / `cargo build` 全緑
-- [ ] 移設マップ（旧行範囲 → 新ファイル）を PBI 完了時に 1 表で記録
+- [x] api.rs がルーター+検証ヘルパーに縮小し、責務ごとのサブモジュールへ移設済み（各サブモジュール 1500 行未満を目安）
+- [x] TOML エディタは web/config_store.rs に 1 所有者化され、マルチライン値の golden 防御テストが付く
+- [x] 全テスト無修正 green（テスト本文の use 文調整は可）
+- [x] WHY コメント（CLI parity 契約・replay 契約等）が移設先に保持される
+- [x] `cargo clippy --tests -- -D warnings` / `cargo fmt --check` / `cargo test` / `cargo build` 全緑
+- [x] 移設マップ（旧行範囲 → 新ファイル）を PBI 完了時に 1 表で記録
 
 ## テスト戦略（t_wadaスタイル）
 
@@ -149,13 +149,13 @@ ls .plan/archived/ | grep -i "web-api-split"   # 重複 PBI の確認
 
 ## Definition of Done
 
-- [ ] 分割完了
-- [ ] TOML 防御テスト併設
-- [ ] 全テスト緑
-- [ ] clippy・fmt・build ゼロ警告
-- [ ] 移設マップ記録
-- [ ] コードレビュー完了
-- [ ] リファクタリング完了
+- [x] 分割完了
+- [x] TOML 防御テスト併設
+- [x] 全テスト緑
+- [x] clippy・fmt・build ゼロ警告
+- [x] 移設マップ記録
+- [x] コードレビュー完了
+- [x] リファクタリング完了
 
 ## 制約
 

@@ -88,13 +88,13 @@ Scenario: 年齢ゲートの共通ヘルパーは既存テストを無修正で�
 
 ## 受け入れ基準
 
-- [ ] agent 定義がテーブル（構造体の行）で表現され、`classify_rel`・存在ゲート・`with_config` がテーブル駆動になる
-- [ ] 候補 id が agent プレフィックス付きになり、`clean_selected` の照合テストが pin される
-- [ ] 年齢ゲート（厳密 `>`）が 1 所有者になり、ai_agents/log/generic から利用される。app_support は現行 `>=` を維持（pin テスト or doc）
-- [ ] `newest_mtime` 2 種の契約差異が doc に記録される
-- [ ] PBI 2026-12-02-02 の実装手順が新 seam 前提に更新済み
-- [ ] 既存の ai_agents テスト群（`src/cleaners/ai_agents.rs:694` 以降の tests モジュール、ファイル全体 1442 行）が最小修正で green
-- [ ] `cargo clippy --tests -- -D warnings` / `cargo fmt --check` / `cargo test` 全緑
+- [x] agent 定義がテーブル（構造体の行）で表現され、`classify_rel`・存在ゲート・`with_config` がテーブル駆動になる
+- [x] 候補 id が agent プレフィックス付きになり、`clean_selected` の照合テストが pin される
+- [x] 年齢ゲート（厳密 `>`）が 1 所有者になり、ai_agents/log/generic から利用される。app_support は現行 `>=` を維持（pin テスト or doc）
+- [x] `newest_mtime` 2 種の契約差異が doc に記録される
+- [x] PBI 2026-12-02-02 の実装手順が新 seam 前提に更新済み
+- [x] 既存の ai_agents テスト群（`src/cleaners/ai_agents.rs:694` 以降の tests モジュール、ファイル全体 1442 行）が最小修正で green
+- [x] `cargo clippy --tests -- -D warnings` / `cargo fmt --check` / `cargo test` 全緑
 
 ## テスト戦略（t_wadaスタイル）
 
@@ -171,9 +171,9 @@ ls .plan/archived/ | grep -iE "agent|ai-agents"   # 同種 PBI の重複確認
 
 ## Definition of Done
 
-- [ ] 全 BDD シナリオが自動テストとして実装されパスする
-- [ ] 全テスト緑（`cargo test`）
-- [ ] `cargo clippy --tests -- -D warnings` と `cargo fmt --check` ゼロ警告
-- [ ] コードレビュー完了
-- [ ] PBI 2026-12-02-02 の実装手順更新完了
-- [ ] リファクタリング完了（parity pin が最後まで維持されていること）
+- [x] 全 BDD シナリオが自動テストとして実装されパスする
+- [x] 全テスト緑（`cargo test`）
+- [x] `cargo clippy --tests -- -D warnings` と `cargo fmt --check` ゼロ警告
+- [x] コードレビュー完了
+- [x] PBI 2026-12-02-02 の実装手順更新完了
+- [x] リファクタリング完了（parity pin が最後まで維持されていること）
