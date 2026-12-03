@@ -1,10 +1,11 @@
 use crate::cleaner::{CleanResult, Cleaner, ScanResult, ScanStatus};
+use crate::cleaners::age;
 use crate::progress::ProgressReporter;
 use anyhow::Result;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 /// A hardcoded log target (name is `&'static str`).
 struct LogTarget {
@@ -85,15 +86,16 @@ impl LogCleaner {
         builtins.chain(extras)
     }
 
-    /// Returns `true` if the file's mtime is strictly older than `days` days.
+    /// Returns `true` if the file's mtime is strictly older than `days`
+    /// days. The comparison is the shared strict age gate
+    /// (`crate::cleaners::age`, the single owner of the strict-`>`
+    /// judgment); this wrapper only unwraps the metadata and supplies the
+    /// current clock.
     pub fn is_older_than(metadata: &fs::Metadata, days: u32) -> bool {
-        let threshold = Duration::from_secs(u64::from(days) * 86_400);
         metadata
             .modified()
             .ok()
-            .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
-            .map(|age| age > threshold)
-            .unwrap_or(false)
+            .is_some_and(|mtime| age::is_older_than(mtime, SystemTime::now(), days))
     }
 
     /// Returns paths of files in `dir` older than `keep_days`, excluding names in `exclude`.
@@ -207,6 +209,7 @@ impl Cleaner for LogCleaner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use tempfile::TempDir;
 
     fn write_aged(path: &Path, secs_old: u64) {

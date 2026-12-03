@@ -1,3 +1,4 @@
+pub mod age;
 pub mod ai_agents;
 pub mod apfs_snapshot;
 pub mod app_support;

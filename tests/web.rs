@@ -1723,7 +1723,7 @@ fn e2e_ai_agents_items_defaults_and_selected_session_clean() {
     let v = json_body(&body);
     assert_eq!(v["supports_items"], true);
     let items = v["items"].as_array().expect("items array");
-    let s1_id = format!("projects/{enc}/{s1}");
+    let s1_id = format!("claude/projects/{enc}/{s1}");
     let s1_item = items
         .iter()
         .find(|i| i["id"] == s1_id)
@@ -1738,12 +1738,12 @@ fn e2e_ai_agents_items_defaults_and_selected_session_clean() {
     );
     let s2_item = items
         .iter()
-        .find(|i| i["id"] == format!("projects/{enc}/{s2}"))
+        .find(|i| i["id"] == format!("claude/projects/{enc}/{s2}"))
         .expect("the s2 session item");
     assert_eq!(s2_item["default_selected"], false);
     let snap_item = items
         .iter()
-        .find(|i| i["id"] == "shell-snapshots/old.sh")
+        .find(|i| i["id"] == "claude/shell-snapshots/old.sh")
         .expect("the aged snapshot item");
     assert_eq!(
         snap_item["default_selected"], true,

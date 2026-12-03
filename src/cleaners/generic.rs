@@ -2,6 +2,7 @@ use crate::cleaner::{
     CleanCancelled, CleanOptions, CleanResult, Cleaner, ConfirmationRequirement, PerCleanerFilters,
     Risk, ScanResult, ScanStatus,
 };
+use crate::cleaners::age;
 #[cfg(test)]
 use crate::command::SystemCommandRunner;
 use crate::command::{warn_tool_failure, CommandRunner};
@@ -16,7 +17,7 @@ use crate::safety::resolve_env_dir;
 use anyhow::Result;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 // Module responsibility boundary (PBI 57): this module carries the two
 // CLI-tool cleaner shapes — `CliCleaner` (a tool run with an optional
@@ -899,29 +900,25 @@ impl PathCleaner {
 
 /// Returns `true` if the file or directory at `path` has a modification time
 /// older than `days` days. Returns `false` if the path does not exist or
-/// its mtime cannot be determined.
+/// its mtime cannot be determined. The comparison is the shared strict age
+/// gate (`crate::cleaners::age`).
 #[cfg(test)]
 pub fn is_older_than(path: &Path, days: u32) -> bool {
-    let threshold = Duration::from_secs(u64::from(days) * 86_400);
     fs::metadata(path)
         .ok()
         .and_then(|m| m.modified().ok())
-        .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
-        .is_some_and(|age| age > threshold)
+        .is_some_and(|mtime| age::is_older_than(mtime, SystemTime::now(), days))
 }
 
 /// Returns `true` if no age filter is set, or if the metadata's mtime is
-/// older than the configured number of days.
+/// older than the configured number of days (the shared strict age gate,
+/// `crate::cleaners::age`: strictly `>`, a future mtime never passes).
 pub fn meets_age_filter(metadata: &fs::Metadata, older_than_days: Option<u32>) -> bool {
     match older_than_days {
-        Some(days) => {
-            let threshold = Duration::from_secs(u64::from(days) * 86_400);
-            metadata
-                .modified()
-                .ok()
-                .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
-                .is_some_and(|age| age > threshold)
-        }
+        Some(days) => metadata
+            .modified()
+            .ok()
+            .is_some_and(|mtime| age::is_older_than(mtime, SystemTime::now(), days)),
         None => true,
     }
 }

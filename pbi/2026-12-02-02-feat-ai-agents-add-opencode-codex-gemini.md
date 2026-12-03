@@ -111,11 +111,22 @@ du -sh ~/.local/share/opencode/* ~/.codex/sessions ~/.gemini/tmp 2>/dev/null
 
 ### 実装手順(Outside-In の縦スライス順)
 
+> **2026-12-03 更新(PBI 2026-12-03-02 の agent テーブル seam 前提)**: `ai_agents.rs` には
+> `AgentTarget` テーブル(`AGENTS`: `id`・`display`・`root`・`shapes`)が導入済み。候補 id は
+> `<agent-id>/<root相対パス>` 形式(Claude Code は `claude/...`)で、scan 出力・selectable_items・
+> clean_selected の 3 面がこの形式で整合済み(fail-closed 維持の pin テストあり)。厳密 `>` の
+> 年齢ゲートは `crate::cleaners::age::is_older_than` 共有ヘルパー(単一所有者)。`classify_rel`・
+> 存在ゲートはテーブル駆動。以下の手順はこの前提で読むこと。
+
 1. 実環境調査(上記コマンド)で 3 ツールの実レイアウトを確定し、許可リスト案をこの PBI に追記する
 2. E2E テスト(3 ツール分のフィクスチャ)→ Red
-3. `ai_agents.rs` にターゲット定義を表形式で追加(パス・カテゴリ[session|cache]・除外)
+3. `AGENTS` テーブルに行を追加する(`AgentShapes` に各ツールの許可形状を定義)。行の `id`
+   (例: `opencode`・`codex`・`gemini`)がそのまま候補 id のプレフィックスになり、同名
+   サブディレクトリでも id 衝突しない。root が存在しない行は未導入として自動スキップされる
+   (既存の not-installed ゲートを流用、新規分岐を作らない)
 4. `logs` との二重計上ガードの統合テスト → 実装
-5. 単体テスト(許可リスト・分岐)→ Green
+5. 単体テスト(許可リスト・分岐)→ Green。年齢境界は `age::is_older_than`(厳密 `>`)を再利用し、
+   クリーナー独自の年齢実装を増やさない(app_support の日粒度 `>=` は意図的差異として触らない)
 6. docs 追記、`cargo clippy --tests -- -D warnings` / `fmt` / `test` / `build`
 
 ### 落とし穴
