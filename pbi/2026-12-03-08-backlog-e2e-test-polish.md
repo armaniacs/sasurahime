@@ -53,3 +53,9 @@ Batch 1: `2026-12-03-09`（web.rs）∥ `2026-12-03-10`（scan.rs）並列 → B
 ## 経過記録
 
 - 2026-12-03: systematic-debugging フェーズ 1 の実測（nextest フル 2 回・コンポーネント分解 5 実験・seed 比率 1 実験）で 6 候補を採点。ユーザー承認の上、実装 PBI 3 件（09/10/11）を起票。実測で否定された E2-5 は不採用として記録（将来の同じ仮説の再発掘を防ぐ）。
+- 2026-12-03（実装完了・全 3 PBI 統合）: Batch 1（09 ∥ 10）→ Batch 2（11）でサブエージェント駆動実装。統合コミット: 09 → `9f1c7b9` / 10 → `f8e3864` / 11 → `8a655bd`。タスクレビュー 3 件とも Approved（Critical/Important 0・受容した逸脱/判断は各 PBI ファイルの経過記録に記録）。
+  - **最終ゲート（quiet 再計測）**: cargo test フル **30.0s**（baseline 52.4s・−43%）/ nextest フル **17.1s**（baseline 28.7s・−40%）/ clippy --tests -D warnings 0 / fmt clean / 1632 passed（nextest 1628）。テスト数は 1632 から不変（本ラウンドは新規テストなし）
+  - **代表テストの quiet 再計測**: `empty_home_never_writes_cwd_relative` 9.1〜14.5s → **0.446s** / `jobs_lifecycle_with_duplicate_conflict` 13.6〜15.1s → **0.917s**
+  - **1 秒超ロングテストの残置**: `history::append_history_truncates_to_max_entries` 15.0s のみ（nextest 実測）。round 11 からの台帳送り継続（トリガー: スイート 60 秒超は未発火 — 本ラウンド後の nextest は 17.1s）
+  - PBI 09 の site 数訂正（PBI 文の 9 → 実際 12）は実装側が git 履歴で発見・網羅。PBI 文への記載訂正済み
+  - 実装レポート（worktree 内・gitignore）は worktree 削除で消滅。恒久記録は各 PBI ファイルの経過記録に転記済み

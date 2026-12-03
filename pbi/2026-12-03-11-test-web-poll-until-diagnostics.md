@@ -52,11 +52,11 @@ Scenario: 既存の待機挙動は変更前と同値
 
 ## 受け入れ基準
 
-- [ ] `poll_until` が最終観測を保持し、タイムアウト panic に「経過時間 + 最後の未完了理由」を含める
-- [ ] 14 呼び出し site がすべて移行済み（`grep -c "poll_until" tests/web.rs` で site 数を確認し経過記録に記載）
-- [ ] RED 実験の証跡: 意図的に壊した条件での panic メッセージ全文を経過記録に貼る（実験後 revert）
-- [ ] `src/` の変更が 0 行であることを `git diff --stat src/` で確認
-- [ ] web 関連テスト全 green + `cargo clippy --tests -- -D warnings` / `cargo fmt --check` パス
+- [x] `poll_until` が最終観測を保持し、タイムアウト panic に「経過時間 + 最後の未完了理由」を含める
+- [x] 14 呼び出し site がすべて移行済み（`grep -c "poll_until" tests/web.rs` で site 数を確認し経過記録に記載）
+- [x] RED 実験の証跡: 意図的に壊した条件での panic メッセージ全文を経過記録に貼る（実験後 revert）
+- [x] `src/` の変更が 0 行であることを `git diff --stat src/` で確認
+- [x] web 関連テスト全 green + `cargo clippy --tests -- -D warnings` / `cargo fmt --check` パス
 
 ## テスト戦略（t_wadaスタイル）
 
@@ -73,11 +73,17 @@ Scenario: 既存の待機挙動は変更前と同値
 
 ## Definition of Done
 
-- [ ] 受け入れ基準の全項目が消化されている
-- [ ] RED 実験の panic 文面が記録されている
-- [ ] タスクレビュー（spec 適合 + 品質）を通過している
-- [ ] 統合コミットが PBI 単位で作成されている
+- [x] 受け入れ基準の全項目が消化されている
+- [x] RED 実験の panic 文面が記録されている
+- [x] タスクレビュー（spec 適合 + 品質）を通過している
+- [x] 統合コミットが PBI 単位で作成されている
 
 ## 経過記録
 
 - 2026-12-03: 起票。poll_until の現状（tests/web.rs:216）と 14 site の内訳（90s ×6 / 60s ×3 / 30s ×5）は台帳 `2026-12-03-08` 参照。
+- 2026-12-03（実装完了）: worktree e2epolish/11 で実装・統合コミット `8a655bd`（tests/web.rs のみ +124/−23）。site 数は PBI 記載どおり 14（定義 1 + 呼び出し 14・行番号は 09 統合で移動）。
+  - **新シグネチャ**: `done: impl FnMut() -> Option<String>`（None = 完了 / Some = 未完了の理由）。panic 文面: `poll_until timed out after {elapsed:?} (timeout {timeout:?}, step {step:?}); last observation: {last}`
+  - **truncate**: poll_until 側で統一（200 文字以下は全文・超過は先頭 200 文字 + `...`・char 単位）。site 側は `Some(format!("status={status} body={body}"))` の 1 行。複数条件 site（scan_refresh / scan_matches / explore ×2）は `stale_cleared={bool} has_targets={bool}` 形式に名前付き分解・主張は元の `&&` 連鎖と論理同値
+  - **設計判断 1 件（受容）**: 指定の "no observation recorded" フォールバックは、panic が done() の Some 返却後にしか到達しないため到達不能コードとなり clippy `-D warnings` に引っかかる → 削除し、理由をコメントに記録。panic 要件（経過時間 + 最終観測）は満たす
+  - **RED→GREEN 証跡**（jobs_lifecycle を一時改変・2s/1s）: 変更前 `timed out waiting for condition`（観測なし）→ 変更後 `poll_until timed out after 2.015s (timeout 2s, step 1s); last observation: status=404 body={"error":{"code":"unknown_job",...}}`。truncate 検証: 341 文字観測が 200 文字 + `...` に打ち切り。実験後 revert 済み
+  - 待機セマンティクス（step・deadline・HEAVY）無変更。タスクレビュー Approved（Critical/Important 0）

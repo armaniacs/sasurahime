@@ -56,11 +56,11 @@ Scenario: 主張は変更前と同値
 
 ## 受け入れ基準
 
-- [ ] `empty_home_never_writes_cwd_relative` が CI / 非 CI とも同一コードパス（fakehome）で動く
-- [ ] `src/` の変更が 0 行であることを `git diff --stat src/` で確認
-- [ ] テストの主張（成功・CWD 相対キャッシュ不在）は無修正。変更は fixture 分岐とコメントのみ
-- [ ] 対象テストの実行時間が経過記録に記録される（変更前後）
-- [ ] `cargo test` 全緑 + `cargo clippy --tests -- -D warnings` / `cargo fmt --check` パス
+- [x] `empty_home_never_writes_cwd_relative` が CI / 非 CI とも同一コードパス（fakehome）で動く
+- [x] `src/` の変更が 0 行であることを `git diff --stat src/` で確認
+- [x] テストの主張（成功・CWD 相対キャッシュ不在）は無修正。変更は fixture 分岐とコメントのみ
+- [x] 対象テストの実行時間が経過記録に記録される（変更前後）
+- [x] `cargo test` 全緑 + `cargo clippy --tests -- -D warnings` / `cargo fmt --check` パス
 
 ## テスト戦略（t_wadaスタイル）
 
@@ -77,11 +77,17 @@ Scenario: 主張は変更前と同値
 
 ## Definition of Done
 
-- [ ] 受け入れ基準の全項目が消化されている
-- [ ] 変更前後の実測（対象テストの時間）が記録されている
-- [ ] タスクレビュー（spec 適合 + 品質）を通過している
-- [ ] 統合コミットが PBI 単位で作成されている
+- [x] 受け入れ基準の全項目が消化されている
+- [x] 変更前後の実測（対象テストの時間）が記録されている
+- [x] タスクレビュー（spec 適合 + 品質）を通過している
+- [x] 統合コミットが PBI 単位で作成されている
 
 ## 経過記録
 
 - 2026-12-03: 起票。実測（9.13s / 14.5s の 2 回）とテスト自己言及コメントの証跡は台帳 `2026-12-03-08` 参照。
+- 2026-12-03（実装完了）: worktree e2epolish/10 で実装・統合コミット `f8e3864`（tests/scan.rs のみ +10/−17）。変更は (1) CI/非 CI 分岐の削除と常時 fakehome 化 (2) コメント書き直し (3) 未使用 import（`use sasurahime::config;`）除去の 3 点。主張行・テスト名・起動形は無修正。
+  - **実測**: 本機単独 nextest 個別実行で baseline 6.1〜7.6s（3 回）→ after 0.51〜0.75s（2 回・約 10〜12 倍）。after の下限は台帳共有知識の exec 課税（約 0.5s）に一致
+  - **実 HOME 非読み取りの因果実証**: テスト実行前後で実 HOME の `~/.local/share/sasurahime/scan-cache.json` mtime を比較。変更前はテスト実行で `22:17:58 → 22:18:13` に更新（テストが実 HOME に書いていた実証）・変更後は不変
+  - **RED 側コードパス**（file:line）: 旧 tests/scan.rs:755（HOME=""）→ src/config.rs:153-157（空 HOME を filter し dirs フォールバック）→ dirs-sys 0.5.0 lib.rs:34-47（getpwuid）→ src/main.rs:1982/2039（実 HOME 起点 scan・cache 書き込み）
+  - **逸脱 1 件（受容）**: PBI スコープの「HOME="" のまま変えない」と「常に fakehome」は両立不可能（空 HOME のフォールバック先は getpwuid の実 HOME のみ）。受け入れ基準を優先し、empty-HOME フィルタの pin は単体テスト `config::resolved_home_dir_filters_an_empty_home_var`（src/config.rs:530）に一本化。旧 CI 分岐も filter を通っていなかったため pin の所在は実質不変。タスクレビュー Approved（Critical/Important 0）
+  - ゲート: cargo test 1632 passed / clippy --tests -D warnings 0 / fmt clean（worktree 内・並行ビルドのため cargo test の wall 90.45s は誤差込み。quiet 再計測は最終ゲートで実施）

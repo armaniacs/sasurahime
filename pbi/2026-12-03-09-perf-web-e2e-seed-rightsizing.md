@@ -55,11 +55,11 @@ Scenario: スイート時間が短縮され 記録が残る
 
 ## 受け入れ基準
 
-- [ ] `tests/web.rs` の `seed_old_logs` 呼び出し 9 site が右サイズ化され、各 site の採用 seed 数と決定根拠（何を下げて何が壊れたか）が経過記録にある
-- [ ] `tests/web.rs` のアサーション行（主張）は無修正。変更は seed 数引数と HEAVY の WHY コメントのみ
-- [ ] プロダクションコード（`src/`）の変更が 0 行であることを `git diff --stat src/` で確認
-- [ ] web 関連テスト全 green + `cargo clippy --tests -- -D warnings` / `cargo fmt --check` パス
-- [ ] 変更前後のスイート時間（cargo test フル・nextest フルの 1 回ずつ）を経過記録に記載
+- [x] `tests/web.rs` の `seed_old_logs` 呼び出し site が右サイズ化され、各 site の採用 seed 数と決定根拠（何を下げて何が壊れたか）が経過記録にある（注: PBI 起票時の「9 site」は数え落ちで実際は 12 site。`11fa2c3` 追加分 3 site を含め全 12 site を実施）
+- [x] `tests/web.rs` のアサーション行（主張）は無修正。変更は seed 数引数と HEAVY の WHY コメントのみ
+- [x] プロダクションコード（`src/`）の変更が 0 行であることを `git diff --stat src/` で確認
+- [x] web 関連テスト全 green + `cargo clippy --tests -- -D warnings` / `cargo fmt --check` パス
+- [x] 変更前後のスイート時間（cargo test フル・nextest フルの 1 回ずつ）を経過記録に記載
 
 ## テスト戦略（t_wadaスタイル）
 
@@ -78,11 +78,18 @@ Scenario: スイート時間が短縮され 記録が残る
 
 ## Definition of Done
 
-- [ ] 受け入れ基準の全項目が消化されている
-- [ ] 変更前後の実測が記録されている（スイート 2 種 + per-test 代表値）
-- [ ] タスクレビュー（spec 適合 + 品質）を通過している
-- [ ] 統合コミットが PBI 単位で作成されている
+- [x] 受け入れ基準の全項目が消化されている
+- [x] 変更前後の実測が記録されている（スイート 2 種 + per-test 代表値）
+- [x] タスクレビュー（spec 適合 + 品質）を通過している
+- [x] 統合コミットが PBI 単位で作成されている
 
 ## 経過記録
 
 - 2026-12-03: 起票。決定実験（seed 4000 → 200 → 0.93s）の証跡は台帳 `2026-12-03-08` 参照。
+- 2026-12-03（実装完了）: worktree e2epolish/09 で実装・統合コミット `9f1c7b9`（tests/web.rs のみ +20/−12 = seed 引数 12 行 + HEAVY WHY コメント 8 行）。主張行・src/ は無修正。
+  - **site 数訂正**: PBI 起票時「9 site」は数え落ち。`11fa2c3`（2026-12-01・ProgressDigest/SSE 追加）が既に追加していた 3 site（seed 500/300/1500）を含め **12 site 全部**を実施
+  - **ラダー実験**: 全 12 site が一度も失敗せず floor 到達 → 全 site「floor × 3」採用。採用値: 4000→60 ×2 / 2500→30 / 1500→30 ×2 / 800→30 / 500→30 / 300→30 ×3 / 50→15
+  - **実測**（nextest -j 1 直列の同一方法対比）: 対象 11 テスト合計 24.467s → 4.689s。jobs_lifecycle 単体 13.6s（台帳）→ 0.866〜0.951s（採用値 60 で 3 回安定）。nextest フル 28.7s → 16.736s（1628 green）/ cargo test フル 52.4s → 33.76s（1632 passed・baseline は 1628 tests 時の値のため単純比でない点に注意）
+  - **1 秒超ロングテストの残り**: history O(n²) のみ（round 11 台帳送り継続）
+  - **E2-6 折り畳み（HEAVY WHY コメント）**: 導入は `8443090`（web.rs 新規作成・導入時 lock 6 箇所 → 現在 21 箇所）。nextest 1 テスト 1 プロセスのため cargo test（1 プロセス・スレッド並列）時のみ直列化効果を持つ事実と、直列化目的という推定を分けて英語コメント化（"inferred from" 明示）
+  - 409 競合タイミング依存（jobs_lifecycle）は採用値 3 倍マージン + 3 回安定実行で担保。タスクレビュー Approved（Critical/Important 0）
