@@ -62,7 +62,7 @@
 
 | 候補 | 出所 | 再検討トリガー |
 |---|---|---|
-| 手書き TOML エディタの残存リスク（`exclude` 以外のマルチライン値での `find_key` 誤照合、`src/web/api.rs:2723-2734`。検証ステップで parse 失敗は拾えるが「valid だが意味が違う」編集は検出不能） | round 12 テーマ1 | PBI 2026-12-03-06（config_store 切り出し）時に誤照合防御テストを併設 |
+| 手書き TOML エディタの残存リスク（`exclude` 以外のマルチライン値での `find_key` 誤照合。検証ステップで parse 失敗は拾えるが「valid だが意味が違う」編集は検出不能） | round 12 テーマ1 | ✅ 解決済み（PBI 2026-12-03-06・`a2b74cc` で config_store.rs に誤照合防御テスト 3 件を併設済み — 2026-12-04 実見確認） |
 | graphify-out 陳腐化の継続監視 | round 10 から引継 | C7 実施後は round 12 時点で更新済み。次の全体レビュー時に `graphify update .` を併走 |
 | exit-path 列挙 pin | round 10 から引継（14/15） | フロー関数が 15 を超えたら |
 | append_history 本体の O(n) 全量再書き込み（JSONL 移行等。テストコスト側は PBI 2026-12-04-01 で seed 方式により解決済み — なぜなぜ再分析 2026-12-04） | prioritizer 台帳（RICE 0.25） | (a) history 周辺の変更時 (b) MAX_HISTORY_ENTRIES 変更時（旧 (c) スイート 60 秒超はテストコスト解消により削除） |
