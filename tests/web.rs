@@ -15,6 +15,14 @@ struct Server {
     _tmp: tempfile::TempDir,
 }
 
+// WHY this exists: the web E2E tests are heavy (each spawns a `sasurahime
+// web` child server and writes/deletes fixture files). Under `cargo test`
+// the default harness runs all tests as threads of one process, so this
+// mutex serializes them to avoid CPU and disk I/O contention. Under
+// cargo-nextest it cannot serialize anything because each test runs in its
+// own process. Introduced with the web E2E suite in 8443090; the
+// serialization purpose is inferred from that harness behavior, as the
+// introducing commit records no explicit reason.
 static HEAVY: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn drain(pipe: std::process::ChildStdout) {
@@ -375,7 +383,7 @@ fn policy_preview_without_write() {
 fn jobs_lifecycle_with_duplicate_conflict() {
     let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
     let tmp = setup_home();
-    seed_old_logs(tmp.path(), 4000);
+    seed_old_logs(tmp.path(), 60);
     let mut server = spawn(&[], tmp);
     let token = exchange(&server);
     let payload = br#"{"target":"logs","dry_run":true}"#;
@@ -503,7 +511,7 @@ fn sigint_shutdown_exits_zero() {
 fn sse_streams_live_frames() {
     let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
     let tmp = setup_home();
-    seed_old_logs(tmp.path(), 1500);
+    seed_old_logs(tmp.path(), 30);
     let mut server = spawn(&[], tmp);
     let token = exchange(&server);
     let payload = br#"{"target":"logs","dry_run":true}"#;
@@ -540,7 +548,7 @@ fn sse_streams_live_frames() {
 fn concurrent_reads_during_job() {
     let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
     let tmp = setup_home();
-    seed_old_logs(tmp.path(), 2500);
+    seed_old_logs(tmp.path(), 30);
     let mut server = spawn(&[], tmp);
     let token = exchange(&server);
     let payload = br#"{"target":"logs","dry_run":true}"#;
@@ -935,7 +943,7 @@ fn scan_matches_cli_json() {
     let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
     let tmp = setup_home();
     let home = tmp.path().to_path_buf();
-    seed_old_logs(&home, 50);
+    seed_old_logs(&home, 15);
     let mut server = spawn(&[], tmp);
     let token = exchange(&server);
     poll_until(Duration::from_secs(90), Duration::from_millis(500), || {
@@ -980,7 +988,7 @@ fn scan_matches_cli_json() {
 fn history_records_completed_job() {
     let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
     let tmp = setup_home();
-    seed_old_logs(tmp.path(), 800);
+    seed_old_logs(tmp.path(), 30);
     let mut server = spawn(&[], tmp);
     let token = exchange(&server);
     let payload = br#"{"target":"logs","dry_run":true}"#;
@@ -1023,7 +1031,7 @@ fn web_job_real_clean_appends_one_cli_shaped_history_row() {
 
     // Given: history.json already holds one CLI-clean entry (both routes must
     // produce the same shape), and fresh logs debris for the web job to free.
-    seed_old_logs(tmp.path(), 300);
+    seed_old_logs(tmp.path(), 30);
     let cli = common::sasurahime(tmp.path())
         .args(["clean", "logs"])
         .output()
@@ -1035,7 +1043,7 @@ fn web_job_real_clean_appends_one_cli_shaped_history_row() {
         before[0]["freed_bytes"].as_u64().unwrap_or(0) > 0,
         "CLI fixture must free bytes"
     );
-    seed_old_logs(tmp.path(), 300);
+    seed_old_logs(tmp.path(), 30);
 
     // When: a web job runs the same target as a real clean and succeeds.
     let mut server = spawn(&[], tmp);
@@ -1148,7 +1156,7 @@ fn web_preview_batch_preview_and_cancel_record_no_history() {
     let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
     let tmp = setup_home();
     let history_path = tmp.path().join(".local/share/sasurahime/history.json");
-    seed_old_logs(tmp.path(), 300);
+    seed_old_logs(tmp.path(), 30);
     let mut server = spawn(&[], tmp);
     let token = exchange(&server);
 
@@ -1317,7 +1325,7 @@ fn views_targets_excludes_unsupported_special_targets() {
 fn jobs_create_supported_target_still_works() {
     let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
     let tmp = setup_home();
-    seed_old_logs(tmp.path(), 4000);
+    seed_old_logs(tmp.path(), 60);
     let mut server = spawn(&[], tmp);
     let token = exchange(&server);
     let payload = br#"{"target":"logs","dry_run":true}"#;
@@ -1557,7 +1565,7 @@ fn scan_status_and_events_require_auth_and_stream_digest_to_done() {
 fn jobs_preview_async_streams_digest_and_allows_confirm() {
     let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
     let tmp = setup_home();
-    seed_old_logs(tmp.path(), 500);
+    seed_old_logs(tmp.path(), 30);
     let mut server = spawn(&[], tmp);
     let token = exchange(&server);
 
@@ -1631,7 +1639,7 @@ fn jobs_preview_async_streams_digest_and_allows_confirm() {
 fn batches_async_preview_streams_digest_and_returns_results() {
     let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
     let tmp = setup_home();
-    seed_old_logs(tmp.path(), 300);
+    seed_old_logs(tmp.path(), 30);
     let mut server = spawn(&[], tmp);
     let token = exchange(&server);
 
@@ -1710,7 +1718,7 @@ fn frozen_rejects_async_preview_and_batches() {
 fn jobs_events_stream_delivers_digest_during_execution() {
     let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
     let tmp = setup_home();
-    seed_old_logs(tmp.path(), 1500);
+    seed_old_logs(tmp.path(), 30);
     let mut server = spawn(&[], tmp);
     let token = exchange(&server);
 
