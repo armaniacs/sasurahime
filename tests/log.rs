@@ -1,27 +1,9 @@
-use assert_cmd::Command;
 use std::fs;
 use std::time::{Duration, SystemTime};
 use tempfile::TempDir;
 
-fn sasurahime(home: &std::path::Path) -> Command {
-    let mut cmd = Command::cargo_bin("sasurahime").unwrap();
-    cmd.env("HOME", home);
-    cmd.env("PATH", "/usr/bin:/bin");
-    cmd
-}
-
-fn set_mtime(path: &std::path::Path, mtime: SystemTime) {
-    // std::fs::set_times requires an open fd, and write-open is impossible
-    // for directories, so dirs open read-only (futimens accepts that).
-    let f = if path.is_dir() {
-        fs::File::open(path)
-    } else {
-        fs::File::options().write(true).open(path)
-    }
-    .unwrap();
-    f.set_times(fs::FileTimes::new().set_modified(mtime))
-        .unwrap();
-}
+mod common;
+use common::{sasurahime, set_mtime};
 
 fn write_aged(path: &std::path::Path, days_old: u64) {
     fs::write(path, b"log content").unwrap();

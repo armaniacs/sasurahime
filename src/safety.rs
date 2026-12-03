@@ -284,31 +284,6 @@ mod tests {
         );
     }
 
-    /// Removes an env var for the test body and restores it on drop, even
-    /// during a panic, so a failed test cannot unset it for parallel tests.
-    /// (`test_helpers::EnvGuard` can only set a value.)
-    struct UnsetEnvGuard {
-        key: &'static str,
-        previous: Option<String>,
-    }
-
-    impl UnsetEnvGuard {
-        fn unset(key: &'static str) -> Self {
-            let previous = std::env::var(key).ok();
-            std::env::remove_var(key);
-            Self { key, previous }
-        }
-    }
-
-    impl Drop for UnsetEnvGuard {
-        fn drop(&mut self) {
-            match &self.previous {
-                Some(v) => std::env::set_var(self.key, v),
-                None => std::env::remove_var(self.key),
-            }
-        }
-    }
-
     #[test]
     fn is_safe_delete_target_stays_active_when_home_unset() {
         // HOME unset used to silently disable the HOME/ancestor guard. The
@@ -319,7 +294,7 @@ mod tests {
         let _lock = crate::context::TEST_LOCK
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let _guard = UnsetEnvGuard::unset("HOME");
+        let _guard = crate::test_helpers::EnvGuard::unset("HOME");
         let real_home = dirs::home_dir().expect("dirs fallback must resolve without HOME");
         assert!(
             !is_safe_delete_target(&real_home),

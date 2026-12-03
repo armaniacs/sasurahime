@@ -1,13 +1,8 @@
-use assert_cmd::Command;
 use std::fs;
 use tempfile::TempDir;
 
-fn sasurahime(home: &std::path::Path) -> Command {
-    let mut cmd = Command::cargo_bin("sasurahime").unwrap();
-    cmd.env("HOME", home);
-    cmd.env("PATH", "/usr/bin:/bin");
-    cmd
-}
+mod common;
+use common::sasurahime;
 
 /// Creates a fake `mise` whose `ls --current` output is fixed.
 /// The output is written to a temp file to avoid shell quoting issues with

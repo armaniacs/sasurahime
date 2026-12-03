@@ -1,7 +1,9 @@
-use assert_cmd::Command;
 use std::fs;
 use std::time::{Duration, SystemTime};
 use tempfile::TempDir;
+
+mod common;
+use common::{combined_output, sasurahime, set_mtime};
 
 const TWO_ENTRIES: &str = r#"[
     {"timestamp":"2026-05-25T10:30:00+09:00","cleaner":"uv","freed_bytes":500000000,"skipped_count":0},
@@ -13,13 +15,6 @@ const THREE_ENTRIES: &str = r#"[
     {"timestamp":"2026-05-24T22:15:00+09:00","cleaner":"brew","freed_bytes":1200000000,"skipped_count":1},
     {"timestamp":"2026-05-23T18:00:00+09:00","cleaner":"xcode","freed_bytes":3500000000,"skipped_count":0}
 ]"#;
-
-fn sasurahime(home: &std::path::Path) -> Command {
-    let mut cmd = Command::cargo_bin("sasurahime").unwrap();
-    cmd.env("HOME", home);
-    cmd.env("PATH", "/usr/bin:/bin");
-    cmd
-}
 
 fn write_history(home: &std::path::Path, entries: &str) {
     let dir = home.join(".local/share/sasurahime");
@@ -215,11 +210,7 @@ fn permanent_clean_keeps_an_audit_trail_without_verbose() {
         .unwrap();
 
     assert!(output.status.success());
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let combined = combined_output(&output);
     assert!(
         combined.contains("Permanently deleted: no Trash copy was kept."),
         "--permanent must keep a minimal audit trail without --verbose, got:\n{combined}"
@@ -244,11 +235,7 @@ fn clean_trash_shows_size_and_finder_guidance() {
         .unwrap();
 
     assert!(output.status.success(), "clean trash must exit 0");
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let combined = combined_output(&output);
     assert!(
         combined.contains("Trash holds:"),
         "the Trash size must be shown, got:\n{combined}"
@@ -329,12 +316,7 @@ fn written_history_entries_keep_the_rfc3339_local_offset_shape() {
     let aged = log_dir.join("parity-pin.log");
     fs::write(&aged, b"log content").unwrap();
     let mtime = SystemTime::now() - Duration::from_secs(10 * 86_400);
-    fs::File::options()
-        .write(true)
-        .open(&aged)
-        .unwrap()
-        .set_times(fs::FileTimes::new().set_modified(mtime))
-        .unwrap();
+    set_mtime(&aged, mtime);
 
     let output = sasurahime(tmp.path())
         .args(["--permanent", "clean", "logs"])

@@ -1,13 +1,8 @@
-use assert_cmd::Command;
 use std::fs;
 use tempfile::TempDir;
 
-fn sasurahime(home: &std::path::Path) -> Command {
-    let mut cmd = Command::cargo_bin("sasurahime").unwrap();
-    cmd.env("HOME", home);
-    cmd.env("PATH", "/usr/bin:/bin");
-    cmd
-}
+mod common;
+use common::{sasurahime, set_mtime, write_config};
 
 #[test]
 fn missing_config_does_not_crash() {
@@ -199,10 +194,7 @@ fn per_cleaner_older_than_days_hides_new_files_in_scan() {
     fs::write(cache_dir.join("data"), b"content").unwrap();
     // Set mtime to 60 days ago (old enough to pass older_than_days = 30)
     let old_mtime = SystemTime::now() - Duration::from_secs(60 * 86_400);
-    fs::File::open(&cache_dir)
-        .unwrap()
-        .set_times(fs::FileTimes::new().set_modified(old_mtime))
-        .unwrap();
+    set_mtime(&cache_dir, old_mtime);
 
     // Create a new cache dir that should be excluded
     let new_cache = tmp.path().join(".cache/new-tool");
@@ -211,13 +203,7 @@ fn per_cleaner_older_than_days_hides_new_files_in_scan() {
     // Don't set mtime — it stays current
 
     // Config: older_than_days = 30 for "act" (which uses DeleteDirs with act cache)
-    let config_dir = tmp.path().join(".config/sasurahime");
-    fs::create_dir_all(&config_dir).unwrap();
-    fs::write(
-        config_dir.join("config.toml"),
-        "[cleaner.act]\nolder_than_days = 30\n",
-    )
-    .unwrap();
+    write_config(tmp.path(), "[cleaner.act]\nolder_than_days = 30\n");
 
     let output = sasurahime(tmp.path()).arg("scan").output().unwrap();
     assert!(output.status.success());
@@ -304,22 +290,11 @@ fn per_cleaner_older_than_days_for_logs_affects_scan() {
     // Write an old log file (should be cleaned)
     fs::write(log_dir.join("old.log"), b"old content").unwrap();
     let old_mtime = SystemTime::now() - Duration::from_secs(60 * 86_400);
-    fs::File::options()
-        .write(true)
-        .open(log_dir.join("old.log"))
-        .unwrap()
-        .set_times(fs::FileTimes::new().set_modified(old_mtime))
-        .unwrap();
+    set_mtime(&log_dir.join("old.log"), old_mtime);
 
     // Config: older_than_days = 7 for "logs"
     // With keep_days=7, a 60-day-old log is pruneable
-    let config_dir = tmp.path().join(".config/sasurahime");
-    fs::create_dir_all(&config_dir).unwrap();
-    fs::write(
-        config_dir.join("config.toml"),
-        "[cleaner.logs]\nolder_than_days = 7\n",
-    )
-    .unwrap();
+    write_config(tmp.path(), "[cleaner.logs]\nolder_than_days = 7\n");
 
     let output = sasurahime(tmp.path()).arg("scan").output().unwrap();
     assert!(output.status.success());

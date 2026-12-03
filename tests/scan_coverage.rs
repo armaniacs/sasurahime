@@ -1,24 +1,11 @@
-use assert_cmd::Command;
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
 use tempfile::TempDir;
 
-fn sasurahime(home: &Path) -> Command {
-    let mut cmd = Command::cargo_bin("sasurahime").unwrap();
-    cmd.env("HOME", home);
-    cmd.env("PATH", "/usr/bin:/bin");
-    cmd
-}
-
-fn install_script(bin_dir: &Path, name: &str, body: &str) {
-    fs::create_dir_all(bin_dir).unwrap();
-    let path = bin_dir.join(name);
-    fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-}
+mod common;
+use common::{install_script, sasurahime};
 
 fn write_docker_raw(home: &Path) {
     let p = home.join("Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw");

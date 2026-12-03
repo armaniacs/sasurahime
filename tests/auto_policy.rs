@@ -2,33 +2,11 @@ use std::fs;
 use std::process::Command;
 use tempfile::TempDir;
 
-fn sasurahime(home: &std::path::Path) -> Command {
-    let bin = env!("CARGO_BIN_EXE_sasurahime");
-    let mut cmd = Command::new(bin);
-    cmd.env("HOME", home);
-    cmd.env("PATH", "/usr/bin:/bin");
-    cmd
-}
-
-fn write_policy(home: &std::path::Path, policy: &str) {
-    let config_dir = home.join(".config/sasurahime");
-    fs::create_dir_all(&config_dir).unwrap();
-    fs::write(config_dir.join("config.toml"), policy).unwrap();
-}
-
-fn make_old_act_cache(home: &std::path::Path) -> std::path::PathBuf {
-    let act_cache = home.join(".cache/act");
-    fs::create_dir_all(&act_cache).unwrap();
-    fs::write(act_cache.join("dummy"), [0u8; 4096]).unwrap();
-    // 2020-01-01: comfortably older than any age threshold.
-    let status = Command::new("touch")
-        .args(["-t", "202001010000"])
-        .arg(&act_cache)
-        .status()
-        .expect("touch available on macOS");
-    assert!(status.success());
-    act_cache
-}
+mod common;
+use common::{
+    combined_output, make_hint_debris, make_old_act_cache, sasurahime_std as sasurahime,
+    write_policy,
+};
 
 #[test]
 fn auto_without_policy_refuses_to_run() {
@@ -38,11 +16,7 @@ fn auto_without_policy_refuses_to_run() {
         !output.status.success(),
         "no [policy] section must refuse to delete anything"
     );
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let combined = combined_output(&output);
     assert!(
         combined.contains("no [policy] section"),
         "the refusal must explain how to fix it, got:\n{combined}"
@@ -63,11 +37,7 @@ fn auto_refuses_when_config_exists_without_policy_section() {
         !output.status.success(),
         "an existing config without [policy] must refuse `auto`"
     );
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let combined = combined_output(&output);
     assert!(
         combined.contains("no [policy] section"),
         "the refusal must name the missing [policy] section, got:\n{combined}"
@@ -89,11 +59,7 @@ fn auto_dry_run_prints_the_plan_without_deleting() {
         .output()
         .unwrap();
     assert!(output.status.success());
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let combined = combined_output(&output);
     assert!(
         act_cache.exists(),
         "dry-run must not delete, got:\n{combined}"
@@ -115,11 +81,7 @@ fn auto_applies_the_policy_and_leaves_history() {
         .output()
         .unwrap();
     assert!(output.status.success());
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let combined = combined_output(&output);
     assert!(
         !act_cache.exists(),
         "the policy-allowed target must be cleaned, got:\n{combined}"
@@ -147,11 +109,7 @@ fn auto_skips_risky_targets_with_guidance() {
 
     let output = sasurahime(tmp.path()).arg("auto").output().unwrap();
     assert!(output.status.success());
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let combined = combined_output(&output);
     assert!(
         combined.contains("never runs unattended"),
         "irreversible targets must be skipped with guidance, got:\n{combined}"
@@ -176,11 +134,7 @@ fn auto_with_age_filter_skips_fresh_entries() {
         .output()
         .unwrap();
     assert!(output.status.success());
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let combined = combined_output(&output);
     assert!(
         act_cache.exists(),
         "fresh entries must not be deleted under the policy, got:\n{combined}"
@@ -279,11 +233,7 @@ fn auto_never_runs_manual_targets_even_with_include_manual() {
         downloads.join("installer.dmg").exists(),
         "a Manual target must never be deleted by auto, even with include_manual"
     );
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let combined = combined_output(&output);
     assert!(
         combined.contains("downloads"),
         "the skipped Manual target must be reported, got:\n{combined}"
@@ -347,11 +297,7 @@ fn auto_never_runs_colima_even_with_include_manual() {
         .output()
         .unwrap();
     assert!(output.status.success());
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let combined = combined_output(&output);
     assert!(
         combined.contains("colima") && combined.contains("never runs unattended"),
         "the skipped colima target must be reported with guidance, got:\n{combined}"
@@ -360,24 +306,6 @@ fn auto_never_runs_colima_even_with_include_manual() {
         colima_dir.join("_lima/colima/disk.img").exists(),
         "colima must never be deleted by auto, even with include_manual, got:\n{combined}"
     );
-}
-
-/// 2 MB of debris in a KNOWN_ENTRIES directory, a multiple of the 4096-byte
-/// APFS page so `format::dir_size` (st_blocks × 512) measures it exactly —
-/// comfortably above the 1 MB log threshold.
-const HINTS_DEBRIS_BYTES: usize = 2_097_152;
-
-/// Creates debris for the no-quit "Diagnostic Reports" hint entry
-/// (~/Library/Logs/DiagnosticReports, threshold 1 MB). The no-quit
-/// KNOWN_ENTRIES keep the run deterministic in a tempdir HOME (no osascript,
-/// no relaunch — the quit path itself is pinned by the RecordingRunner tests
-/// in src/hint/mod.rs), and the directory is in the library_logs cleaner's
-/// SKIP_DIRS, so only the hints cleaner could ever touch it here.
-fn make_hint_debris(home: &std::path::Path) -> std::path::PathBuf {
-    let dir = home.join("Library/Logs/DiagnosticReports");
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("crash-report.ips"), vec![0u8; HINTS_DEBRIS_BYTES]).unwrap();
-    dir
 }
 
 #[test]
@@ -399,11 +327,7 @@ fn auto_never_runs_hints_even_with_include_manual() {
         .output()
         .unwrap();
     assert!(output.status.success(), "auto must succeed");
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let combined = combined_output(&output);
     assert!(
         combined.contains("hints (Moderate): never runs unattended"),
         "the skipped hints target must be reported with the quit-based guidance, got:\n{combined}"

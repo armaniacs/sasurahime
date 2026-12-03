@@ -1,13 +1,9 @@
-use assert_cmd::Command;
 use std::fs;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
-fn sasurahime(home: &Path) -> Command {
-    let mut cmd = Command::cargo_bin("sasurahime").unwrap();
-    cmd.env("HOME", home).env("PATH", "/usr/bin:/bin");
-    cmd
-}
+mod common;
+use common::sasurahime;
 
 fn make_container(home: &Path, sub: &str, name: &str) -> PathBuf {
     let dir = home.join("Library").join(sub).join(name);

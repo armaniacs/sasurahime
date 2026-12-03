@@ -1,19 +1,8 @@
-use assert_cmd::Command;
 use std::fs;
 use tempfile::TempDir;
 
-fn sasurahime(home: &std::path::Path) -> Command {
-    let mut cmd = Command::cargo_bin("sasurahime").unwrap();
-    cmd.env("HOME", home);
-    cmd.env("PATH", "/usr/bin:/bin");
-    cmd
-}
-
-fn create_large_log(home: &std::path::Path) {
-    let dir = home.join("Library/Logs/BloatApp");
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("crash.log"), vec![0u8; (100 * 1024 * 1024) + 1]).unwrap();
-}
+mod common;
+use common::{create_large_log, sasurahime};
 
 fn create_small_log(home: &std::path::Path) {
     let dir = home.join("Library/Logs/SmallApp");

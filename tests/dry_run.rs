@@ -18,32 +18,13 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::process::Command;
 use tempfile::TempDir;
 
-fn sasurahime(home: &std::path::Path) -> Command {
-    let bin = env!("CARGO_BIN_EXE_sasurahime");
-    let mut cmd = Command::new(bin);
-    cmd.env("HOME", home);
-    cmd.env("PATH", "/usr/bin:/bin");
-    cmd
-}
-
-/// Same as `sasurahime`, with an explicit PATH so fake plugin executables
-/// are discoverable (tests/plugin.rs pattern).
-fn sasurahime_on_path(home: &std::path::Path, path: &str) -> Command {
-    let mut cmd = sasurahime(home);
-    cmd.env("PATH", path);
-    cmd
-}
-
-fn combined_output(output: &std::process::Output) -> String {
-    format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    )
-}
+mod common;
+use common::{
+    combined_output, make_diagnostic_reports, make_old_act_cache, sasurahime_std as sasurahime,
+    sasurahime_std_with_path as sasurahime_on_path, write_policy,
+};
 
 /// Fake `clean caches` observable: the node-gyp PathCleaner deletes these
 /// two HOME-scoped directories; the other caches cleaners only delegate to
@@ -63,26 +44,6 @@ fn make_derived_data(home: &std::path::Path) -> std::path::PathBuf {
     fs::create_dir_all(&project).unwrap();
     fs::write(project.join("build.txt"), "x").unwrap();
     project
-}
-
-fn write_policy(home: &std::path::Path, policy: &str) {
-    let config_dir = home.join(".config/sasurahime");
-    fs::create_dir_all(&config_dir).unwrap();
-    fs::write(config_dir.join("config.toml"), policy).unwrap();
-}
-
-fn make_old_act_cache(home: &std::path::Path) -> std::path::PathBuf {
-    let act_cache = home.join(".cache/act");
-    fs::create_dir_all(&act_cache).unwrap();
-    fs::write(act_cache.join("dummy"), [0u8; 4096]).unwrap();
-    // 2020-01-01: comfortably older than any age threshold.
-    let status = Command::new("touch")
-        .args(["-t", "202001010000"])
-        .arg(&act_cache)
-        .status()
-        .expect("touch available on macOS");
-    assert!(status.success());
-    act_cache
 }
 
 #[test]
@@ -318,21 +279,6 @@ fn global_dry_run_before_auto_prints_the_plan_without_deleting() {
 }
 
 // --- PBI-80: the hint flow honors the global --dry-run ---
-
-/// Fake `scan` hint observable: the Diagnostic Reports hint entry
-/// (Library/Logs/DiagnosticReports, 1 MB log threshold, no process to quit
-/// and no relaunch) deletes this HOME-scoped directory for real when the
-/// hint prompt is answered y without --dry-run. An entry with
-/// `process_name: None` keeps the control free of any osascript side
-/// effect on the machine running the tests.
-fn make_diagnostic_reports(home: &std::path::Path) -> std::path::PathBuf {
-    let dir = home.join("Library/Logs/DiagnosticReports");
-    fs::create_dir_all(&dir).unwrap();
-    // 2 MB, a multiple of the 4096-byte APFS page so `format::dir_size`
-    // (st_blocks × 512) measures it above the 1 MB log threshold.
-    fs::write(dir.join("crash-report.ips"), vec![0u8; 2_097_152]).unwrap();
-    dir
-}
 
 /// Runs sasurahime with a short piped stdin, so a flow that reads the hint
 /// prompt consumes the answer and a flow that never prompts leaves it

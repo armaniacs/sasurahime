@@ -1,12 +1,7 @@
-use assert_cmd::Command;
 use tempfile::TempDir;
 
-fn sasurahime(home: &std::path::Path) -> Command {
-    let mut cmd = Command::cargo_bin("sasurahime").unwrap();
-    cmd.env("HOME", home);
-    cmd.env("PATH", "/usr/bin:/bin");
-    cmd
-}
+mod common;
+use common::{combined_output, sasurahime};
 
 #[test]
 fn scan_shows_vm_swap_row_with_size_and_uptime() {
@@ -37,11 +32,7 @@ fn clean_vm_swap_is_a_no_op_with_reboot_guidance() {
         .unwrap();
 
     assert!(output.status.success(), "clean vm-swap must exit 0");
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let combined = combined_output(&output);
     assert!(
         combined.contains("reboot"),
         "clean must explain that swap is re-initialized on reboot, got:\n{combined}"

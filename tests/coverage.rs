@@ -1,9 +1,7 @@
-use assert_cmd::Command;
 use std::collections::HashSet;
 
-fn sasurahime() -> Command {
-    Command::cargo_bin("sasurahime").unwrap()
-}
+mod common;
+use common::sasurahime_bare as sasurahime;
 
 /// Verify every target listed in `targets` output has a matching CLI subcommand.
 #[test]

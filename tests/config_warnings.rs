@@ -1,19 +1,9 @@
 use assert_cmd::Command;
 use std::fs;
-use std::path::Path;
 use tempfile::TempDir;
 
-fn sasurahime(home: &Path) -> Command {
-    let mut cmd = Command::cargo_bin("sasurahime").unwrap();
-    cmd.env("HOME", home).env("PATH", "/usr/bin:/bin");
-    cmd
-}
-
-fn write_config(home: &Path, body: &str) {
-    let dir = home.join(".config/sasurahime");
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("config.toml"), body).unwrap();
-}
+mod common;
+use common::{install_plugin, sasurahime, write_config};
 
 const HEADING: &str = "some [cleaner.*] settings have no effect";
 
@@ -98,13 +88,6 @@ fn unknown_cleaner_name_gets_its_own_line() {
 }
 
 // --- PBI-86: a plugin name is a known cleaner name ---
-
-fn install_plugin(dir: &Path, name: &str, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    let plugin = dir.join(name);
-    fs::write(&plugin, body).unwrap();
-    fs::set_permissions(&plugin, fs::Permissions::from_mode(0o755)).unwrap();
-}
 
 #[test]
 fn plugin_name_is_not_warned_about_as_unknown() {

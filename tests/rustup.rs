@@ -1,15 +1,10 @@
-use assert_cmd::Command;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use tempfile::TempDir;
 
-fn sasurahime(home: &Path) -> Command {
-    let mut cmd = Command::cargo_bin("sasurahime").unwrap();
-    cmd.env("HOME", home);
-    cmd.env("PATH", "/usr/bin:/bin");
-    cmd
-}
+mod common;
+use common::sasurahime;
 
 fn fake_rustup(bin_dir: &Path, output: &str) {
     let script = format!("#!/bin/sh\necho '{}'", output);

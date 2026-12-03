@@ -5,6 +5,9 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant, SystemTime};
 use wait_timeout::ChildExt as _;
 
+mod common;
+use common::set_mtime;
+
 struct Server {
     child: Child,
     port: u16,
@@ -228,12 +231,7 @@ fn seed_old_logs(home: &Path, count: usize) {
     for i in 0..count {
         let path = dir.join(format!("old-{i}.log"));
         std::fs::write(&path, &chunk).expect("log file");
-        std::fs::File::options()
-            .write(true)
-            .open(&path)
-            .expect("open log")
-            .set_modified(old)
-            .expect("age log file");
+        set_mtime(&path, old);
     }
 }
 
@@ -1705,12 +1703,7 @@ fn e2e_ai_agents_items_defaults_and_selected_session_clean() {
         proj.join(format!("{s2}.jsonl")),
         snapshots.join("old.sh"),
     ] {
-        std::fs::File::options()
-            .write(true)
-            .open(&path)
-            .expect("open fixture")
-            .set_modified(old)
-            .expect("age fixture");
+        set_mtime(&path, old);
     }
 
     let mut server = spawn(&[], tmp);
@@ -1939,16 +1932,8 @@ fn e2e_permission_denied_skip_reports_sanitized_skipped_details() {
     let child_log = locked_dir.join("nested.log");
     std::fs::write(&child_log, vec![b'x'; 2048]).expect("child log");
     let old = SystemTime::now() - Duration::from_secs(120 * 86_400);
-    std::fs::File::options()
-        .write(true)
-        .open(&child_log)
-        .expect("open child")
-        .set_modified(old)
-        .expect("age child");
-    std::fs::File::open(&locked_dir)
-        .expect("open locked dir")
-        .set_modified(old)
-        .expect("age locked dir");
+    set_mtime(&child_log, old);
+    set_mtime(&locked_dir, old);
     std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o500))
         .expect("chmod 0500");
     let _restore = RestorePerms(locked_dir.clone());

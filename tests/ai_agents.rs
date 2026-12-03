@@ -19,20 +19,21 @@
 //! tests/web.rs.
 
 use std::fs;
-use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime};
 use tempfile::TempDir;
 
-use sasurahime::cleaner::{CleanOptions, Cleaner};
+use sasurahime::cleaner::Cleaner;
 use sasurahime::cleaners::ai_agents::AiAgentsCleaner;
-use sasurahime::command::CommandRunner;
 use sasurahime::format::dir_size;
 use sasurahime::progress::ProgressReporter;
 use sasurahime::prompt::{CleanPrompt, PromptPort};
-use sasurahime::trash::TrashMode;
+
+mod common;
+use common::{
+    aged, combined_output, permanent_opts, sasurahime_std as sasurahime, set_mtime, write_config,
+    QuietReporter, TestRunner,
+};
 
 // ── fixtures ────────────────────────────────────────────────────────────────
 
@@ -46,37 +47,6 @@ const S2: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
 /// 4 KiB payloads: `format::dir_size` measures blocks×512, so a smaller
 /// dummy would report 0 bytes (the physical-block floor).
 const PAYLOAD: usize = 4096;
-
-fn sasurahime(home: &Path) -> Command {
-    let bin = env!("CARGO_BIN_EXE_sasurahime");
-    let mut cmd = Command::new(bin);
-    cmd.env("HOME", home);
-    cmd.env("PATH", "/usr/bin:/bin");
-    cmd
-}
-
-fn combined_output(output: &std::process::Output) -> String {
-    format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    )
-}
-
-fn set_mtime(path: &Path, mtime: SystemTime) {
-    let f = if path.is_dir() {
-        fs::File::open(path)
-    } else {
-        fs::File::options().write(true).open(path)
-    }
-    .unwrap_or_else(|e| panic!("fixture {path:?} must open for set_times: {e}"));
-    f.set_times(fs::FileTimes::new().set_modified(mtime))
-        .unwrap_or_else(|e| panic!("set_times failed on {path:?}: {e}"));
-}
-
-fn aged(days_old: u64) -> SystemTime {
-    SystemTime::now() - Duration::from_secs(days_old * 86_400)
-}
 
 /// Writes `~/.claude/<rel>` with the payload size, aged `days_old` days.
 fn put_aged(home: &Path, rel: &str, days_old: u64) -> PathBuf {
@@ -105,12 +75,6 @@ fn session_fixture(
         None
     };
     (jsonl, sibling)
-}
-
-fn write_config(home: &Path, config: &str) {
-    let dir = home.join(".config/sasurahime");
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("config.toml"), config).unwrap();
 }
 
 // ── scan --json helpers ─────────────────────────────────────────────────────
@@ -175,36 +139,6 @@ fn scan_reports_the_candidate_sum_and_the_allowlist_keeps_settings_out() {
 
 // ── the select-port mock (the PBI 102 seam shape) ───────────────────────────
 
-/// A runner whose external calls (only `chflags`, under Permanent mode)
-/// succeed; the deletion itself is std::fs under Permanent.
-struct TestRunner;
-
-impl CommandRunner for TestRunner {
-    fn run(&self, program: &str, _args: &[&str]) -> anyhow::Result<std::process::Output> {
-        Ok(std::process::Output {
-            status: std::process::ExitStatus::from_raw(0),
-            stdout: format!("{program} ok\n").into_bytes(),
-            stderr: vec![],
-        })
-    }
-
-    fn exists(&self, _program: &str) -> bool {
-        true
-    }
-}
-
-/// A reporter without live rendering: the mock port never asks for a screen.
-struct QuietReporter;
-
-impl ProgressReporter for QuietReporter {
-    fn show_spinner(&self) -> bool {
-        false
-    }
-    fn progress_init(&self, _label: &str, _total: usize) {}
-    fn progress_tick(&self, _path: &Path, _current: usize, _size: u64) {}
-    fn progress_finish(&self) {}
-}
-
 /// The select mock: records the (items, defaults) it is shown, then picks
 /// exactly the s1 session item.
 struct PickS1Port;
@@ -233,13 +167,6 @@ impl PromptPort for PickS1Port {
             .position(|l| l.contains(S1))
             .expect("the s1 session item must reach the select screen");
         Ok(Some(vec![pick]))
-    }
-}
-
-fn permanent_opts() -> CleanOptions {
-    CleanOptions {
-        trash_mode: TrashMode::Permanent,
-        ..Default::default()
     }
 }
 

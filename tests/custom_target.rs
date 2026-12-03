@@ -18,26 +18,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use tempfile::TempDir;
 
-fn sasurahime(home: &Path) -> Command {
-    let bin = env!("CARGO_BIN_EXE_sasurahime");
-    let mut cmd = Command::new(bin);
-    cmd.env("HOME", home).env("PATH", "/usr/bin:/bin");
-    cmd
-}
-
-fn write_config(home: &Path, body: &str) {
-    let dir = home.join(".config/sasurahime");
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("config.toml"), body).unwrap();
-}
-
-fn combined_output(output: &std::process::Output) -> String {
-    format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    )
-}
+mod common;
+use common::{combined_output, sasurahime, write_config};
 
 #[test]
 fn clean_custom_target_reaches_the_configured_path() {

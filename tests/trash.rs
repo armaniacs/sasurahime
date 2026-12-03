@@ -1,30 +1,15 @@
-use assert_cmd::Command;
 use std::fs;
 use tempfile::TempDir;
 
-fn sasurahime(home: &std::path::Path) -> Command {
-    let mut cmd = Command::cargo_bin("sasurahime").unwrap();
-    cmd.env("HOME", home);
-    cmd.env("PATH", "/usr/bin:/bin");
-    cmd
-}
-
-fn install_fake_uv(bin_dir: &std::path::Path) {
-    let script = bin_dir.join("uv");
-    fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-}
+mod common;
+use common::{install_fake_tool, sasurahime};
 
 #[test]
 fn dry_run_with_default_trash_mode_deletes_nothing() {
     let tmp = TempDir::new().unwrap();
     let bin_dir = tmp.path().join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
-    install_fake_uv(&bin_dir);
+    install_fake_tool(&bin_dir, "uv", false);
 
     let cache = tmp.path().join(".cache/uv/simple-v16");
     fs::create_dir_all(&cache).unwrap();
@@ -65,7 +50,7 @@ fn yes_permanent_requires_confirmation() {
     let tmp = TempDir::new().unwrap();
     let bin_dir = tmp.path().join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
-    install_fake_uv(&bin_dir);
+    install_fake_tool(&bin_dir, "uv", false);
 
     let uv_cache = tmp.path().join(".cache/uv");
     fs::create_dir_all(uv_cache.join("archive-v0")).unwrap();
@@ -96,7 +81,7 @@ fn uv_trash_mode_reports_logical_freed_when_trash_succeeds() {
     let tmp = TempDir::new().unwrap();
     let bin_dir = tmp.path().join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
-    install_fake_uv(&bin_dir);
+    install_fake_tool(&bin_dir, "uv", false);
 
     let uv_cache = tmp.path().join(".cache/uv");
     fs::create_dir_all(uv_cache.join("simple-v16")).unwrap();
@@ -150,7 +135,7 @@ fn permanent_mode_uv_clean_removes_old_indexes_unconditionally() {
     let tmp = TempDir::new().unwrap();
     let bin_dir = tmp.path().join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
-    install_fake_uv(&bin_dir);
+    install_fake_tool(&bin_dir, "uv", false);
 
     let uv_cache = tmp.path().join(".cache/uv");
     fs::create_dir_all(uv_cache.join("simple-v16")).unwrap();
@@ -194,7 +179,7 @@ fn clean_with_permanent_flag_does_not_show_trash_note() {
     let tmp = TempDir::new().unwrap();
     let bin_dir = tmp.path().join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
-    install_fake_uv(&bin_dir);
+    install_fake_tool(&bin_dir, "uv", false);
 
     let uv_cache = tmp.path().join(".cache/uv");
     fs::create_dir_all(uv_cache.join("simple-v16")).unwrap();
@@ -227,7 +212,7 @@ fn clean_dry_run_does_not_show_trash_note() {
     let tmp = TempDir::new().unwrap();
     let bin_dir = tmp.path().join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
-    install_fake_uv(&bin_dir);
+    install_fake_tool(&bin_dir, "uv", false);
 
     let uv_cache = tmp.path().join(".cache/uv");
     fs::create_dir_all(uv_cache.join("simple-v16")).unwrap();
@@ -260,7 +245,7 @@ fn permanent_dry_run_shows_freed_not_trash() {
     let tmp = TempDir::new().unwrap();
     let bin_dir = tmp.path().join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
-    install_fake_uv(&bin_dir);
+    install_fake_tool(&bin_dir, "uv", false);
 
     let uv_cache = tmp.path().join(".cache/uv");
     fs::create_dir_all(uv_cache.join("simple-v16")).unwrap();
@@ -297,7 +282,7 @@ fn config_trash_mode_false_disables_trash() {
 
     let bin_dir = tmp.path().join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
-    install_fake_uv(&bin_dir);
+    install_fake_tool(&bin_dir, "uv", false);
 
     let uv_cache = tmp.path().join(".cache/uv");
     fs::create_dir_all(uv_cache.join("simple-v16")).unwrap();

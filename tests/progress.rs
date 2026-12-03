@@ -1,34 +1,13 @@
-use assert_cmd::Command;
 use std::fs;
 use tempfile::TempDir;
 
-fn sasurahime(home: &std::path::Path) -> Command {
-    let mut cmd = Command::cargo_bin("sasurahime").unwrap();
-    cmd.env("HOME", home);
-    cmd.env("PATH", "/usr/bin:/bin");
-    cmd
-}
+mod common;
+use common::{combined_output, create_large_log, sasurahime, set_old_mtime};
 
 fn create_log_app(home: &std::path::Path, name: &str, size: u64) {
     let dir = home.join("Library/Logs").join(name);
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("crash.log"), vec![0u8; (size as usize) + 1]).unwrap();
-}
-
-fn create_large_log(home: &std::path::Path) {
-    let dir = home.join("Library/Logs/BloatApp");
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("crash.log"), vec![0u8; (100 * 1024 * 1024) + 1]).unwrap();
-}
-
-fn set_old_mtime(path: &std::path::Path) {
-    // 2020-01-01 00:00 — comfortably older than any day threshold.
-    let status = std::process::Command::new("touch")
-        .args(["-t", "202001010000"])
-        .arg(path)
-        .status()
-        .expect("touch available on macOS");
-    assert!(status.success());
 }
 
 #[test]
@@ -284,11 +263,7 @@ fn clean_all_deep_suppress_hides_per_target_notes() {
         .unwrap();
 
     assert!(output.status.success(), "clean all must exit 0");
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let combined = combined_output(&output);
     assert!(
         !combined.contains("Permanently deleted"),
         "--deep-suppress must hide per-target notes:\n{combined}"
@@ -317,11 +292,7 @@ fn single_target_deep_suppress_hides_the_post_clean_note() {
         .unwrap();
 
     assert!(output.status.success());
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let combined = combined_output(&output);
     assert!(
         !combined.contains("Permanently deleted"),
         "--deep-suppress must hide the single-target note:\n{combined}"
