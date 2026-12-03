@@ -27,6 +27,15 @@ A pin greps `include_str!` source for a structural property; reach for one only 
 - Anchor the grep on the **definition line** of the pinned item (`pub(crate) fn safe_delete(`, `fn delete_selected(`), never a call site.
 - Keep the pinned literal out of the pin's own source by assembling it with `split` / `format` (precedents: the ledger-bypass pin in `src/trash.rs`, the tool-failure wording pin in `src/command.rs`).
 
+## Shared fixtures (`common/mod.rs`)
+
+Cross-file test fixtures (E2E spawn builders `sasurahime` / `sasurahime_std`
+with the PATH pin, fake-tool installers, config/policy writers, debris and
+mtime helpers, PBI-102 seam mocks) live in `tests/common/mod.rs` and are
+referenced as `mod common;` + `use common::…`. Do not re-inline a fixture
+that common already owns; add a new helper there instead of a local copy.
+Per-test statics and web.rs's HTTP harness stay local by convention.
+
 ## Select-port injection (PBI 102)
 
 The interactive selection path is E2E-walkable through the prompt seam, not through a real terminal. Tests inject a mock `PromptPort` with `CleanPrompt::with_port(port)` (a thread-local guard: it installs the mock for the current thread and restores the ambient TTY resolution on drop), then call the top-level `Cleaner::clean()` of an interactive-gated cleaner with a `tempdir` as `HOME`.

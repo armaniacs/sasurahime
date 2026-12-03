@@ -44,6 +44,17 @@ Core cleaners from the early PBIs:
 
 Full target list: `sasurahime targets` or `docs/SUPPORTED.md`.
 
+## Web UI (`web/`)
+
+Server-side web module added in round 12-era PBIs. Shape: `api.rs` is the
+router + validation helpers only; job/batch/runner engines live in `api/`
+siblings (`runners.rs` owns `run_job` / `run_preview_job` / `run_batch` and
+the single post-clean owner `finish_clean_outcome`), static assets live in
+`assets/` (vanilla ES modules; every asset must be registered in
+`ASSET_TABLE` — the SSOT for serving). History recording for web runs goes
+through `batch::write_history_entry_if_needed`, never a local
+`append_history` call.
+
 ## Entry points (`main.rs`)
 
 `sasurahime scan [--json]`, `sasurahime clean <target>`, `sasurahime targets`, `sasurahime explore`, `sasurahime stats` (alias `history`), `sasurahime doctor`, `sasurahime auto [--dry-run]`, `sasurahime --yes` (non-interactive full clean), no args = interactive TUI.
