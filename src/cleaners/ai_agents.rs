@@ -1,6 +1,7 @@
 //! `ai-agents` cleaner: AI coding agent leftovers, driven by the agent
-//! table below. Today the table carries one row — Claude Code under
-//! `~/.claude`.
+//! table below. The table carries four rows today — Claude Code under
+//! `~/.claude` (PBI 2026-12-02-01) plus OpenCode, Codex CLI and Gemini
+//! CLI (PBI 2026-12-02-02).
 //!
 //! Hybrid deletion policy (PBI 2026-12-02-01):
 //! - **Session candidates** (`~/.claude/projects/<encoded>/<uuid>.jsonl` plus
@@ -82,6 +83,68 @@ pub const CLAUDE_SHAPES: AgentShapes = AgentShapes {
     session_suffix: ".jsonl",
 };
 
+/// OpenCode's layout under `~/.local/share/opencode` (PBI 2026-12-02-02,
+/// field-surveyed 2026-12-04). Only the three deposition directories are
+/// allowlisted — hash-named accumulations the tool regenerates on demand:
+///
+/// - `shell/` and `tool-output/`: one `<hash>/` directory per shell
+///   session / tool call.
+/// - `snapshot/`: `snapshot/<hash>/<hash>/` two-level restore points
+///   (the recursive [`newest_mtime`] judges the whole subtree, so the
+///   second hash level needs no special shape).
+///
+/// Everything else in the surveyed root is protected and matches no shape:
+/// `opencode.db` (+`-wal`/`-shm`, the single SQLite store — never partially
+/// deleted), `worktree/` (live working trees), `storage/` (migration
+/// markers), `project/` (config), `bin/` (the binary) and
+/// `auth.json`/`account.json` (credentials). `logs/` is owned by the
+/// `logs` cleaner (`log.rs` lists it as a builtin target), so it must
+/// never appear here — that would double-count one path in two targets.
+/// `~/.cache/opencode/` is out of scope entirely: its `bin/`/`npm/`/
+/// `packages/` content is plugin/runtime substance with no safely
+/// removable cache candidate (docs carry the manual guidance).
+pub const OPENCODE_SHAPES: AgentShapes = AgentShapes {
+    cache_dirs: &["shell", "tool-output", "snapshot"],
+    aged_file_dirs: &[],
+    // No session candidates in this PBI (the conversation-recording shape
+    // is ledgered for a later PBI): a name that cannot collide with
+    // OpenCode's real layout keeps the session scan fail-closed —
+    // `scan_sessions` finds no such directory and yields nothing.
+    projects_dir: "__unused__",
+    session_suffix: ".jsonl",
+};
+
+/// Codex CLI's layout under `~/.codex` (PBI 2026-12-02-02). Only `log/`
+/// is allowlisted. The tool was **not installed** on the survey machine
+/// (2026-12-04), so this allowlist is a design-time hypothesis, not a
+/// surveyed fact — re-verify it against a real installation before
+/// widening it. `sessions/` (the conversation recordings) is deliberately
+/// out of scope (ledgered for a later PBI), and `auth.json`/`config.toml`
+/// are protected: they match no shape.
+pub const CODEX_SHAPES: AgentShapes = AgentShapes {
+    cache_dirs: &["log"],
+    aged_file_dirs: &[],
+    // No session candidates in this PBI (see OPENCODE_SHAPES).
+    projects_dir: "__unused__",
+    session_suffix: ".jsonl",
+};
+
+/// Gemini CLI's layout under `~/.gemini` (PBI 2026-12-02-02). `tmp/`
+/// holds the per-session `<hash>/` scratch directories the tool
+/// regenerates. The tool's state beyond `tmp/` was only thinly populated
+/// on the survey machine (2026-12-04), so re-verify the allowlist against
+/// a real installation before widening it. `settings.json`,
+/// `oauth_creds.json`, `google_accounts.json`, `state.json`, `user_id`,
+/// `installation_id`, `GEMINI.md`, `antigravity*/`, `config/` and
+/// `sandbox/` are protected: they match no shape.
+pub const GEMINI_SHAPES: AgentShapes = AgentShapes {
+    cache_dirs: &["tmp"],
+    aged_file_dirs: &[],
+    // No session candidates in this PBI (see OPENCODE_SHAPES).
+    projects_dir: "__unused__",
+    session_suffix: ".jsonl",
+};
+
 /// One row of the agent table: a single AI coding agent whose leftovers
 /// this cleaner may remove. Root, display name and allowlist shapes ride
 /// the row (the `AppSupportTarget` pattern), so a second agent is one
@@ -106,13 +169,35 @@ pub struct AgentTarget {
 
 /// The agent table. One row per agent, walked everywhere (scan, detect,
 /// clean, selectable items); a row whose root does not exist under HOME
-/// is the not-installed case and is skipped silently.
-pub const AGENTS: &[AgentTarget] = &[AgentTarget {
-    id: "claude",
-    display: "Claude Code",
-    root: ".claude",
-    shapes: &CLAUDE_SHAPES,
-}];
+/// is the not-installed case and is skipped silently. Row order is also
+/// the primary-target order for detect's verbose path (the first
+/// installed row's root is shown).
+pub const AGENTS: &[AgentTarget] = &[
+    AgentTarget {
+        id: "claude",
+        display: "Claude Code",
+        root: ".claude",
+        shapes: &CLAUDE_SHAPES,
+    },
+    AgentTarget {
+        id: "opencode",
+        display: "OpenCode",
+        root: ".local/share/opencode",
+        shapes: &OPENCODE_SHAPES,
+    },
+    AgentTarget {
+        id: "codex",
+        display: "Codex CLI",
+        root: ".codex",
+        shapes: &CODEX_SHAPES,
+    },
+    AgentTarget {
+        id: "gemini",
+        display: "Gemini CLI",
+        root: ".gemini",
+        shapes: &GEMINI_SHAPES,
+    },
+];
 
 // ── the fail-closed gate ──
 
@@ -730,10 +815,10 @@ impl Cleaner for AiAgentsCleaner {
             },
         );
         if crate::context::is_verbose() {
-            // The first installed row's root: with the single Claude row
-            // this is ~/.claude, exactly as before. Several roots cannot
-            // be one path (the LogCleaner multi-target precedent), so the
-            // first row stays the primary target.
+            // The first installed row's root: the table order makes Claude
+            // the primary target whenever it is installed. Several roots
+            // cannot be one path (the LogCleaner multi-target precedent),
+            // so the first row stays the primary target.
             r = r.with_target(self.agent_root(primary).to_string_lossy().to_string());
         }
         r
@@ -1716,5 +1801,296 @@ mod tests {
         assert!(r.skipped.is_empty(), "{:?}", r.skipped);
         assert!(r.bytes_freed > 0);
         assert!(!jsonl.exists() && !snap.exists());
+    }
+
+    // ── the 2026-12-02-02 rows: OpenCode / Codex CLI / Gemini CLI ──────
+
+    /// A three-row table with only the new agents: the `with_agents` seam
+    /// keeps these unit tests independent of the production table's row
+    /// set and order (the TWO_ROWS pattern above).
+    const NEW_ROWS: &[AgentTarget] = &[
+        AgentTarget {
+            id: "opencode",
+            display: "OpenCode",
+            root: ".local/share/opencode",
+            shapes: &OPENCODE_SHAPES,
+        },
+        AgentTarget {
+            id: "codex",
+            display: "Codex CLI",
+            root: ".codex",
+            shapes: &CODEX_SHAPES,
+        },
+        AgentTarget {
+            id: "gemini",
+            display: "Gemini CLI",
+            root: ".gemini",
+            shapes: &GEMINI_SHAPES,
+        },
+    ];
+
+    fn agent_row(id: &str) -> &'static AgentTarget {
+        AGENTS
+            .iter()
+            .find(|a| a.id == id)
+            .expect("the agent row must exist in the table")
+    }
+
+    #[test]
+    fn agents_table_carries_the_four_rows() {
+        // The table is the SSOT for ids/roots/display names; pin its
+        // content so an accidental row edit surfaces here first.
+        let ids: Vec<&str> = AGENTS.iter().map(|a| a.id).collect();
+        assert_eq!(ids, vec!["claude", "opencode", "codex", "gemini"]);
+        let opencode = agent_row("opencode");
+        assert_eq!(opencode.display, "OpenCode");
+        assert_eq!(opencode.root, ".local/share/opencode");
+        let codex = agent_row("codex");
+        assert_eq!(codex.display, "Codex CLI");
+        assert_eq!(codex.root, ".codex");
+        let gemini = agent_row("gemini");
+        assert_eq!(gemini.display, "Gemini CLI");
+        assert_eq!(gemini.root, ".gemini");
+    }
+
+    #[test]
+    fn new_rows_reject_protected_paths_fail_closed() {
+        // The surveyed protected content of each root, written as real
+        // files: the gate must refuse every one of them *by shape* (the
+        // allowlist is the definition of deletable — never a blocklist).
+        // This doubles as proof the AgentShapes structure is untouched:
+        // the refusals ride the unchanged classify_rel.
+        let tmp = TempDir::new().unwrap();
+        let cases: &[(&str, &Path, &[&str])] = &[
+            (
+                "opencode",
+                &tmp.path().join(".local/share/opencode"),
+                &[
+                    "opencode.db",
+                    "opencode.db-wal",
+                    "opencode.db-shm",
+                    "auth.json",
+                    "account.json",
+                    "log/run.log",
+                    "logs/run.log",
+                    "worktree/d563dc/tree.file",
+                    "storage/migration",
+                    "project/config.json",
+                    "bin/opencode",
+                    // cache dirs are wholesale-only shapes: a file or a
+                    // deeper level inside one is never a candidate
+                    "shell/snap.json",
+                    "snapshot/a/b/payload",
+                ],
+            ),
+            (
+                "codex",
+                &tmp.path().join(".codex"),
+                &[
+                    "auth.json",
+                    "config.toml",
+                    "sessions/conv.jsonl",
+                    "log/2026/run.log",
+                ],
+            ),
+            (
+                "gemini",
+                &tmp.path().join(".gemini"),
+                &[
+                    "settings.json",
+                    "oauth_creds.json",
+                    "google_accounts.json",
+                    "state.json",
+                    "user_id",
+                    "installation_id",
+                    "GEMINI.md",
+                    "antigravity/a",
+                    "config/settings",
+                    "sandbox/s",
+                    "tmp/a/b",
+                ],
+            ),
+        ];
+        for (id, root, rels) in cases {
+            fs::create_dir_all(root).unwrap();
+            for rel in *rels {
+                put(root, rel, 8);
+                assert_eq!(
+                    resolve_allowed(agent_row(id), root, Path::new(rel)),
+                    Err(GuardError::NotAllowed),
+                    "agent {id}: protected {rel} must never be a candidate"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn new_rows_allow_only_their_own_cache_dir_names() {
+        // Each agent's cache dirs resolve as wholesale-dir shapes, and the
+        // same bare name is NOT a shape for a different agent (per-row
+        // allowlists, never a shared one).
+        let tmp = TempDir::new().unwrap();
+        let oc = tmp.path().join(".local/share/opencode");
+        let cx = tmp.path().join(".codex");
+        let gm = tmp.path().join(".gemini");
+        fs::create_dir_all(oc.join("shell")).unwrap();
+        fs::create_dir_all(cx.join("log")).unwrap();
+        fs::create_dir_all(gm.join("tmp")).unwrap();
+        assert_eq!(
+            resolve_allowed(agent_row("opencode"), &oc, Path::new("shell")),
+            Ok(oc.join("shell"))
+        );
+        assert_eq!(
+            resolve_allowed(agent_row("codex"), &cx, Path::new("log")),
+            Ok(cx.join("log"))
+        );
+        assert_eq!(
+            resolve_allowed(agent_row("gemini"), &gm, Path::new("tmp")),
+            Ok(gm.join("tmp"))
+        );
+        // cross-agent names are refused by shape before the filesystem
+        assert_eq!(
+            resolve_allowed(agent_row("opencode"), &oc, Path::new("tmp")),
+            Err(GuardError::NotAllowed)
+        );
+        assert_eq!(
+            resolve_allowed(agent_row("codex"), &cx, Path::new("shell")),
+            Err(GuardError::NotAllowed)
+        );
+        assert_eq!(
+            resolve_allowed(agent_row("gemini"), &gm, Path::new("log")),
+            Err(GuardError::NotAllowed)
+        );
+    }
+
+    #[test]
+    fn opencode_snapshot_two_level_dir_is_judged_recursively_and_strictly() {
+        // The age gate reuses newest_mtime (recursive) + age::is_older_than
+        // (strict >): no per-agent age logic exists or may appear. The
+        // snapshot's two hash levels are judged from the inner file's
+        // mtime alone — the freshly created dir mtimes are ignored because
+        // the subtree below each holds files.
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join(".local/share/opencode");
+        let now = SystemTime::now();
+        let inner = root.join("snapshot/abc123/abc123def/payload.bin");
+        fs::create_dir_all(inner.parent().unwrap()).unwrap();
+        fs::write(&inner, b"x").unwrap();
+
+        set_mtime(&inner, now - Duration::from_secs(30 * SECONDS_PER_DAY));
+        assert!(
+            scan_caches(agent_row("opencode"), &root, now, 30).is_empty(),
+            "exactly keep_days old is NOT a candidate (strict >)"
+        );
+
+        set_mtime(&inner, now - Duration::from_secs(30 * SECONDS_PER_DAY + 1));
+        let caches = scan_caches(agent_row("opencode"), &root, now, 30);
+        assert_eq!(caches.len(), 1, "{caches:?}");
+        assert_eq!(caches[0].id, "opencode/snapshot");
+        assert_eq!(caches[0].path, root.join("snapshot"));
+    }
+
+    #[test]
+    fn gemini_tmp_boundary_is_strictly_older() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join(".gemini");
+        let now = SystemTime::now();
+        let inner = root.join("tmp/abc123/session.json");
+        fs::create_dir_all(inner.parent().unwrap()).unwrap();
+        fs::write(&inner, b"x").unwrap();
+
+        set_mtime(&inner, now - Duration::from_secs(30 * SECONDS_PER_DAY));
+        assert!(
+            scan_caches(agent_row("gemini"), &root, now, 30).is_empty(),
+            "exactly keep_days old is NOT a candidate (strict >)"
+        );
+
+        set_mtime(&inner, now - Duration::from_secs(30 * SECONDS_PER_DAY + 1));
+        let caches = scan_caches(agent_row("gemini"), &root, now, 30);
+        assert_eq!(caches.len(), 1, "{caches:?}");
+        assert_eq!(caches[0].id, "gemini/tmp");
+    }
+
+    #[test]
+    fn opencode_log_dir_is_never_a_cache_candidate() {
+        // Structural double-count guard: the logs cleaner owns
+        // `~/.local/share/opencode/logs` (log.rs builtin target); the
+        // opencode row's cache_dirs must not cover it — aged log content
+        // yields no ai-agents candidate at all.
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join(".local/share/opencode");
+        let log = put_aged(&root, "logs/run-2026.log", 40, 1024);
+        put_aged(&root, "log/run.log", 40, 1024);
+
+        let caches = scan_caches(agent_row("opencode"), &root, SystemTime::now(), 30);
+        assert!(caches.is_empty(), "{caches:?}");
+        assert!(log.exists(), "the unit scan never deletes anything");
+    }
+
+    #[test]
+    fn with_agents_three_new_rows_yield_exactly_their_five_ids() {
+        // The seam test: a table of exactly the new rows (no Claude row)
+        // scans all three roots and emits precisely the five cache ids —
+        // prefixed, sorted, and accepted by clean_selected.
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let oc_root = home.join(".local/share/opencode");
+        put_aged(&oc_root, "shell/def456/snap.json", 40, 1024);
+        put_aged(&oc_root, "tool-output/tool_1/out.txt", 40, 1024);
+        put_aged(&oc_root, "snapshot/abc123/abc123def/payload.bin", 40, 1024);
+        put_aged(&home.join(".codex"), "log/agent.log", 40, 1024);
+        put_aged(&home.join(".gemini"), "tmp/abc123/session.json", 40, 1024);
+
+        let cl = cleaner(&tmp).with_agents(NEW_ROWS);
+        assert!(matches!(cl.detect().status, ScanStatus::Pruneable(_)));
+        let mut ids: Vec<String> = cl
+            .selectable_items()
+            .unwrap()
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        ids.sort();
+        assert_eq!(
+            ids,
+            vec![
+                "codex/log",
+                "gemini/tmp",
+                "opencode/shell",
+                "opencode/snapshot",
+                "opencode/tool-output",
+            ],
+            "the five cache ids are agent-prefixed and nothing else"
+        );
+
+        // A selected deletion may cross agents: picking codex/log and
+        // gemini/tmp deletes exactly those units and nothing else.
+        let cl = cleaner(&tmp).with_agents(NEW_ROWS);
+        let opts = CleanOptions {
+            selected_items: Some(vec!["codex/log".into(), "gemini/tmp".into()]),
+            trash_mode: crate::trash::TrashMode::Permanent,
+            ..Default::default()
+        };
+        let r = cl.clean(false, &DeepSuppressReporter, &opts).unwrap();
+        assert!(r.skipped.is_empty(), "{:?}", r.skipped);
+        assert!(r.bytes_freed > 0);
+        assert!(!home.join(".codex/log").exists());
+        assert!(!home.join(".gemini/tmp").exists());
+        assert!(oc_root.join("shell").exists(), "unselected units survive");
+    }
+
+    #[test]
+    fn with_agents_codex_only_row_without_root_is_not_found() {
+        // The not-installed gate is per row: a table carrying only the
+        // codex row over a HOME without ~/.codex is NotFound, never an
+        // error — the E2E not-found pin, redone at the seam level.
+        let tmp = TempDir::new().unwrap();
+        let cl = cleaner(&tmp).with_agents(&NEW_ROWS[1..2]);
+        assert!(matches!(cl.detect().status, ScanStatus::NotFound));
+        assert!(cl.selectable_items().unwrap().is_empty());
+        let r = cl
+            .clean(false, &DeepSuppressReporter, &CleanOptions::default())
+            .unwrap();
+        assert_eq!(r.bytes_freed, 0);
+        assert_eq!(r.exit_code(), 0);
     }
 }

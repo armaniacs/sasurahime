@@ -66,7 +66,7 @@ sasurahime は **56 のクリーンターゲット** を提供しています。
 | `orphan-containers` | アンインストール済みアプリの `~/Library/Containers` と `~/Library/Group Containers` の残骸（対話的のみ、`--yes` では非実行） |
 | `library-caches` | `~/Library/Caches/` のアプリ別一覧。既知アプリのキャッシュのみ削除可能（対話的のみ、`--yes` では非実行） |
 | `app-support` | `~/Library/Application Support/` 内の既知アプリのキャッシュ（対話的のみ、`--yes` では非実行） |
-| `ai-agents` | Claude Code の残骸 `~/.claude`（古いセッション記録とキャッシュ。対話的のみ、`--yes` では非実行） |
+| `ai-agents` | AI コーディングエージェントの残骸（Claude Code・OpenCode・Codex CLI・Gemini CLI。古いセッション記録とキャッシュ。対話的のみ、`--yes` では非実行） |
 | `trash` | `~/.Trash` のサイズを報告（スキャンのみ） |
 
 ---
@@ -1255,20 +1255,49 @@ Local Storage、ワークスペースには一切触れません。
 
 **カテゴリ:** AI エージェント
 
-**削除対象:** [Claude Code](https://claude.com/claude-code) が `~/.claude` に
-溜める残骸。候補は 2 系統あり、どちらも `older_than_days`(既定 30 日)より
-古いものだけが対象です。
+**削除対象:** AI コーディングエージェントが HOME 直下のルートに溜める残骸。
+エージェントテーブルには現在 4 行あります:
+[Claude Code](https://claude.com/claude-code)、OpenCode、Codex CLI、
+Gemini CLI。ルートが存在しないエージェントは黙ってスキップされます。
+`older_than_days`(既定 30 日)より古い項目だけが候補になり、候補になるのは
+エージェントごとの許可リスト形状に一致するパスだけです。
 
-- **セッション記録:** `projects/<エンコード済みプロジェクト>/<uuid>.jsonl` と、
-  同じ uuid の兄弟ディレクトリ `<uuid>/`(`subagents/`、`tool-results/` など)。
-  jsonl と兄弟ディレクトリの 1 組を 1 候補として数え、**対話で選択したものだけ**を
-  削除します。選択画面で未選択が既定です。
-- **キャッシュ系:** `shell-snapshots/` と `backups/`(`.claude.json.backup.*` のみ)
-  はファイルごとに、`cache/`、`paste-cache/`、`telemetry/` はディレクトリ全体を
-  1 単位として(中身で最も新しい項目の時刻で)年齢判定します。候補は選択画面で選択済みが既定です。
+| エージェント | ルート | 年齢判定の候補（中身で最も新しい項目の時刻で判定） |
+|---|---|---|
+| Claude Code | `~/.claude` | `shell-snapshots/*` と `backups/.claude.json.backup.*` はファイルごと、`cache/`、`paste-cache/`、`telemetry/` はディレクトリ全体 |
+| OpenCode | `~/.local/share/opencode` | `shell/`、`tool-output/`、`snapshot/` はディレクトリ全体 |
+| Codex CLI | `~/.codex` | `log/` はディレクトリ全体 |
+| Gemini CLI | `~/.gemini` | `tmp/` はディレクトリ全体 |
+
+**Claude Code** だけにはセッション記録系もあります:
+`projects/<エンコード済みプロジェクト>/<uuid>.jsonl` と、同じ uuid の兄弟
+ディレクトリ `<uuid>/`(`subagents/`、`tool-results/` など)。jsonl と兄弟
+ディレクトリの 1 組を 1 候補として数え、**対話で選択したものだけ**を削除します。
+選択画面ではセッションが未選択、キャッシュが選択済みの既定です。
+
+**削除したキャッシュディレクトリはツール自身が再生成します**(shell-snapshots
+の前例)。年齢ゲートが「中身が保持期間の間まったく触られていない」ことを
+既に確認しているため、古くなったディレクトリを削除してもツールの動作は
+壊れません。
+
+**エージェント固有の保護対象**（許可リスト外・fail-closed、絶対に候補に上がりません）:
+
+- **OpenCode:** `opencode.db`(+`-wal`/`-shm`。SQLite 単一 DB は部分削除しません)、
+  `worktree/`、`storage/`、`project/`、`bin/`、`auth.json`/`account.json`。
+  `logs/` は `logs` クリーナーの管轄で、二重計上しません。
+  `~/.cache/opencode/` はそもそも対象外です:`bin/`/`npm/`/`packages/` は
+  プラグイン・ランタイムの実体なので、使わなくなったプラグインがあると
+  わかっているときだけ手動で削除してください。
+- **Codex CLI:** `auth.json`、`config.toml`。**許可リストは設計時の仮説です
+  （調査マシンに導入実績がありません）。ツールを導入したら、信頼する前に
+  許可リストを実環境で再検証してください。**
+- **Gemini CLI:** `settings.json`、`oauth_creds.json`、`google_accounts.json`、
+  `state.json`、`user_id`、`installation_id`、`GEMINI.md`。**許可リストは
+  ほぼ空の導入状態で調査したものです。ツールを導入したら、信頼する前に
+  許可リストを実環境で再検証してください。**
 
 **detect の動作:**
-1. `~/.claude` が無い場合は `NotFound` を返します。
+1. どのエージェントのルートも無い場合は `NotFound` を返します。
 2. 許可リストに一致する形の候補だけを調べ、合計サイズを測ります。
 3. 候補が 0 件なら `Clean`、1 件以上あれば合計サイズ付きの `Pruneable` を返します。
 
@@ -1293,13 +1322,14 @@ older_than_days = 14
 - 許可リスト外にはファイルシステムに触れません(fail-closed)。`~/.claude` 直下の
   設定と認証
   (`.claude.json`、`.credentials.json`、`settings.json` など)も、ユーザー導入物
-  (`skills/`、`plugins/`、`commands/` など)も許可形状に一致しないため候補に
+  (`skills/`、`plugins/`、`commands/` など)も、上記のエージェント固有の保護対象も
+  許可形状に一致しないため候補に
   上がらず、絶対に削除されません。
 - `..`、絶対パス、シンボリックリンクは拒否します。シンボリックリンクはパスの
   どの要素にあっても拒否します。
 - **`--yes` では決して実行されません。** 対話または Web UI からのみ実行できます。
 - `debug/`、`statsig/`、`file-history/` などは削除候補に含まれません。削除して
-  よいのは、Claude Code が自動で再生成するキャッシュと、対話で選んだ古い
+  よいのは、各ツールが自動で再生成するキャッシュと、対話で選んだ古い
   セッション記録だけです。
 - `--dry-run` は副作用ゼロです。
 
