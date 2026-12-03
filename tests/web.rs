@@ -221,11 +221,39 @@ fn exchange(server: &Server) -> String {
     token
 }
 
-fn poll_until(timeout: Duration, step: Duration, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + timeout;
-    while !done() {
-        if Instant::now() > deadline {
-            panic!("timed out waiting for condition");
+/// Cap for one observation recorded by `poll_until`'s done closure. Large
+/// bodies (full JSON documents) would otherwise explode the timeout panic
+/// message, so longer observations are cut here.
+const OBSERVATION_MAX_CHARS: usize = 200;
+
+fn truncate_observation(observation: &str) -> String {
+    if observation.chars().count() <= OBSERVATION_MAX_CHARS {
+        return observation.to_string();
+    }
+    let mut cut: String = observation.chars().take(OBSERVATION_MAX_CHARS).collect();
+    cut.push_str("...");
+    cut
+}
+
+fn poll_until(timeout: Duration, step: Duration, mut done: impl FnMut() -> Option<String>) {
+    let start = Instant::now();
+    let deadline = start + timeout;
+    loop {
+        match done() {
+            None => return,
+            Some(observation) => {
+                if Instant::now() > deadline {
+                    // The observation that trips the deadline is the final one:
+                    // the panic can only fire after done() returned Some, so
+                    // there is always a last observation to report.
+                    let elapsed = start.elapsed();
+                    let last = truncate_observation(&observation);
+                    panic!(
+                        "poll_until timed out after {elapsed:?} (timeout {timeout:?}, \
+                         step {step:?}); last observation: {last}"
+                    );
+                }
+            }
         }
         std::thread::sleep(step);
     }
@@ -309,10 +337,17 @@ fn scan_refresh_flow() {
     poll_until(Duration::from_secs(90), Duration::from_millis(500), || {
         let (status, _, body) = get(server.port, "/api/views/scan", Some(&token));
         if status != 200 {
-            return false;
+            return Some(format!("status={status}"));
         }
         let value = json_body(&body);
-        value["stale"] == false && value["targets"].as_array().is_some_and(|t| !t.is_empty())
+        let stale_cleared = value["stale"] == false;
+        let has_targets = value["targets"].as_array().is_some_and(|t| !t.is_empty());
+        if stale_cleared && has_targets {
+            return None;
+        }
+        Some(format!(
+            "status={status} stale_cleared={stale_cleared} has_targets={has_targets}"
+        ))
     });
     let _ = server.child.kill();
     let _ = server.child.wait();
@@ -401,7 +436,13 @@ fn jobs_lifecycle_with_duplicate_conflict() {
     assert_eq!(status, 409);
     poll_until(Duration::from_secs(90), Duration::from_millis(500), || {
         let (status, _, body) = get(server.port, &format!("/api/jobs/{job_id}"), Some(&token));
-        status == 200 && json_body(&body)["job"]["state"] == "done"
+        if status == 200 && json_body(&body)["job"]["state"] == "done" {
+            return None;
+        }
+        Some(format!(
+            "status={status} body={}",
+            String::from_utf8_lossy(&body)
+        ))
     });
     let (status, _, body) = get(
         server.port,
@@ -949,10 +990,17 @@ fn scan_matches_cli_json() {
     poll_until(Duration::from_secs(90), Duration::from_millis(500), || {
         let (status, _, body) = get(server.port, "/api/views/scan", Some(&token));
         if status != 200 {
-            return false;
+            return Some(format!("status={status}"));
         }
         let value = json_body(&body);
-        value["stale"] == false && value["targets"].as_array().is_some_and(|t| !t.is_empty())
+        let stale_cleared = value["stale"] == false;
+        let has_targets = value["targets"].as_array().is_some_and(|t| !t.is_empty());
+        if stale_cleared && has_targets {
+            return None;
+        }
+        Some(format!(
+            "status={status} stale_cleared={stale_cleared} has_targets={has_targets}"
+        ))
     });
     let (status, _, body) = get(server.port, "/api/views/scan", Some(&token));
     assert_eq!(status, 200);
@@ -1004,7 +1052,13 @@ fn history_records_completed_job() {
     assert_eq!(status, 202);
     poll_until(Duration::from_secs(90), Duration::from_millis(500), || {
         let (status, _, body) = get(server.port, &format!("/api/jobs/{job_id}"), Some(&token));
-        status == 200 && json_body(&body)["job"]["state"] == "done"
+        if status == 200 && json_body(&body)["job"]["state"] == "done" {
+            return None;
+        }
+        Some(format!(
+            "status={status} body={}",
+            String::from_utf8_lossy(&body)
+        ))
     });
     let (status, _, body) = get(server.port, "/api/views/history", Some(&token));
     assert_eq!(status, 200);
@@ -1061,7 +1115,13 @@ fn web_job_real_clean_appends_one_cli_shaped_history_row() {
     assert_eq!(status, 202, "{}", String::from_utf8_lossy(&body));
     poll_until(Duration::from_secs(90), Duration::from_millis(500), || {
         let (status, _, body) = get(server.port, &format!("/api/jobs/{job_id}"), Some(&token));
-        status == 200 && json_body(&body)["job"]["state"] == "done"
+        if status == 200 && json_body(&body)["job"]["state"] == "done" {
+            return None;
+        }
+        Some(format!(
+            "status={status} body={}",
+            String::from_utf8_lossy(&body)
+        ))
     });
     let (_, _, body) = get(server.port, &format!("/api/jobs/{job_id}"), Some(&token));
     let job = json_body(&body)["job"].clone();
@@ -1185,7 +1245,13 @@ fn web_preview_batch_preview_and_cancel_record_no_history() {
             &format!("/api/batches/{batch_id}"),
             Some(&token),
         );
-        status == 200 && json_body(&body)["batch"]["state"] == "ready"
+        if status == 200 && json_body(&body)["batch"]["state"] == "ready" {
+            return None;
+        }
+        Some(format!(
+            "status={status} body={}",
+            String::from_utf8_lossy(&body)
+        ))
     });
 
     // Cancel a preview job before it can ever run.
@@ -1628,7 +1694,13 @@ fn jobs_preview_async_streams_digest_and_allows_confirm() {
     assert_eq!(status, 202);
     poll_until(Duration::from_secs(60), Duration::from_millis(250), || {
         let (status, _, body) = get(server.port, &format!("/api/jobs/{job_id}"), Some(&token));
-        status == 200 && json_body(&body)["job"]["state"] == "done"
+        if status == 200 && json_body(&body)["job"]["state"] == "done" {
+            return None;
+        }
+        Some(format!(
+            "status={status} body={}",
+            String::from_utf8_lossy(&body)
+        ))
     });
 
     let _ = server.child.kill();
@@ -1856,7 +1928,10 @@ fn e2e_interactive_item_selection_endpoint_allowlist_and_subset_clean() {
     );
     poll_until(Duration::from_secs(60), Duration::from_millis(200), || {
         let (s, _, b) = get(server.port, &format!("/api/jobs/{job_id}"), Some(&token));
-        s == 200 && json_body(&b)["job"]["state"] == "done"
+        if s == 200 && json_body(&b)["job"]["state"] == "done" {
+            return None;
+        }
+        Some(format!("status={s} body={}", String::from_utf8_lossy(&b)))
     });
 
     assert!(
@@ -1971,7 +2046,10 @@ fn e2e_ai_agents_items_defaults_and_selected_session_clean() {
     );
     poll_until(Duration::from_secs(60), Duration::from_millis(200), || {
         let (s, _, b) = get(server.port, &format!("/api/jobs/{job_id}"), Some(&token));
-        s == 200 && json_body(&b)["job"]["state"] == "done"
+        if s == 200 && json_body(&b)["job"]["state"] == "done" {
+            return None;
+        }
+        Some(format!("status={s} body={}", String::from_utf8_lossy(&b)))
     });
 
     assert!(
@@ -2076,7 +2154,10 @@ exit 0
     assert_eq!(ok_st, 202, "{}", String::from_utf8_lossy(&ok_body));
     poll_until(Duration::from_secs(30), Duration::from_millis(150), || {
         let (s, _, b) = get(server.port, &format!("/api/jobs/{job_id}"), Some(&token));
-        s == 200 && json_body(&b)["job"]["state"] == "done"
+        if s == 200 && json_body(&b)["job"]["state"] == "done" {
+            return None;
+        }
+        Some(format!("status={s} body={}", String::from_utf8_lossy(&b)))
     });
 
     // Part B: Selected snapshot delete failure exposes validated sudo_commands
@@ -2099,7 +2180,10 @@ exit 0
     assert_eq!(c_st, 202);
     poll_until(Duration::from_secs(30), Duration::from_millis(150), || {
         let (s, _, b) = get(server.port, &format!("/api/jobs/{snap_id}"), Some(&token));
-        s == 200 && json_body(&b)["job"]["state"] == "done"
+        if s == 200 && json_body(&b)["job"]["state"] == "done" {
+            return None;
+        }
+        Some(format!("status={s} body={}", String::from_utf8_lossy(&b)))
     });
     let (g_st, _, g_body) = get(server.port, &format!("/api/jobs/{snap_id}"), Some(&token));
     assert_eq!(g_st, 200);
@@ -2165,7 +2249,10 @@ fn e2e_permission_denied_skip_reports_sanitized_skipped_details() {
     assert_eq!(conf_st, 202);
     poll_until(Duration::from_secs(30), Duration::from_millis(150), || {
         let (s, _, b) = get(server.port, &format!("/api/jobs/{job_id}"), Some(&token));
-        s == 200 && json_body(&b)["job"]["state"] == "done"
+        if s == 200 && json_body(&b)["job"]["state"] == "done" {
+            return None;
+        }
+        Some(format!("status={s} body={}", String::from_utf8_lossy(&b)))
     });
 
     let (get_st, _, get_body) = get(server.port, &format!("/api/jobs/{job_id}"), Some(&token));
@@ -2412,10 +2499,17 @@ fn e2e_explore_frozen_mode_allows_scan_results_reveal_and_rejects_clean() {
     poll_until(Duration::from_secs(30), Duration::from_millis(100), || {
         let (s, _, b) = get(server.port, "/api/explore/results", Some(&token));
         if s != 200 {
-            return false;
+            return Some(format!("status={s}"));
         }
         let v = json_body(&b);
-        v["active"] == false && v["computed_at_secs"].is_u64()
+        let scan_done = v["active"] == false;
+        let has_computed_at = v["computed_at_secs"].is_u64();
+        if scan_done && has_computed_at {
+            return None;
+        }
+        Some(format!(
+            "status={s} scan_done={scan_done} has_computed_at={has_computed_at}"
+        ))
     });
 
     let (rev_st, _, rev_body) = post_json(
@@ -2470,10 +2564,17 @@ fn e2e_explore_clean_rejects_unsafe_unexplored_and_managed_paths() {
     poll_until(Duration::from_secs(30), Duration::from_millis(100), || {
         let (s, _, b) = get(server.port, "/api/explore/results", Some(&token));
         if s != 200 {
-            return false;
+            return Some(format!("status={s}"));
         }
         let v = json_body(&b);
-        v["active"] == false && v["computed_at_secs"].is_u64()
+        let scan_done = v["active"] == false;
+        let has_computed_at = v["computed_at_secs"].is_u64();
+        if scan_done && has_computed_at {
+            return None;
+        }
+        Some(format!(
+            "status={s} scan_done={scan_done} has_computed_at={has_computed_at}"
+        ))
     });
 
     for bad_path in [
