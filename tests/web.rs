@@ -1015,6 +1015,197 @@ fn history_records_completed_job() {
 }
 
 #[test]
+fn web_job_real_clean_appends_one_cli_shaped_history_row() {
+    let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
+    let tmp = setup_home();
+    let home = tmp.path().to_path_buf();
+    let history_path = home.join(".local/share/sasurahime/history.json");
+
+    // Given: history.json already holds one CLI-clean entry (both routes must
+    // produce the same shape), and fresh logs debris for the web job to free.
+    seed_old_logs(tmp.path(), 300);
+    let cli = common::sasurahime(tmp.path())
+        .args(["clean", "logs"])
+        .output()
+        .expect("CLI clean runs");
+    assert!(cli.status.success(), "CLI clean failed");
+    let before = read_history_rows(&history_path);
+    assert_eq!(before.len(), 1, "the CLI clean must have recorded one row");
+    assert!(
+        before[0]["freed_bytes"].as_u64().unwrap_or(0) > 0,
+        "CLI fixture must free bytes"
+    );
+    seed_old_logs(tmp.path(), 300);
+
+    // When: a web job runs the same target as a real clean and succeeds.
+    let mut server = spawn(&[], tmp);
+    let token = exchange(&server);
+    let payload = br#"{"target":"logs","dry_run":true}"#;
+    let (status, _, body) = post_json(server.port, "/api/jobs", Some(&token), payload);
+    assert_eq!(status, 202, "{}", String::from_utf8_lossy(&body));
+    let job_id = json_body(&body)["job_id"].as_u64().expect("job id");
+    let (status, _, body) = post_json(
+        server.port,
+        &format!("/api/jobs/{job_id}/confirm"),
+        Some(&token),
+        &[],
+    );
+    assert_eq!(status, 202, "{}", String::from_utf8_lossy(&body));
+    poll_until(Duration::from_secs(90), Duration::from_millis(500), || {
+        let (status, _, body) = get(server.port, &format!("/api/jobs/{job_id}"), Some(&token));
+        status == 200 && json_body(&body)["job"]["state"] == "done"
+    });
+    let (_, _, body) = get(server.port, &format!("/api/jobs/{job_id}"), Some(&token));
+    let job = json_body(&body)["job"].clone();
+
+    // Then: exactly one row is appended, shaped like the CLI row (same keys,
+    // owner-written fields), and visible in the history view and in stats.
+    // The row is identified by the job outcome, not by a timestamp delta:
+    // the owner writes second-granularity RFC3339 stamps, so a fast run can
+    // land in the same second as the CLI row.
+    let after = read_history_rows(&history_path);
+    assert_eq!(after.len(), 2, "exactly one row must be appended");
+    let job_freed = job["freed_bytes"].as_u64().expect("job freed bytes");
+    assert!(
+        job_freed > 0,
+        "fixture must free bytes (zero-byte runs are never recorded)"
+    );
+    let web_row = after
+        .iter()
+        .find(|e| e["freed_bytes"].as_u64() == Some(job_freed))
+        .expect("the appended web row must carry the job's freed bytes");
+    let keys = |v: &serde_json::Value| {
+        v.as_object()
+            .expect("history row object")
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        keys(web_row),
+        keys(&before[0]),
+        "web row must be CLI-shaped"
+    );
+    assert_eq!(web_row["cleaner"], "logs");
+    let web_freed = web_row["freed_bytes"].as_u64().expect("web freed bytes");
+    assert_eq!(
+        web_row["skipped_count"], job["skipped"],
+        "history must match the job outcome"
+    );
+    assert_eq!(web_row["moved_to_trash"], false);
+    assert!(sasurahime::history::is_rfc3339_local_offset_shape(
+        web_row["timestamp"].as_str().expect("web timestamp")
+    ));
+
+    let (status, _, body) = get(server.port, "/api/views/history", Some(&token));
+    assert_eq!(status, 200);
+    let hv = json_body(&body);
+    let entries = hv["entries"].as_array().expect("entries");
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["timestamp"] == web_row["timestamp"]
+                && e["freed_bytes"] == web_row["freed_bytes"]),
+        "the web row must be visible in /api/views/history"
+    );
+
+    let expected_total = sasurahime::format::format_bytes(
+        before[0]["freed_bytes"].as_u64().unwrap_or(0) + web_freed,
+    );
+    let out = common::sasurahime(&home)
+        .args(["stats"])
+        .output()
+        .expect("stats runs");
+    assert!(out.status.success(), "stats failed");
+    let stats_text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stats_text.contains(&expected_total),
+        "stats total must include the web-job bytes ({expected_total}): {stats_text}"
+    );
+    let runs_line = stats_text
+        .lines()
+        .find(|l| l.contains("Runs:"))
+        .expect("stats must print a Runs line");
+    let runs: String = runs_line
+        .rsplit(':')
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    assert_eq!(
+        runs, "2",
+        "stats must count both the CLI and the web run: {stats_text}"
+    );
+
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn web_preview_batch_preview_and_cancel_record_no_history() {
+    let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
+    let tmp = setup_home();
+    let history_path = tmp.path().join(".local/share/sasurahime/history.json");
+    seed_old_logs(tmp.path(), 300);
+    let mut server = spawn(&[], tmp);
+    let token = exchange(&server);
+
+    // Preview job (dry-run): the create response carries the preview shape.
+    // (The logs cleaner reports 0 freed on dry-run — the ledger measures on
+    // real deletion — so the pin here is the absence of history rows, not
+    // the byte count.)
+    let payload = br#"{"target":"logs","dry_run":true}"#;
+    let (status, _, body) = post_json(server.port, "/api/jobs", Some(&token), payload);
+    assert_eq!(status, 202, "{}", String::from_utf8_lossy(&body));
+    assert!(
+        json_body(&body)["preview"]["freed_bytes"]
+            .as_u64()
+            .is_some(),
+        "preview response must carry the freed-bytes field"
+    );
+
+    // Batch preview (dry-run items).
+    let batch = br#"{"items":[{"target":"logs","sub":null},{"target":"uv","sub":null}]}"#;
+    let (status, _, body) = post_json(server.port, "/api/batches", Some(&token), batch);
+    assert_eq!(status, 202, "{}", String::from_utf8_lossy(&body));
+    let batch_id = json_body(&body)["batch_id"].as_u64().expect("batch id");
+    poll_until(Duration::from_secs(90), Duration::from_millis(500), || {
+        let (status, _, body) = get(
+            server.port,
+            &format!("/api/batches/{batch_id}"),
+            Some(&token),
+        );
+        status == 200 && json_body(&body)["batch"]["state"] == "ready"
+    });
+
+    // Cancel a preview job before it can ever run.
+    let (status, _, body) = post_json(server.port, "/api/jobs", Some(&token), payload);
+    assert_eq!(status, 202, "{}", String::from_utf8_lossy(&body));
+    let cancel_id = json_body(&body)["job_id"].as_u64().expect("job id");
+    let (status, _, body) = post_json(
+        server.port,
+        &format!("/api/jobs/{cancel_id}/cancel"),
+        Some(&token),
+        &[],
+    );
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+
+    assert!(
+        !history_path.exists(),
+        "previews, batch previews and cancels must never write history"
+    );
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+fn read_history_rows(path: &Path) -> Vec<serde_json::Value> {
+    let text = std::fs::read_to_string(path).expect("history.json readable");
+    serde_json::from_str(&text).expect("history.json is a JSON array")
+}
+
+#[test]
 fn events_require_auth() {
     let mut server = start(&[]);
     let (status, _, _) = get(server.port, "/api/jobs/1/events", None);

@@ -1261,19 +1261,19 @@ fn handle_explore_clean(req: &RawRequest, state: &AppState) -> RawResponse {
     );
 
     let skipped_details = build_skipped_details(&clean_result.skipped, &state.deps.home);
-    if clean_result.bytes_freed > 0 {
-        let history_entry = crate::history::HistoryEntry {
-            timestamp: crate::history::current_timestamp_rfc3339(),
-            cleaner: "explore".to_string(),
-            freed_bytes: clean_result.bytes_freed,
-            skipped_count: clean_result.skipped.len(),
-            moved_to_trash: clean_result.uses_trash,
-        };
-        let history_dir = crate::history::default_history_dir(&state.deps.home);
-        if let Err(e) = crate::history::append_history(&history_entry, &history_dir) {
-            eprintln!("[web] failed to record explore history: {e:#}");
-        }
-    }
+    // History goes through the one recording guard, the same owner the CLI
+    // and the web job path use (report_single_target): it owns the real-run
+    // and zero-byte policy and the timestamp format, and a write failure is
+    // logged there without ever failing the clean itself. This is a real
+    // clean (the dry-run branch returned above), so the guard's dry_run side
+    // is false by construction.
+    crate::batch::write_history_entry_if_needed(
+        "explore",
+        false,
+        clean_result.bytes_freed,
+        clean_result.skipped.len(),
+        clean_result.uses_trash,
+    );
 
     let skipped_set: HashSet<PathBuf> = clean_result
         .skipped
@@ -4294,6 +4294,207 @@ mod tests {
     }
 
     #[test]
+    fn failed_and_zero_byte_jobs_record_no_history() {
+        // HOME pointed at a tempdir makes a (buggy) history write observable
+        // instead of polluting the developer's real history. The swap is
+        // serialized under TEST_LOCK because HOME is process-global, like the
+        // batch.rs history probes. Two jobs run: one whose real clean fails,
+        // one that frees zero bytes. Neither may reach the recording guard.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let _lock = crate::context::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let _guard = crate::test_helpers::EnvGuard::set("HOME", &home.to_string_lossy());
+        let history_path = home.join(".local/share/sasurahime/history.json");
+
+        // Failed real clean: the preview succeeds, the terminal clean errors.
+        let mut deps = test_deps_in(&tmp);
+        deps.clean_by_name = Arc::new(|_, _, dry, _| {
+            if dry {
+                return Ok(crate::cleaner::CleanResult::freed("uv", 1, false));
+            }
+            anyhow::bail!("clean exploded")
+        });
+        let state = test_state_with_deps(deps);
+        let hex = state.token.hex();
+        let resp = handle_api(
+            &post(
+                "/api/jobs",
+                br#"{"target":"uv","dry_run":true}"#.to_vec(),
+                8471,
+                &hex,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(resp.status, 202);
+        let id = serde_json::from_slice::<serde_json::Value>(&resp.body).unwrap()["job_id"]
+            .as_u64()
+            .unwrap();
+        let resp = handle_api(
+            &post(&format!("/api/jobs/{id}/confirm"), Vec::new(), 8471, &hex),
+            &state,
+            0,
+        );
+        assert_eq!(resp.status, 202);
+        run_job(&state, id);
+        let view = state.jobs.lock().unwrap().get(id).unwrap();
+        assert_eq!(view.state, "done");
+        assert!(!history_path.exists(), "a failed job must not be recorded");
+
+        // Zero-byte real run: the owner's guard short-circuits before any I/O.
+        let mut deps = test_deps_in(&tmp);
+        deps.clean_by_name = Arc::new(|_, _, _, _| Ok(crate::cleaner::CleanResult::empty("uv")));
+        let state = test_state_with_deps(deps);
+        let hex = state.token.hex();
+        let resp = handle_api(
+            &post(
+                "/api/jobs",
+                br#"{"target":"uv","dry_run":true}"#.to_vec(),
+                8471,
+                &hex,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(resp.status, 202);
+        let id = serde_json::from_slice::<serde_json::Value>(&resp.body).unwrap()["job_id"]
+            .as_u64()
+            .unwrap();
+        let resp = handle_api(
+            &post(&format!("/api/jobs/{id}/confirm"), Vec::new(), 8471, &hex),
+            &state,
+            0,
+        );
+        assert_eq!(resp.status, 202);
+        run_job(&state, id);
+        let view = state.jobs.lock().unwrap().get(id).unwrap();
+        assert_eq!(view.state, "done");
+        assert_eq!(view.freed_bytes, 0);
+        assert!(
+            !history_path.exists(),
+            "a zero-byte real run must not be recorded"
+        );
+    }
+
+    #[test]
+    fn explore_clean_records_the_owner_shaped_history_entry() {
+        // HOME pointed at a tempdir makes the recording observable (the owner
+        // resolves HOME itself), serialized under TEST_LOCK like the other
+        // HOME-scoped probes. Pins the full content contract: cleaner name,
+        // freed bytes, skipped count, trash flag and the owner's timestamp
+        // format.
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("config.toml"), "trash_mode = false\n").unwrap();
+        let unmanaged = tmp.path().join(".cache/huge-unmanaged");
+        std::fs::create_dir_all(&unmanaged).unwrap();
+        std::fs::write(unmanaged.join("blob.bin"), vec![b'h'; 4096]).unwrap();
+
+        let home = tmp.path().canonicalize().unwrap();
+        let _lock = crate::context::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let _guard = crate::test_helpers::EnvGuard::set("HOME", &home.to_string_lossy());
+        let history_path = home.join(".local/share/sasurahime/history.json");
+
+        let state = test_state_in(&tmp);
+        let token = state.token.hex();
+        assert_eq!(
+            handle_api(
+                &post(
+                    "/api/explore/scan",
+                    br#"{"preset":"caches"}"#.to_vec(),
+                    8471,
+                    &token,
+                ),
+                &state,
+                0,
+            )
+            .status,
+            202
+        );
+        run_explore_scan(&state);
+        let clean = handle_api(
+            &post(
+                "/api/explore/clean",
+                br#"{"paths":["~/.cache/huge-unmanaged"],"dry_run":false}"#.to_vec(),
+                8471,
+                &token,
+            ),
+            &state,
+            0,
+        );
+        assert_eq!(clean.status, 200);
+        let cv: serde_json::Value = serde_json::from_slice(&clean.body).unwrap();
+        assert!(cv["freed_bytes"].as_u64().unwrap() >= 4096);
+        assert_eq!(cv["skipped_count"], 0);
+        assert_eq!(cv["uses_trash"], false);
+
+        let text = std::fs::read_to_string(&history_path).expect("history recorded");
+        let entries: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["cleaner"], "explore");
+        assert_eq!(entries[0]["freed_bytes"], cv["freed_bytes"]);
+        assert_eq!(entries[0]["skipped_count"], cv["skipped_count"]);
+        assert_eq!(entries[0]["moved_to_trash"], cv["uses_trash"]);
+        assert!(
+            crate::history::is_rfc3339_local_offset_shape(
+                entries[0]["timestamp"].as_str().expect("timestamp")
+            ),
+            "timestamp must be the owner's RFC3339 format: {}",
+            entries[0]["timestamp"]
+        );
+    }
+
+    #[test]
+    fn explore_history_routes_through_the_single_recording_owner() {
+        // The explore path must not hand-build HistoryEntry values or call
+        // append_history directly: the recording guard — and with it the
+        // zero-byte policy and the timestamp format — lives in one place,
+        // batch::write_history_entry_if_needed -> history::write_history_entry.
+        // The needles are assembled from pieces so this test's own source
+        // cannot match them (the include_str! self-reference the batch.rs
+        // source pins already dodge).
+        let src = include_str!("api.rs");
+        let append_call = concat!("append", "_history(");
+        let hand_built = concat!("History", "Entry {");
+        assert!(
+            !src.contains(append_call),
+            "api.rs must not call history::{append_call} directly; route through batch::write_history_entry_if_needed"
+        );
+        assert!(
+            !src.contains(hand_built),
+            "api.rs must not hand-build a HistoryEntry literal; route through batch::write_history_entry_if_needed"
+        );
+    }
+
+    #[test]
+    fn batch_item_preview_failure_keeps_the_stderr_subject_bytes() {
+        // The batch preview failure line is greppable output with a
+        // byte-parity contract: "[web] batch {id} item {target} preview
+        // failed: ...". A past refactor dropped the "preview" segment
+        // (restored in 2072fc2); pin the two source fragments so the shape
+        // cannot drift again. The needles sit in finish_clean_outcome's
+        // error branch and run_batch's subject, so a source pin is the only
+        // layer that can hold them: no E2E target fails deterministically,
+        // and the eprintln is not capturable in-process.
+        let src = include_str!("api.rs");
+        // As in the explore pin above, the needles are assembled from
+        // pieces so this test's own source cannot match them.
+        let subject = concat!("format!(\"batch {id} item {} prev", "iew\", item.target)");
+        let log_line = concat!("\"[web] {log_subject} fail", "ed: {e:#}\"");
+        assert!(
+            src.contains(subject),
+            "the batch preview failure subject must keep the 'preview' segment"
+        );
+        assert!(
+            src.contains(log_line),
+            "the failure log line must keep the [web] subject prefix"
+        );
+    }
+
+    #[test]
     fn jobs_frozen_is_409() {
         let tmp = tempfile::TempDir::new().unwrap();
         let mut deps = test_deps_in(&tmp);
@@ -5633,6 +5834,15 @@ mod tests {
     fn explore_clean_enforces_frozen_allowlist_and_safety_guards() {
         let tmp = tempfile::TempDir::new().unwrap();
         std::fs::write(tmp.path().join("config.toml"), "trash_mode = false\n").unwrap();
+        // History recording routes through the owner, which resolves HOME
+        // itself. Point HOME at this tempdir (serialized under TEST_LOCK:
+        // process-global) so the /api/views/history assertion below observes
+        // the entry the clean wrote.
+        let home = tmp.path().canonicalize().unwrap();
+        let _lock = crate::context::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let _guard = crate::test_helpers::EnvGuard::set("HOME", &home.to_string_lossy());
         let caches = tmp.path().join(".cache");
         let uv_dir = caches.join("uv");
         let huge_unmanaged = caches.join("huge-unmanaged");
