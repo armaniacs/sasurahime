@@ -165,6 +165,42 @@ ls .plan/archived/ | grep -i "web-api-split"   # 重複 PBI の確認
 
 ## 移設マップ（完了時に記録）
 
+行番号は分割前の `src/web/api.rs`（e8dbc5f 時点・6214 行）基準。
+
 | 旧行範囲（api.rs） | シンボル | 新ファイル |
 |---|---|---|
-| （完了時に記入する） | | |
+| 3-14 | `CONFIG_FIELDS` | `src/web/api/config_store.rs` |
+| 34-133 | 検証ヘルパー群（err/bad_request/not_found/conflict/json_body/req_str/req_bool/opt_*） | `src/web/api.rs`（残置） |
+| 135-167 | `job_id_from` / `batch_id_from` / `target_items_name_from` | `src/web/api.rs`（残置） |
+| 169-193 | `config_version` | `src/web/api/config_store.rs` |
+| 195-215 | `snapshot_array` / `snapshot_items` / `snapshot_size_map` | `src/web/api/snapshot.rs` |
+| 217-399 | `HeartbeatSignal` / `ScopedHeartbeatGuard` / `spawn_scoped_heartbeat` / `run_with_heartbeat` / `WebProgressReporter` / `BatchProgressReporter` | `src/web/api/reporters.rs` |
+| 401-690 | `refresh_snapshot` / `refresh_snapshot_with_progress` / `build_snapshot` / csv・html 生成（`scan_csv` / `snapshot_html` 等） | `src/web/api/snapshot.rs` |
+| 692-698 | `skip_reason_name` | `src/web/api.rs`（残置） |
+| 700-839 | view ハンドラ（`handle_exchange` / `handle_resume` / `handle_server_shutdown` / `handle_views_scan` / `handle_views_targets` 等） | `src/web/api.rs`（残置） |
+| 841-1373 | explore エンジン+ハンドラ（`current_unix_secs` / `run_explore_scan` / `handle_explore_*` / `ExploreCleanReporter` / 各 guard） | `src/web/api/explore.rs` |
+| 1375-1403 | `fresh_config` / `handle_views_config` | `src/web/api/config_store.rs` |
+| 1405-1458 | `handle_policy_preview` | `src/web/api.rs`（残置） |
+| 1460-1614 | jobs 検証（`sub_is_valid` / `validate_target_and_sub` / `validate_selected_items` / `parse_items_field` / `handle_targets_items` 等） | `src/web/api/jobs.rs` |
+| 1616-1657 | `resolve_confirmations` | `src/web/api/jobs.rs` |
+| 1659-1866 | サニタイズ+分類（`sanitize_skipped_path` / `sanitize_reason_text` / `build_skipped_details` / `extract_apfs_sudo_commands` / `classify_error_summary`） | `src/web/api/jobs.rs` |
+| 1868-2067 | 統合済み完了後処理（`CleanOkArtifacts` / `clean_outcome_artifacts` / `finish_clean_outcome` / `run_job`） | `src/web/api/runners.rs` |
+| 2069-2423 | `handle_jobs_create` / `handle_jobs_confirm` / `handle_jobs_preview` | `src/web/api/jobs.rs` |
+| 2425-2470 | `run_preview_job` | `src/web/api/runners.rs` |
+| 2472-2514 | `parse_batch_items` | `src/web/api/jobs.rs` |
+| 2516-2596 | `handle_batches_create` / `handle_batches_get` / `handle_batches_events` | `src/web/api/jobs.rs` |
+| 2598-2794 | `run_batch` | `src/web/api/runners.rs` |
+| 2796-2842 | `handle_jobs_cancel` / `handle_jobs_get` / `handle_jobs_events` | `src/web/api/jobs.rs` |
+| 2844-3149 | 手書き TOML ラインエディタ（`toml_string` 〜 `exclude_spans_lines`）+ `handle_config_put` | `src/web/api/config_store.rs` |
+| 3151-3169 | `handle_export_csv` / `handle_export_json` / `handle_export_html` | `src/web/api/snapshot.rs` |
+| 3171-3258 | ルーター `handle_session` / `handle_api` | `src/web/api.rs`（残置） |
+| 3266-3366 | テスト共有フィクスチャ（`test_deps_in` / `test_state_in` / `post` / `get` 等） | `src/web/api/test_support.rs` |
+| 3393-3638 / 4003-4224 / 4497-4510 / 4826-4930 / 5077-5605 | jobs 系テスト（`bare_target_deps_in` 含む） | `src/web/api/jobs.rs` |
+| 4225-4380 / 4472-4496 / 4993-5076 / 5606-5712 | runners 系テスト | `src/web/api/runners.rs` |
+| 4381-4471 / 5713-6213 | explore 系テスト | `src/web/api/explore.rs` |
+| 3764-3842 / 3894-3953 | snapshot・export 系テスト | `src/web/api/snapshot.rs` |
+| 3882-3893 / 4511-4652 | config 系テスト | `src/web/api/config_store.rs` |
+| 4769-4794 / 4931-4992 | reporter 系テスト | `src/web/api/reporters.rs` |
+| 3368-3392 / 3639-3763 / 3843-3881 / 3954-4002 / 4653-4768 / 4795-4825 | session / format_event / views / policy / exchange / resume / shutdown 系テスト | `src/web/api.rs`（残置） |
+
+新設: `config_put_multiline_array_for_another_key_is_not_mismatched` / `config_put_multiline_string_content_is_not_matched` / `config_put_rejects_multiline_exclude_span_but_skips_comments`（`src/web/api/config_store.rs`、台帳送り項の golden 防御テスト）。
