@@ -79,15 +79,15 @@ Scenario: SQLite 単一 DB は部分削除せず候補から除外する (原則
 
 ## 受け入れ基準
 
-- [ ] 3 ツール分の候補が scan / clean / Web UI に現れ、PBI-01 と同じステータス語彙で表示される
-- [ ] 認証・設定・SQLite 単一 DB・worktree・storage・project・bin は**絶対に候補に上がらない**（pin テスト）
-- [ ] `logs` クリーナーが既に担当する `~/.local/share/opencode/logs` は二重計上しない（統合テスト）
-- [ ] ツール未導入時は「未導入」表示でエラーにならない（not-installed ゲート流用・新規分岐を作らない）
-- [ ] `cargo clippy --tests -- -D warnings` / `cargo fmt --check` / `cargo test` / `cargo build` 全緑
-- [ ] docs(supported-en/ja)の `ai-agents` セクションに 3 ツール分の表を追記。
+- [x] 3 ツール分の候補が scan / clean / Web UI に現れ、PBI-01 と同じステータス語彙で表示される
+- [x] 認証・設定・SQLite 単一 DB・worktree・storage・project・bin は**絶対に候補に上がらない**（pin テスト・28 パス）
+- [x] `logs` クリーナーが既に担当する `~/.local/share/opencode/logs` は二重計上しない（統合テスト）
+- [x] ツール未導入時は「未導入」表示でエラーにならない（not-installed ゲート流用・新規分岐を作らない）
+- [x] `cargo clippy --tests -- -D warnings` / `cargo fmt --check` / `cargo test` / `cargo build` 全緑
+- [x] docs(supported-en/ja)の `ai-agents` セクションに 3 ツール分の表を追記。
       Codex/Gemini 行に「**導入時に許可リストを実環境で再検証せよ**」、
       OpenCode に「db・worktree・~/.cache/opencode は手動案内」を明記
-- [ ] **`AgentShapes` 構造に diff がないこと**（diff が出た時点で本 PBI は中断・再計画する）
+- [x] **`AgentShapes` 構造に diff がないこと**（diff 実見で確認・削除行は旧テーブルと旧コメントのみ）
 
 ## テスト戦略(t_wadaスタイル)
 
@@ -178,12 +178,12 @@ PBI 記載どおり。**cache_dirs で候補化**。絶対除外: `settings.json
 
 ## Definition of Done
 
-- [ ] 全 BDD シナリオが自動テストとして実装されパスする
-- [ ] E2E/統合/単体のテストが揃い、`cargo test` 全緑
-- [ ] `cargo clippy --tests -- -D warnings` と `cargo fmt --check` ゼロ警告
-- [ ] コードレビュー完了
-- [ ] docs(supported-en/ja の ai-agents セクション)更新済み
-- [ ] リファクタリング完了
+- [x] 全 BDD シナリオが自動テストとして実装されパスする
+- [x] E2E/統合/単体のテストが揃い、`cargo test` 全緑
+- [x] `cargo clippy --tests -- -D warnings` と `cargo fmt --check` ゼロ警告
+- [x] コードレビュー完了
+- [x] docs(supported-en/ja の ai-agents セクション)更新済み
+- [x] リファクタリング完了
 
 ## 経過記録
 
@@ -195,3 +195,19 @@ PBI 記載どおり。**cache_dirs で候補化**。絶対除外: `settings.json
   (2) `~/.cache/opencode/` はターゲットから外す
   (3) なぜなぜ分析 3 グループ × 30 段（`.plan/whywhy-2026-12-04-pbi-0202-replan.md`）に基づく
   再計画（現行 shapes 準拠・テーブル 3 行）を承認。実装開始
+- 2026-12-04（実装完了）: worktree feat/ai-agents-3-tools で実装・統合コミット `b13c0b1`
+  （5 files +741/−46: ai_agents.rs +402・tests/ai_agents.rs +258・supported-en/ja・main.rs）。
+  - **shapes 無変更の実証**: `AgentShapes`・`classify_rel`・`scan_caches`・`resolve_allowed`・
+    `newest_mtime` の diff はゼロ（diff 実見で確認・削除行は旧テーブルと旧コメントのみ）。
+    テーブル 3 行 + shapes 定数 3 件（WHY コメントに実地調査事実を記録）。
+    `projects_dir: "__unused__"` で fail-closed 維持
+  - **テスト +14**（1632 → 1646）: E2E 6 件（シナリオ 1〜4・snapshot 2 段ハッシュ・
+    logs 二重計上なし・`--yes`/`clean all` 不実行）+ 単体 8 件（保護パス 28 件の fail-closed
+    拒否・`newest_mtime` 再帰 + 厳密 `>` 境界・テーブル SSOT・`with_agents` シーム 2 件）
+  - **レビューと修正**: レビューで `main.rs:342` のクリーナー説明文が Claude Code 専用の
+    まま残存を検出 → フォローアップで 4 エージェント構成に更新（`7b3785f`・既存 E2E pin と
+    整合）。タスクレビュー Approved（Critical/Important 0）
+  - **main ゲート**: cargo test **1646 passed**（46 suites・20.53s）/ clippy --tests
+    -D warnings 0 / fmt --check clean / build ok
+  - 台帳送り: 対話選択ファイル形状の一般化（Codex sessions）を round 12 台帳に登録
+    （`97613f5`・トリガー: Codex 導入時 or ai-agents 周辺の変更時）

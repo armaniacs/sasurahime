@@ -67,7 +67,7 @@
 | exit-path 列挙 pin | round 10 から引継（14/15） | フロー関数が 15 を超えたら |
 | append_history 本体の O(n) 全量再書き込み（JSONL 移行等。テストコスト側は PBI 2026-12-04-01 で seed 方式により解決済み — なぜなぜ再分析 2026-12-04） | prioritizer 台帳（RICE 0.25） | (a) history 周辺の変更時 (b) MAX_HISTORY_ENTRIES 変更時（旧 (c) スイート 60 秒超はテストコスト解消により削除） |
 | クリーナー内部実装監査 / 小モジュール監査 | prioritizer 台帳 | 該当クリーナー/モジュールへの変更依頼時に併走 |
-| PBI 2026-12-02-02 本体（OpenCode/Codex/Gemini 追加） | 進行中 PBI | C4（2026-12-03-02）完了後。実装手順は C4 が PBI ファイルを更新する |
+| PBI 2026-12-02-02 本体（OpenCode/Codex/Gemini 追加） | 進行中 PBI | ✅ 解決済み（2026-12-04 再計画版として実装・`b13c0b1`。AgentShapes 無変更・テーブル 3 行・テスト +14 で 1646。対話選択形状は下の行に台帳送り分離） |
 | ai-agents 対話選択ファイル形状の一般化（Codex `sessions/rollout-*` を対話選択候補にするには `AgentShapes` へ selection-only file 形状追加が要る。OpenCode セッションは SQLite 移行済みで部分削除不可のため対象外） | PBI 2026-12-02-02 再計画（2026-12-04・なぜなぜ分析 `.plan/whywhy-2026-12-04-pbi-0202-replan.md` の P3「実データのある形状だけを足す」） | (a) Codex 導入時（実環境で許可リストを再検証の上設計） (b) ai-agents 周辺の変更時 |
 
 ## 積み残しセクション
