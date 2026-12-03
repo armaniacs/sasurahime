@@ -44,7 +44,7 @@ Batch 1: `2026-12-03-09`（web.rs）∥ `2026-12-03-10`（scan.rs）並列 → B
 |---|---|---|
 | SSE イベント列 pin（event 型 + 順序を stream_events ファミリごとに pin・round 12 の replay 契約 `server.rs:131-134` を基準にする） | 本台帳 E2-4 | stream_events / SSE フレーム形式 / ASSET_TABLE 周辺の次回変更時 |
 | E2E per-test 下限 ~0.5s（exec 課税）の抜本対策 | 本台帳・共有知識 | スイート 60 秒超。レバーは E2E spawn 回数の削減 |
-| history O(n²) | round 11 から引継 | (a) history 周辺の変更時 (b) MAX_HISTORY_ENTRIES 変更時 (c) スイート 60 秒超 |
+| history O(n²) | round 11 から引継 | ✅ 解決済み（PBI 2026-12-04-01、`8ff5162`・seed 方式で 15.0s → 0.04s。本体最適化は round 12 台帳の台帳送りにトリガー (a)(b) で継続） |
 
 ## 積み残しセクション
 
@@ -59,3 +59,4 @@ Batch 1: `2026-12-03-09`（web.rs）∥ `2026-12-03-10`（scan.rs）並列 → B
   - **1 秒超ロングテストの残置**: `history::append_history_truncates_to_max_entries` 15.0s のみ（nextest 実測）。round 11 からの台帳送り継続（トリガー: スイート 60 秒超は未発火 — 本ラウンド後の nextest は 17.1s）
   - PBI 09 の site 数訂正（PBI 文の 9 → 実際 12）は実装側が git 履歴で発見・網羅。PBI 文への記載訂正済み
   - 実装レポート（worktree 内・gitignore）は worktree 削除で消滅。恒久記録は各 PBI ファイルの経過記録に転記済み
+- 2026-12-04: 台帳送り history O(n²) が**解決**（なぜなぜ再分析 `.plan/whywhy-2026-12-04-history-append-revisit.md` → PBI 2026-12-04-01・統合 `8ff5162`）。単体 15.0s（quiet 12.0〜13.2s）→ 0.034〜0.041s、nextest 17.1s → 10.5s、**1 秒超ロングテスト 0 件**。fsync 分離実験で round 11 の「O(n²) 再書き込み」帰属を訂正（全コスト約 2%・実体は fsync 5.36ms/call と pretty JSON 往復）。本体（fsync・整形・lock）は監査証跡契約として無変更・最適化はトリガー (a)(b) で round 12 台帳に台帳送り継続

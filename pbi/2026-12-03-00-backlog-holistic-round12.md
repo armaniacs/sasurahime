@@ -23,7 +23,7 @@
 | RFC3339 helper 統合 | 同型 pin 3 箇所 | ✅ 解決済み（`a54c662`、`src/history.rs:232,240`） |
 | exit-path 列挙 pin | フロー 15 超 | ⏳ 14/15 未発火（`run_web_flow` 追加で 13→14） |
 | tests/ fixture 全数監査 | explore 系タスク時に併走 | 🔥 **発火** → C5 として PBI 化 |
-| history O(n²) | nextest 60 秒超 等 | ⏳ 未発火（21.9s 実測） |
+| history O(n²) | nextest 60 秒超 等 | ✅ 解決済み（PBI 2026-12-04-01、`8ff5162`・テストコスト 12.0〜13.2s → 0.034〜0.041s。本体最適化は下記台帳送りに継続） |
 | クリーナー内部 / 小モジュール監査 | 特定モジュール変更時 | ⏳ 未発火 |
 
 ## RICE 採点表（全候補 1 表）
@@ -65,7 +65,7 @@
 | 手書き TOML エディタの残存リスク（`exclude` 以外のマルチライン値での `find_key` 誤照合、`src/web/api.rs:2723-2734`。検証ステップで parse 失敗は拾えるが「valid だが意味が違う」編集は検出不能） | round 12 テーマ1 | PBI 2026-12-03-06（config_store 切り出し）時に誤照合防御テストを併設 |
 | graphify-out 陳腐化の継続監視 | round 10 から引継 | C7 実施後は round 12 時点で更新済み。次の全体レビュー時に `graphify update .` を併走 |
 | exit-path 列挙 pin | round 10 から引継（14/15） | フロー関数が 15 を超えたら |
-| history O(n²) | prioritizer 台帳（RICE 0.25） | (a) history 周辺の変更時 (b) MAX_HISTORY_ENTRIES 変更時 (c) nextest suite 時間 60 秒超 |
+| append_history 本体の O(n) 全量再書き込み（JSONL 移行等。テストコスト側は PBI 2026-12-04-01 で seed 方式により解決済み — なぜなぜ再分析 2026-12-04） | prioritizer 台帳（RICE 0.25） | (a) history 周辺の変更時 (b) MAX_HISTORY_ENTRIES 変更時（旧 (c) スイート 60 秒超はテストコスト解消により削除） |
 | クリーナー内部実装監査 / 小モジュール監査 | prioritizer 台帳 | 該当クリーナー/モジュールへの変更依頼時に併走 |
 | PBI 2026-12-02-02 本体（OpenCode/Codex/Gemini 追加） | 進行中 PBI | C4（2026-12-03-02）完了後。実装手順は C4 が PBI ファイルを更新する |
 
@@ -80,3 +80,4 @@
 - 2026-12-03（統合中訂正）: C3 の前提「Web ジョブは履歴記録ゼロ」は誤測定だった。実装着手時の再特定で、real clean は共有シーム（`src/batch.rs` の `report_single_target` → `write_history_entry_if_needed`）で記録済みであり、既存 E2E（`tests/web.rs` の `history_records_completed_job`）が pin 済み。フェーズA の web 監査が run_job 本体のみを追い、confirm → 実行シームの記録を見落としたもの。実残は explore 迂回（`append_history` 直呼び）のみで、PBI 2026-12-03-05 は explore の単一所有者化 + 記録契約 pin 強化として実装。統合側で BASE の E2E 実在とシーム定義（`batch.rs:469,551`）を直接裏取り済み
 - 2026-12-03（実装完了）: Batch 1（01∥02∥03∥04 並列・worktree 分離）→ 統合 `5052481` / `a6bdec4` / `017245d` / `5b780d8`。Batch 2（05）→ `e8dbc5f`。Batch 3（06）→ `a2b74cc`。Batch 4（07）は `graphify update .` を直接実行しビルド元コミット `a2b74cce` = HEAD 一致（コミット不要）。タスクレビューは 6 PBI とも実施（01 は eprintln 退行で初回 ❌ → fix → 再レビュー ✅、03 は fixture ファミリー復元 fix、05 は恒真 pin fix、06 は合格）。最終ゲート: cargo check / fmt --check / clippy --tests -D warnings / build / cargo test **1632 passed（46 suites）**、テスト数 1615 → 1632 単調増加
 - 2026-12-03（最終全体レビュー）: 判定 **close after fixes** — コード修正 0 件・Critical/Important 0 件。統合シーム（finish_clean_outcome 3 ランナー接続・PBI 06 による PBI 01/05 コード無劣化・履歴記録所有権分離・watch ファクトリ ↔ SSE 対称性・後続コミットの巻き戻し無し）を確認。handle_explore_clean の完了後処理統合対象外判断は**裁定維持**（ヘルパー共有 + 記録ガード共有が正しいシーム形・次ラウンド統合候補から外す）。Minor バックログ 25 件の裁定: 受容 15 / 解消済み 4 / 次ラウンド PBI 化 2（`api/validation.rs` 分割・server.rs `pending_chunk` 統合、ともに低優先度・トリガー付き）/ ラウンド内 docs 修正 1（tests/AGENTS.md + src/AGENTS.md への追記は実施済み）/ ユーザー作業 1（PBI 04 手動確認 5 項目）。ユーザー向け手動確認は PBI 04 の「ユーザー作業」セクション 5 項目を最終報告で引き渡し
+- 2026-12-04: 台帳送り history O(n²) の**テストコストを解決**（なぜなぜ再分析 `.plan/whywhy-2026-12-04-history-append-revisit.md` → PBI 2026-12-04-01、統合 `8ff5162`）。fsync 分離実験により round 11 の「O(n²) 再書き込み」帰属を訂正（全コストの約 2%・実体は fsync 5.36ms/call と pretty JSON 往復）。単体 12.0〜13.2s → 0.034〜0.041s、nextest 17.1s → 10.5s、**1 秒超ロングテスト 0 件**。append_history 本体（fsync・整形・lock）は監査証跡契約として無変更。本体最適化（JSONL 移行等）は台帳送り表の更新どおりトリガー (a)(b) で継続・(c) は削除

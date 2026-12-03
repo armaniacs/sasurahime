@@ -66,11 +66,11 @@ Scenario: スイートから endurance コストが消える
 
 ## 受け入れ基準
 
-- [ ] `append_history_truncates_to_max_entries` が seed 方式（同形状 seed + append 1 回）になり、主張が len == MAX に加えて「appended エントリが先頭に残る」に強化されている
-- [ ] diff が `src/history.rs` の `mod tests` 内のみ（プロダクションコード無変更・`git diff` の hunk 位置で確認）
-- [ ] seed は `serde_json::to_string_pretty` 経由で書かれ、手書き JSON 文字列が無い
-- [ ] 対象テストの単体時間（before/after）を経過記録に記録
-- [ ] `cargo test` 全緑 + `cargo clippy --tests -- -D warnings` / `cargo fmt --check` パス
+- [x] `append_history_truncates_to_max_entries` が seed 方式（同形状 seed + append 1 回）になり、主張が len == MAX に加えて「appended エントリが先頭に残る」に強化されている
+- [x] diff が `src/history.rs` の `mod tests` 内のみ（プロダクションコード無変更・`git diff` の hunk 位置で確認）
+- [x] seed は `serde_json::to_string_pretty` 経由で書かれ、手書き JSON 文字列が無い
+- [x] 対象テストの単体時間（before/after）を経過記録に記録
+- [x] `cargo test` 全緑 + `cargo clippy --tests -- -D warnings` / `cargo fmt --check` パス
 
 ## テスト戦略（t_wadaスタイル）
 
@@ -82,18 +82,25 @@ Scenario: スイートから endurance コストが消える
 
 ## スコープ外
 
-- `append_history` 本体の最適化（JSONL 移行等は round 11 裁定のまま・トリガー付き台帳送り継続）
+- `append_history` 本体の最適化（JSONL 移行等は round 11 裁定のまま・トリガー付き台帳送り継続:
+  (a) history 周辺の変更時 (b) MAX_HISTORY_ENTRIES 変更時 — round 12 台帳の台帳送り表参照。
+  旧トリガー (c) スイート 60 秒超は本 PBI によるテストコスト解消で削除）
 - 他の history テスト（lock・concurrent）の変更
 - `MAX_HISTORY_ENTRIES` の値変更・シーム追加
 
 ## Definition of Done
 
-- [ ] 受け入れ基準の全項目が消化されている
-- [ ] before/after の単体時間が記録されている
-- [ ] タスクレビュー（spec 適合 + 品質）を通過している
-- [ ] 統合コミットが PBI 単位で作成されている
+- [x] 受け入れ基準の全項目が消化されている
+- [x] before/after の単体時間が記録されている
+- [x] タスクレビュー（spec 適合 + 品質）を通過している
+- [x] 統合コミットが PBI 単位で作成されている
 
 ## 経過記録
 
 - 2026-12-04: 起票。なぜなぜ再分析（`.plan/whywhy-2026-12-04-history-append-revisit.md`）と
   fsync 分離実験の証跡を参照。baseline: 対象テスト単体 13.2s（quiet）。
+- 2026-12-04（実装完了）: worktree polish/history-truncate で実装・統合コミット `8ff5162`（src/history.rs のみ +48/−17・単一 hunk が `mod tests` 内に収まることを diff 実見で確認）。
+  - **実装**: seed 1001 件（`MAX_HISTORY_ENTRIES + 1` 定数導出・`timestamp_for(i)` でゼロパディング付き ISO を生成し辞書順=時系列を構造的に担保）を `serde_json::to_string_pretty` で 1 回書き、`append_history` 1 回（`timestamp_for(seed_count)` = 全 seed より新しい + freed_bytes 424_242）。主張は len == MAX に加えて `loaded[0].freed_bytes == 424_242`（sort + truncate 合成で最新先頭残存）。WHY コメントにステートレス不変条件の理由を記録
+  - **実測**: 対象テスト単体 11.993s → **0.034〜0.041s**（約 300 倍）/ nextest フル 17.1s → **10.6s**（worktree）・**10.48s**（main quiet 再計測・1628 green）/ cargo test 1632 passed（総数変化なし）
+  - 1 秒超ロングテストが **0 件**になった（history 関連テスト群 15.0s → 1.231s / 44 tests）
+  - append_history 本体（fsync・pretty 整形・lock 契約）は無変更。タスクレビュー Approved（Critical/Important 0）
