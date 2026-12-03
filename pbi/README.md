@@ -129,6 +129,25 @@ pbi-backlog-prioritizer で起票した 2 PBI を worktree 隔離の並列クロ
 | 04 | scan-cache テストリセットの決定化 | lock なし swap 設計（get_or_init → Mutex 内 swap）。境界トリガー（グローバルを触るテスト 2 本目で lock 再判断）を doc に記録。`--lib scan_cache` 連続 10 回 green |
 | 05 | stage 3 統合 | report_single_target で表示 5 家族を 1 所有者化（BatchOptions 全面移行 + 小関数群移設）。round 7 契約文言を「統合機構 plus stage 3」に修正、#6 は意図的な非対称、stage-3 trap source pin 新設 |
 
+## 大局的コード改善 round 12（2026-12-03、7 PBI 起票・実装中）
+
+継続ラウンド（差分スコープ: round 10 以降の追加コード + 発火済みトリガー）。web モジュール
+（約 2 万行・round 10 後に追加）を主対象に大局レビューを実施し、7 候補を RICE 採点。
+進行中 PBI `2026-12-02-02`（ai-agents 3 ツール追加）は前提整備（02）のみ今回実装と裁定。
+台帳: `2026-12-03-00-backlog-holistic-round12.md`。
+
+| PBI | タイトル | RICE | 備考 |
+|:---:|---------|:----:|------|
+| 05 | Web ジョブの履歴記録と explore 迂回解消 | 8.0 | Batch 2（01 の後） |
+| 02 | ai_agents に agent テーブル seam | 5.0 | PBI 2026-12-02-02 の前提整備 |
+| 03 | tests/common 設立と fixture 統合 | 4.0 | 台帳送りトリガー発火項 |
+| 01 | web クリーン完了後処理の 1 所有者化 | 2.5 | 05・06 の土台 |
+| 07 | graphify-out 再生成 | 2.0 | 統合側直接実行 |
+| 06 | web/api.rs の責務分割 | 1.6 | TOML 防御テスト併設（05 の後） |
+| 04 | views.js 分割と監視ライフサイクル統合 | 1.1 | Batch 1 並列 |
+
+実行順: Batch 1（01∥02∥03∥04 並列）→ Batch 2（05）→ Batch 3（06）→ Batch 4（07 + 最終ゲート）。
+
 ## 未着手のバックログ
 
 なし。2026-10-22 / 2026-10-23 の各一覧の PBI はすべて実装済みで

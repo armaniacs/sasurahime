@@ -29,7 +29,8 @@ pbi/YYYY-MM-DD-NN-<type>-<slug>.md
 例: pbi/2026-05-28-09-feat-auto-update.md
 ```
 
-type は `fix` / `feat` / `backlog` のいずれか。
+type は `fix` / `feat` / `refactor` / `investigate` / `backlog` のいずれか
+（round 9 以降の実績名に合わせ、refactor と investigate を追加済み）。
 
 ## ブランチ・コミット規則
 
