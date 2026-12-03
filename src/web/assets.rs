@@ -7,7 +7,20 @@
 //! GET /api.js
 //! GET /app.js
 //! GET /flow.js
-//! GET /views.js
+//! GET /views.js (entry: app chrome + boot orchestration; imports the modules below)
+//! GET /dom.js
+//! GET /watch.js
+//! GET /tabs.js
+//! GET /appState.js
+//! GET /flowState.js
+//! GET /activity.js
+//! GET /scanView.js
+//! GET /scanList.js
+//! GET /wizard.js
+//! GET /exploreView.js
+//! GET /configView.js
+//! GET /historyView.js
+//! GET /targetsView.js
 //! GET /charts.js
 //! GET /i18n.js
 //! All are public (no bearer), GET and HEAD only.
@@ -26,6 +39,19 @@ pub static ASSET_TABLE: &[(&str, &str, &str)] = &[
     ("/app.js", MIME_JS, "app.js"),
     ("/flow.js", MIME_JS, "flow.js"),
     ("/views.js", MIME_JS, "views.js"),
+    ("/dom.js", MIME_JS, "dom.js"),
+    ("/watch.js", MIME_JS, "watch.js"),
+    ("/tabs.js", MIME_JS, "tabs.js"),
+    ("/appState.js", MIME_JS, "appState.js"),
+    ("/flowState.js", MIME_JS, "flowState.js"),
+    ("/activity.js", MIME_JS, "activity.js"),
+    ("/scanView.js", MIME_JS, "scanView.js"),
+    ("/scanList.js", MIME_JS, "scanList.js"),
+    ("/wizard.js", MIME_JS, "wizard.js"),
+    ("/exploreView.js", MIME_JS, "exploreView.js"),
+    ("/configView.js", MIME_JS, "configView.js"),
+    ("/historyView.js", MIME_JS, "historyView.js"),
+    ("/targetsView.js", MIME_JS, "targetsView.js"),
     ("/charts.js", MIME_JS, "charts.js"),
     ("/i18n.js", MIME_JS, "i18n.js"),
 ];
@@ -38,6 +64,19 @@ fn embedded_body(url_path: &str) -> Option<&'static str> {
         "/app.js" => Some(include_str!("assets/app.js")),
         "/flow.js" => Some(include_str!("assets/flow.js")),
         "/views.js" => Some(include_str!("assets/views.js")),
+        "/dom.js" => Some(include_str!("assets/dom.js")),
+        "/watch.js" => Some(include_str!("assets/watch.js")),
+        "/tabs.js" => Some(include_str!("assets/tabs.js")),
+        "/appState.js" => Some(include_str!("assets/appState.js")),
+        "/flowState.js" => Some(include_str!("assets/flowState.js")),
+        "/activity.js" => Some(include_str!("assets/activity.js")),
+        "/scanView.js" => Some(include_str!("assets/scanView.js")),
+        "/scanList.js" => Some(include_str!("assets/scanList.js")),
+        "/wizard.js" => Some(include_str!("assets/wizard.js")),
+        "/exploreView.js" => Some(include_str!("assets/exploreView.js")),
+        "/configView.js" => Some(include_str!("assets/configView.js")),
+        "/historyView.js" => Some(include_str!("assets/historyView.js")),
+        "/targetsView.js" => Some(include_str!("assets/targetsView.js")),
         "/charts.js" => Some(include_str!("assets/charts.js")),
         "/i18n.js" => Some(include_str!("assets/i18n.js")),
         _ => None,
@@ -101,6 +140,32 @@ pub fn serve_asset(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The views surface after the module split: the entry plus every module
+    /// it imports. Content pins that used to target the single views.js file
+    /// now check this concatenated bundle.
+    fn views_bundle() -> String {
+        [
+            embedded_body("/views.js"),
+            embedded_body("/dom.js"),
+            embedded_body("/watch.js"),
+            embedded_body("/tabs.js"),
+            embedded_body("/appState.js"),
+            embedded_body("/flowState.js"),
+            embedded_body("/activity.js"),
+            embedded_body("/scanView.js"),
+            embedded_body("/scanList.js"),
+            embedded_body("/wizard.js"),
+            embedded_body("/exploreView.js"),
+            embedded_body("/configView.js"),
+            embedded_body("/historyView.js"),
+            embedded_body("/targetsView.js"),
+        ]
+        .into_iter()
+        .map(|b| b.expect("views module body"))
+        .collect::<Vec<_>>()
+        .join("\n")
+    }
 
     #[test]
     fn all_allowlisted_paths_resolve() {
@@ -260,7 +325,7 @@ mod tests {
             );
         }
 
-        let views_js = embedded_body("/views.js").expect("/views.js");
+        let views_js = views_bundle();
         assert!(
             !views_js.contains("renderJobs("),
             "views.js must remove the duplicate renderJobs form from #panel-scan"
@@ -279,7 +344,7 @@ mod tests {
         assert!(api_js.contains("subscribeScanEvents"));
         assert!(api_js.contains("subscribeBatchEvents"));
 
-        let views_js = embedded_body("/views.js").expect("/views.js");
+        let views_js = views_bundle();
         assert!(views_js.contains("/api/views/scan/status"));
         assert!(views_js.contains("/api/batches"));
         assert!(views_js.contains("latest_digest"));
@@ -302,7 +367,7 @@ mod tests {
 
     #[test]
     fn assets_include_wave2_pbi03_item_selection_confirmations_and_results() {
-        let views_js = embedded_body("/views.js").expect("/views.js");
+        let views_js = views_bundle();
         for marker in [
             "/api/targets/",
             "/items",
@@ -364,7 +429,7 @@ mod tests {
         assert!(api_js.contains("/api/explore/events"));
         assert!(api_js.contains("subscribeExploreEvents"));
 
-        let views_js = embedded_body("/views.js").expect("/views.js");
+        let views_js = views_bundle();
         for marker in [
             "subscribeExploreEvents",
             "/api/explore/scan",
@@ -459,7 +524,7 @@ mod tests {
         let index_html = embedded_body("/index.html").expect("/index.html");
         assert!(index_html.contains("serving-browser-badge"));
 
-        let views_js = embedded_body("/views.js").expect("/views.js");
+        let views_js = views_bundle();
         assert!(views_js.contains(r#"err.code === "serving_browser""#));
         assert!(views_js.contains("T.servingBrowserDenied"));
         assert!(views_js.contains("if (entry.cb.disabled)"));

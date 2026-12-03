@@ -8,6 +8,7 @@ use std::sync::{
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use super::jobs::{BatchView, ExploreStreamState, JobView, ScanStreamState};
 use super::{api, AppState};
 use crate::web::http::{self, HttpMethod, RawRequest, RawResponse, WebError};
 
@@ -114,6 +115,215 @@ fn flush_tail_slice(
     Ok(())
 }
 
+/// Shared read surface for the event tails streamed to job and batch SSE
+/// clients. The registry views are owned snapshots taken under the registry
+/// lock, so the streamer never holds a lock across a socket write.
+trait SseTailEvents {
+    fn events_tail(&self) -> &[String];
+    fn event_count(&self) -> u64;
+    /// Whether the stream may end once everything sent has been flushed.
+    fn sse_terminal(&self) -> bool;
+}
+
+impl SseTailEvents for JobView {
+    fn events_tail(&self) -> &[String] {
+        &self.events_tail
+    }
+    fn event_count(&self) -> u64 {
+        self.event_count
+    }
+    fn sse_terminal(&self) -> bool {
+        self.state == "done"
+            || self.state == "cancelled"
+            || (self.async_preview && self.state == "preview")
+    }
+}
+
+impl SseTailEvents for BatchView {
+    fn events_tail(&self) -> &[String] {
+        &self.events_tail
+    }
+    fn event_count(&self) -> u64 {
+        self.event_count
+    }
+    fn sse_terminal(&self) -> bool {
+        self.state == "ready" || self.state == "error"
+    }
+}
+
+/// Shared read surface for the scan and explore progress streams. Chunk
+/// rendering stays inside the trait so the pending events are read under the
+/// caller's lock and the guard never escapes.
+trait ProgressStream {
+    fn active(&self) -> bool;
+    fn total_events(&self) -> u64;
+    fn run_start_seq(&self) -> u64;
+    fn events_len(&self) -> usize;
+    /// Renders the events after `sent` as one chunk; `None` renders nothing
+    /// (used by the initial cursor read, which only needs the fields).
+    fn pending_chunk(&self, sent: Option<u64>) -> Option<String>;
+}
+
+impl ProgressStream for ScanStreamState {
+    fn active(&self) -> bool {
+        self.active
+    }
+    fn total_events(&self) -> u64 {
+        self.total_events
+    }
+    fn run_start_seq(&self) -> u64 {
+        self.run_start_seq
+    }
+    fn events_len(&self) -> usize {
+        self.events.len()
+    }
+    fn pending_chunk(&self, sent: Option<u64>) -> Option<String> {
+        let sent = sent?;
+        if self.total_events <= sent {
+            return None;
+        }
+        let pending = (self.total_events - sent) as usize;
+        let start = self.events.len().saturating_sub(pending);
+        let mut buf = String::new();
+        for ev in self.events.iter().skip(start) {
+            buf.push_str(ev);
+        }
+        Some(buf)
+    }
+}
+
+impl ProgressStream for ExploreStreamState {
+    fn active(&self) -> bool {
+        self.active
+    }
+    fn total_events(&self) -> u64 {
+        self.total_events
+    }
+    fn run_start_seq(&self) -> u64 {
+        self.run_start_seq
+    }
+    fn events_len(&self) -> usize {
+        self.events.len()
+    }
+    fn pending_chunk(&self, sent: Option<u64>) -> Option<String> {
+        let sent = sent?;
+        if self.total_events <= sent {
+            return None;
+        }
+        let pending = (self.total_events - sent) as usize;
+        let start = self.events.len().saturating_sub(pending);
+        let mut buf = String::new();
+        for ev in self.events.iter().skip(start) {
+            buf.push_str(ev);
+        }
+        Some(buf)
+    }
+}
+
+/// One locked read of a progress stream, with the pending chunk already
+/// rendered under the lock.
+struct ProgressTick {
+    active: bool,
+    total_events: u64,
+    run_start_seq: u64,
+    events_len: usize,
+    chunk: Option<String>,
+}
+
+/// Unified SSE loop for the job and batch registries: same lock -> snapshot ->
+/// flush -> terminal -> sleep shape both registries used to hand-roll.
+fn stream_registry_events<V: SseTailEvents>(
+    writer: &mut dyn Write,
+    stop: &AtomicBool,
+    id: u64,
+    get_view: impl Fn(u64) -> Option<V>,
+) {
+    // WHY stream from index 0 instead of the snapshot body: the body was
+    // rendered before this thread started, so events pushed in between were
+    // either duplicated or skipped depending on thread timing. Replaying
+    // from the log with an event-count cursor covers both sides of the race.
+    let mut sent: u64 = 0;
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(view) = get_view(id) else {
+            return;
+        };
+        if flush_tail_slice(writer, view.events_tail(), view.event_count(), &mut sent).is_err() {
+            return;
+        }
+        if view.sse_terminal() && sent >= view.event_count() {
+            return;
+        }
+        std::thread::sleep(SSE_POLL_INTERVAL);
+    }
+}
+
+/// Unified SSE loop for the scan and explore progress streams. `read_stale`
+/// exists for the scan stream's snapshot-staleness gate; explore passes a
+/// constant `false`, which collapses its cursor branches onto the same code
+/// path without a snapshot lock.
+fn stream_progress_events(
+    writer: &mut dyn Write,
+    stop: &AtomicBool,
+    read_tick: impl Fn(Option<u64>) -> Option<ProgressTick>,
+    read_stale: impl Fn() -> bool,
+) {
+    let Some(first) = read_tick(None) else {
+        return;
+    };
+    let (first_active, first_run_start, first_total, first_len) = (
+        first.active,
+        first.run_start_seq,
+        first.total_events,
+        first.events_len,
+    );
+    let mut sent = if first_active {
+        first_run_start
+    } else {
+        let stale = read_stale();
+        let Some(sp) = read_tick(None) else {
+            return;
+        };
+        if sp.active || sp.total_events != first_total {
+            sp.run_start_seq
+                .max(sp.total_events.saturating_sub(sp.events_len as u64))
+        } else if !stale && first_total > 0 {
+            first_run_start.max(first_total.saturating_sub(first_len as u64))
+        } else if stale {
+            first_total
+        } else {
+            let done = api::format_event("done", "{}");
+            let _ = writer.write_all(done.as_bytes());
+            let _ = writer.flush();
+            return;
+        }
+    };
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(tick) = read_tick(Some(sent)) else {
+            return;
+        };
+        let stale = read_stale();
+        if let Some(chunk) = tick.chunk {
+            if writer.write_all(chunk.as_bytes()).is_err() {
+                return;
+            }
+            if writer.flush().is_err() {
+                return;
+            }
+            sent = tick.total_events;
+        }
+        if !tick.active && !stale && sent >= tick.total_events {
+            return;
+        }
+        std::thread::sleep(SSE_POLL_INTERVAL);
+    }
+}
+
 fn stream_events(
     req: tiny_http::Request,
     state: &AppState,
@@ -128,195 +338,58 @@ fn stream_events(
     }
     match kind {
         SseKind::Job(id) => {
-            // WHY stream from index 0 instead of the snapshot body: the body was
-            // rendered before this thread started, so events pushed in between were
-            // either duplicated or skipped depending on thread timing. Replaying
-            // from the log with an event-count cursor covers both sides of the race.
-            let mut sent: u64 = 0;
-            loop {
-                if stop.load(Ordering::SeqCst) {
-                    return;
-                }
-                let view = match state.jobs.lock() {
-                    Ok(jobs) => jobs.get(id),
-                    Err(_) => return,
+            stream_registry_events(&mut writer, stop, id, |id| {
+                let Ok(jobs) = state.jobs.lock() else {
+                    return None;
                 };
-                let Some(view) = view else {
-                    return;
-                };
-                if flush_tail_slice(&mut writer, &view.events_tail, view.event_count, &mut sent)
-                    .is_err()
-                {
-                    return;
-                }
-                let terminal = view.state == "done"
-                    || view.state == "cancelled"
-                    || (view.async_preview && view.state == "preview");
-                if terminal && sent >= view.event_count {
-                    return;
-                }
-                std::thread::sleep(SSE_POLL_INTERVAL);
-            }
+                jobs.get(id)
+            });
         }
         SseKind::Batch(id) => {
-            let mut sent: u64 = 0;
-            loop {
-                if stop.load(Ordering::SeqCst) {
-                    return;
-                }
-                let view = match state.batches.lock() {
-                    Ok(batches) => batches.get(id),
-                    Err(_) => return,
+            stream_registry_events(&mut writer, stop, id, |id| {
+                let Ok(batches) = state.batches.lock() else {
+                    return None;
                 };
-                let Some(view) = view else {
-                    return;
-                };
-                if flush_tail_slice(&mut writer, &view.events_tail, view.event_count, &mut sent)
-                    .is_err()
-                {
-                    return;
-                }
-                if (view.state == "ready" || view.state == "error") && sent >= view.event_count {
-                    return;
-                }
-                std::thread::sleep(SSE_POLL_INTERVAL);
-            }
+                batches.get(id)
+            });
         }
         SseKind::Scan => {
-            let (first_active, first_run_start, first_total, first_len) = {
-                let Ok(sp) = state.scan_progress.lock() else {
-                    return;
-                };
-                (
-                    sp.active,
-                    sp.run_start_seq,
-                    sp.total_events,
-                    sp.events.len(),
-                )
-            };
-            let mut sent = if first_active {
-                first_run_start
-            } else {
-                let stale = state.snapshot.lock().map(|s| s.stale).unwrap_or(false);
-                let Ok(sp) = state.scan_progress.lock() else {
-                    return;
-                };
-                if sp.active || sp.total_events != first_total {
-                    sp.run_start_seq
-                        .max(sp.total_events.saturating_sub(sp.events.len() as u64))
-                } else if !stale && first_total > 0 {
-                    first_run_start.max(first_total.saturating_sub(first_len as u64))
-                } else if stale {
-                    first_total
-                } else {
-                    let done = api::format_event("done", "{}");
-                    let _ = writer.write_all(done.as_bytes());
-                    let _ = writer.flush();
-                    return;
-                }
-            };
-            loop {
-                if stop.load(Ordering::SeqCst) {
-                    return;
-                }
-                let (active, total_events, tail_chunk) = match state.scan_progress.lock() {
-                    Ok(sp) => {
-                        let chunk = if sp.total_events > sent {
-                            let pending = (sp.total_events - sent) as usize;
-                            let start = sp.events.len().saturating_sub(pending);
-                            let mut buf = String::new();
-                            for ev in sp.events.iter().skip(start) {
-                                buf.push_str(ev);
-                            }
-                            Some(buf)
-                        } else {
-                            None
-                        };
-                        (sp.active, sp.total_events, chunk)
-                    }
-                    Err(_) => return,
-                };
-                let stale = state.snapshot.lock().map(|s| s.stale).unwrap_or(false);
-                if let Some(chunk) = tail_chunk {
-                    if writer.write_all(chunk.as_bytes()).is_err() {
-                        return;
-                    }
-                    if writer.flush().is_err() {
-                        return;
-                    }
-                    sent = total_events;
-                }
-                if !active && !stale && sent >= total_events {
-                    return;
-                }
-                std::thread::sleep(SSE_POLL_INTERVAL);
-            }
+            stream_progress_events(
+                &mut writer,
+                stop,
+                |sent| {
+                    let Ok(sp) = state.scan_progress.lock() else {
+                        return None;
+                    };
+                    Some(ProgressTick {
+                        active: sp.active(),
+                        total_events: sp.total_events(),
+                        run_start_seq: sp.run_start_seq(),
+                        events_len: sp.events_len(),
+                        chunk: sp.pending_chunk(sent),
+                    })
+                },
+                || state.snapshot.lock().map(|s| s.stale).unwrap_or(false),
+            );
         }
         SseKind::Explore => {
-            let (first_active, first_run_start, first_total, first_len) = {
-                let Ok(ex) = state.explore.lock() else {
-                    return;
-                };
-                (
-                    ex.active,
-                    ex.run_start_seq,
-                    ex.total_events,
-                    ex.events.len(),
-                )
-            };
-            let mut sent = if first_active {
-                first_run_start
-            } else {
-                let Ok(ex) = state.explore.lock() else {
-                    return;
-                };
-                if ex.active || ex.total_events != first_total {
-                    ex.run_start_seq
-                        .max(ex.total_events.saturating_sub(ex.events.len() as u64))
-                } else if first_total > 0 {
-                    first_run_start.max(first_total.saturating_sub(first_len as u64))
-                } else {
-                    let done = api::format_event("done", "{}");
-                    let _ = writer.write_all(done.as_bytes());
-                    let _ = writer.flush();
-                    return;
-                }
-            };
-            loop {
-                if stop.load(Ordering::SeqCst) {
-                    return;
-                }
-                let (active, total_events, tail_chunk) = match state.explore.lock() {
-                    Ok(ex) => {
-                        let chunk = if ex.total_events > sent {
-                            let pending = (ex.total_events - sent) as usize;
-                            let start = ex.events.len().saturating_sub(pending);
-                            let mut buf = String::new();
-                            for ev in ex.events.iter().skip(start) {
-                                buf.push_str(ev);
-                            }
-                            Some(buf)
-                        } else {
-                            None
-                        };
-                        (ex.active, ex.total_events, chunk)
-                    }
-                    Err(_) => return,
-                };
-                if let Some(chunk) = tail_chunk {
-                    if writer.write_all(chunk.as_bytes()).is_err() {
-                        return;
-                    }
-                    if writer.flush().is_err() {
-                        return;
-                    }
-                    sent = total_events;
-                }
-                if !active && sent >= total_events {
-                    return;
-                }
-                std::thread::sleep(SSE_POLL_INTERVAL);
-            }
+            stream_progress_events(
+                &mut writer,
+                stop,
+                |sent| {
+                    let Ok(ex) = state.explore.lock() else {
+                        return None;
+                    };
+                    Some(ProgressTick {
+                        active: ex.active(),
+                        total_events: ex.total_events(),
+                        run_start_seq: ex.run_start_seq(),
+                        events_len: ex.events_len(),
+                        chunk: ex.pending_chunk(sent),
+                    })
+                },
+                || false,
+            );
         }
     }
 }
