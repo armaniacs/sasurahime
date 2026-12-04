@@ -89,12 +89,89 @@
         </section>
       </section>
 
-      <!-- 設定 / 履歴 / 探索: 後続 PBI で中身を実装 -->
+      <!-- 設定: 明示保存のフォーム + config.toml への動線 (探索は次の PBI) -->
       <section id="view-config" class="view" hidden>
-        <p class="muted-line">設定ビューは準備中です (config.toml の trash_mode などは次のリリースで GUI から変更できます)。</p>
+        <p id="config-status" class="progress-line" role="status" hidden></p>
+        <p id="config-error" class="error-line" role="alert" hidden></p>
+
+        <form id="config-form" class="config-form" hidden>
+          <div class="field">
+            <label class="check-label">
+              <input type="checkbox" id="config-trash-mode" />
+              ごみ箱へ移動する (trash モード)
+            </label>
+            <p class="muted-line">オフにすると、掃除はごみ箱を経由せず完全削除になります。</p>
+          </div>
+          <div class="field">
+            <label class="check-label">
+              <input type="checkbox" id="config-suppress" />
+              進捗の逐次表示を抑止する (suppress)
+            </label>
+            <p class="muted-line">
+              端末から実行するとき、ファイルごとの進捗行を表示しなくなります (スピナーは表示されます)。
+            </p>
+          </div>
+          <div class="field">
+            <label class="check-label">
+              <input type="checkbox" id="config-deep-suppress" />
+              進捗を完全に抑止する (deep_suppress)
+            </label>
+            <p class="muted-line">suppress より優先される、表示を一切行わない静かなモードです。</p>
+          </div>
+          <div class="field">
+            <label for="config-keep-days">ログ保持日数 (1〜3650)</label>
+            <input type="number" id="config-keep-days" min="1" max="3650" />
+            <p class="muted-line">古いログを何日分まで残すか。空欄にすると変更しません。</p>
+          </div>
+          <div class="field">
+            <label for="config-exclude" id="config-exclude-label">除外リスト (1 行に 1 件)</label>
+            <textarea id="config-exclude" rows="5" spellcheck="false"></textarea>
+            <p class="muted-line">ここに入れたパスは掃除対象から除外されます。空行は保存時に無視されます。</p>
+          </div>
+          <div class="detail-actions">
+            <button id="config-save" class="btn btn-primary" type="submit">保存する</button>
+            <button id="config-reload" class="btn" type="button">再読み込み</button>
+          </div>
+          <p id="config-saved" class="muted-line" hidden>保存しました。次の掃除から新しい設定で実行されます。</p>
+        </form>
+
+        <div class="config-file-row">
+          <p class="muted-line">
+            custom target や policy などの詳細設定は config.toml で管理します。
+          </p>
+          <button id="config-open-file" class="btn" type="button">config.toml を開く</button>
+        </div>
       </section>
+
+      <!-- 履歴: 実データの一覧 + サマリ -->
       <section id="view-history" class="view" hidden>
-        <p class="muted-line">履歴ビューは準備中です。</p>
+        <div class="history-toolbar">
+          <div class="total-readout">
+            <span class="total-label">累計解放</span>
+            <span id="history-total" class="total-value">-</span>
+            <span class="total-label">実行回数</span>
+            <span id="history-runs" class="total-value">-</span>
+          </div>
+          <button id="history-reload" class="btn" type="button">再読み込み</button>
+        </div>
+        <p id="history-status" class="progress-line" role="status" hidden></p>
+        <p id="history-error" class="error-line" role="alert" hidden></p>
+        <p id="history-empty" class="muted-line" hidden>
+          履歴はまだありません。掃除を実行するとここに記録されます。
+        </p>
+        <div class="table-wrap">
+          <table class="scan-table" aria-label="掃除履歴">
+            <thead>
+              <tr>
+                <th scope="col">日時</th>
+                <th scope="col">対象</th>
+                <th scope="col" class="num">解放</th>
+                <th scope="col">方法</th>
+              </tr>
+            </thead>
+            <tbody id="history-tbody"></tbody>
+          </table>
+        </div>
       </section>
       <section id="view-explore" class="view" hidden>
         <p class="muted-line">探索ビューは準備中です。</p>

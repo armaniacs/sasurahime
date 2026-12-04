@@ -74,6 +74,14 @@ function switchTab(name) {
     document.getElementById(`tab-${id}`).classList.toggle("is-active", id === name);
     setHidden(document.getElementById(`view-${id}`), id !== name);
   }
+  // Load on every switch: the views always show the file's current truth
+  // (a finished clean is visible the moment 履歴 opens; an externally
+  // edited config.toml is picked up before the next save).
+  if (name === "config") {
+    loadConfig();
+  } else if (name === "history") {
+    loadHistory();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -343,6 +351,205 @@ function renderResult(boxId, summaryId, listId, dto, isPreview) {
 }
 
 // ---------------------------------------------------------------------------
+// Config view: load -> edit -> explicit save (the web tab's confirm flow)
+// ---------------------------------------------------------------------------
+
+const configState = {
+  seq: 0, // race guard: only the latest load/save may render
+  dto: null, // the config the form was last filled from (version guard)
+};
+
+function fillConfigForm(dto) {
+  configState.dto = dto;
+  document.getElementById("config-trash-mode").checked = Boolean(dto.trashMode);
+  document.getElementById("config-suppress").checked = Boolean(dto.suppress);
+  document.getElementById("config-deep-suppress").checked = Boolean(dto.deepSuppress);
+  document.getElementById("config-keep-days").value =
+    dto.logsKeepDays === null || dto.logsKeepDays === undefined
+      ? ""
+      : String(dto.logsKeepDays);
+  const exclude = Array.isArray(dto.exclude) ? dto.exclude : [];
+  document.getElementById("config-exclude").value = exclude.join("\n");
+  document.getElementById("config-exclude-label").textContent =
+    `除外リスト (${exclude.length} 件・1 行に 1 件)`;
+  const openButton = document.getElementById("config-open-file");
+  if (dto.configPath) {
+    openButton.title = dto.configPath;
+  }
+}
+
+async function loadConfig() {
+  const seq = ++configState.seq;
+  const status = document.getElementById("config-status");
+  const errorLine = document.getElementById("config-error");
+  const form = document.getElementById("config-form");
+  setHidden(errorLine, true);
+  setHidden(document.getElementById("config-saved"), true);
+  status.textContent = "設定を読み込んでいます...";
+  setHidden(status, false);
+  try {
+    const dto = await invoke("get_config");
+    if (seq !== configState.seq) {
+      return;
+    }
+    fillConfigForm(dto);
+    setHidden(form, false);
+  } catch (err) {
+    if (seq === configState.seq) {
+      errorLine.textContent = typeof err === "string" ? err : String(err);
+      setHidden(errorLine, false);
+    }
+  } finally {
+    if (seq === configState.seq) {
+      setHidden(status, true);
+    }
+  }
+}
+
+async function saveConfig(event) {
+  event.preventDefault(); // the ONLY write path: this explicit submit
+  if (!configState.dto) {
+    return;
+  }
+  const seq = ++configState.seq;
+  const saveButton = document.getElementById("config-save");
+  const errorLine = document.getElementById("config-error");
+  const keepDaysRaw = document.getElementById("config-keep-days").value.trim();
+  const excludeRaw = document.getElementById("config-exclude").value;
+  // Empty lines are layout noise, not intended items: the backend rejects
+  // empty exclude strings, so they never leave the textarea.
+  const exclude = excludeRaw
+    .split("\n")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  // A number the IPC JSON cannot represent exactly would die as an English
+  // serde error; refuse it here with the same message the backend uses.
+  // The 1〜3650 range itself stays backend-enforced (the authority).
+  const keepDays = keepDaysRaw === "" ? null : Number(keepDaysRaw);
+  if (keepDays !== null && !Number.isSafeInteger(keepDays)) {
+    errorLine.textContent = "ログ保持日数は 1〜3650 の範囲で指定してください。";
+    setHidden(errorLine, false);
+    return;
+  }
+  setHidden(errorLine, true);
+  setHidden(document.getElementById("config-saved"), true);
+  saveButton.disabled = true;
+  try {
+    const patch = {
+      configVersion: configState.dto.configVersion,
+      trashMode: document.getElementById("config-trash-mode").checked,
+      suppress: document.getElementById("config-suppress").checked,
+      deepSuppress: document.getElementById("config-deep-suppress").checked,
+      // An empty field means "leave unchanged" (the shared write path's
+      // None); anything else goes through the backend's range validation.
+      logsKeepDays: keepDays,
+      exclude,
+    };
+    const dto = await invoke("set_config", { patch });
+    if (seq !== configState.seq) {
+      return;
+    }
+    // Refill from the backend's re-read: the form now shows the file's
+    // truth, and the next save guards with the new version.
+    fillConfigForm(dto);
+    setHidden(document.getElementById("config-saved"), false);
+  } catch (err) {
+    if (seq === configState.seq) {
+      errorLine.textContent = typeof err === "string" ? err : String(err);
+      setHidden(errorLine, false);
+    }
+  } finally {
+    if (seq === configState.seq) {
+      saveButton.disabled = false;
+    }
+  }
+}
+
+async function openConfigFile() {
+  const path = configState.dto && configState.dto.configPath;
+  if (!path) {
+    return;
+  }
+  const errorLine = document.getElementById("config-error");
+  setHidden(errorLine, true);
+  try {
+    await invoke("reveal_in_finder", { path });
+  } catch (err) {
+    errorLine.textContent = typeof err === "string" ? err : String(err);
+    setHidden(errorLine, false);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// History view: the real history.json (newest first) + totals
+// ---------------------------------------------------------------------------
+
+const historyState = {
+  seq: 0, // race guard: only the latest load may render
+};
+
+function historyWhen(timestamp) {
+  // RFC3339 local-offset timestamps from history.rs; show YYYY-MM-DD HH:MM.
+  const s = typeof timestamp === "string" ? timestamp : "";
+  return s.length >= 16 ? s.slice(0, 16).replace("T", " ") : s;
+}
+
+function buildHistoryRow(entry) {
+  const tr = document.createElement("tr");
+  tr.appendChild(el("td", historyWhen(entry.timestamp)));
+  tr.appendChild(el("td", entry.cleaner || "-", "cell-name"));
+  tr.appendChild(el("td", formatBytes(entry.freedBytes), "num"));
+  const methodCell = el("td");
+  methodCell.appendChild(
+    entry.movedToTrash
+      ? el("span", "ごみ箱", "status status-ok")
+      : el("span", "完全削除", "status status-muted"),
+  );
+  tr.appendChild(methodCell);
+  return tr;
+}
+
+async function loadHistory() {
+  const seq = ++historyState.seq;
+  const status = document.getElementById("history-status");
+  const errorLine = document.getElementById("history-error");
+  const emptyLine = document.getElementById("history-empty");
+  const tbody = document.getElementById("history-tbody");
+  const reloadButton = document.getElementById("history-reload");
+  setHidden(errorLine, true);
+  setHidden(emptyLine, true);
+  status.textContent = "履歴を読み込んでいます...";
+  setHidden(status, false);
+  reloadButton.disabled = true;
+  try {
+    const dto = await invoke("get_history");
+    if (seq !== historyState.seq) {
+      return;
+    }
+    document.getElementById("history-total").textContent = formatBytes(dto.totalFreed || 0);
+    document.getElementById("history-runs").textContent = String(dto.runCount || 0);
+    while (tbody.firstChild) {
+      tbody.removeChild(tbody.firstChild);
+    }
+    const entries = Array.isArray(dto.entries) ? dto.entries : [];
+    for (const entry of entries) {
+      tbody.appendChild(buildHistoryRow(entry));
+    }
+    setHidden(emptyLine, entries.length > 0);
+  } catch (err) {
+    if (seq === historyState.seq) {
+      errorLine.textContent = typeof err === "string" ? err : String(err);
+      setHidden(errorLine, false);
+    }
+  } finally {
+    if (seq === historyState.seq) {
+      setHidden(status, true);
+      reloadButton.disabled = false;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Progress events
 // ---------------------------------------------------------------------------
 
@@ -371,6 +578,10 @@ async function boot() {
     detailState.seq += 1; // invalidate in-flight renders
     setHidden(document.getElementById("target-detail"), true);
   });
+  document.getElementById("config-form").addEventListener("submit", (ev) => saveConfig(ev));
+  document.getElementById("config-reload").addEventListener("click", () => loadConfig());
+  document.getElementById("config-open-file").addEventListener("click", () => openConfigFile());
+  document.getElementById("history-reload").addEventListener("click", () => loadHistory());
 
   try {
     const version = await invoke("get_app_version");

@@ -25,6 +25,10 @@ pub use jobs::confirmation_requirements;
 pub use runners::{run_batch, run_job, run_preview_job};
 pub use snapshot::refresh_snapshot;
 pub use snapshot::refresh_snapshot_with_progress;
+// GUI parity seam: the GUI set_config command must save through the SAME
+// validation and file-write path as web PUT /api/config (no duplicated
+// rules) — see config_store::apply_config_patch.
+pub use config_store::{apply_config_patch, config_version, ConfigPatch, ConfigPatchError};
 
 use config_store::{handle_config_put, handle_views_config};
 use explore::{

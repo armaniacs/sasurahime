@@ -193,6 +193,218 @@ fn exclude_spans_lines(text: &str) -> bool {
     false
 }
 
+/// One settings patch for the shared config write path. `None` leaves the
+/// corresponding config lines untouched. Built from the web PUT /api/config
+/// body and from the GUI `set_config` IPC DTO; validation and the file write
+/// live ONCE in [`apply_config_patch`], so neither frontend copies the rules.
+/// Field scope note: `suppress` / `deep_suppress` are GUI-form fields for
+/// now — web's CONFIG_FIELDS gate rejects them, so the web handler always
+/// builds `None` and web never touches those lines.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfigPatch {
+    pub trash_mode: Option<bool>,
+    pub suppress: Option<bool>,
+    pub deep_suppress: Option<bool>,
+    pub logs_keep_days: Option<u32>,
+    pub policy_older_than_days: Option<Option<u32>>,
+    pub policy_larger_than_mb: Option<Option<u64>>,
+    pub policy_include_manual: Option<bool>,
+    pub exclude: Option<Vec<String>>,
+}
+
+/// Why [`apply_config_patch`] refused a patch. Web maps each variant onto
+/// its HTTP status (400 invalid_body / 409 config_conflict / 400 uneditable
+/// / 500 internal); the GUI maps them onto Japanese messages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigPatchError {
+    /// A field value failed the shared range/shape validation. `field` is
+    /// the config field name (e.g. "logs_keep_days").
+    InvalidValue { field: &'static str },
+    /// The file changed since the caller read it (optimistic concurrency:
+    /// web PUT /api/config sends the version it loaded; the GUI echoes the
+    /// version its form was filled from).
+    VersionConflict,
+    /// The file's exclude array spans multiple lines; the line editor
+    /// cannot rewrite it safely.
+    Uneditable,
+    /// The file could not be written.
+    Io,
+}
+
+impl std::fmt::Display for ConfigPatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ConfigPatchError::InvalidValue { field } => write!(f, "invalid config value: {field}"),
+            ConfigPatchError::VersionConflict => write!(f, "config version conflict"),
+            ConfigPatchError::Uneditable => write!(f, "exclude array is not editable"),
+            ConfigPatchError::Io => write!(f, "config write failed"),
+        }
+    }
+}
+
+impl std::error::Error for ConfigPatchError {}
+
+/// Validates `patch` and applies it to the config file at `config_path`
+/// through the hand-written TOML line editor. This is the ONE validation +
+/// write path, shared by web PUT /api/config and the GUI `set_config`
+/// command: the range/shape rules, the optimistic-concurrency check, the
+/// multi-line exclude guard, the validate-parse step and the atomic rename
+/// all live here. `expected_version` is the `config_version` the caller
+/// loaded (`None` skips the conflict check). The ordering — validate →
+/// version → read → span guard → upsert → atomic write — is the historical
+/// web handler order, so neither caller changes it.
+pub fn apply_config_patch(
+    patch: &ConfigPatch,
+    config_path: &Path,
+    expected_version: Option<u64>,
+) -> Result<(), ConfigPatchError> {
+    // Range/shape validation first: an invalid value must never touch the
+    // file, even when the version matches.
+    if let Some(n) = patch.logs_keep_days {
+        if !(1..=3650).contains(&n) {
+            return Err(ConfigPatchError::InvalidValue {
+                field: "logs_keep_days",
+            });
+        }
+    }
+    if let Some(Some(n)) = patch.policy_older_than_days {
+        if !(1..=3650).contains(&n) {
+            return Err(ConfigPatchError::InvalidValue {
+                field: "policy_older_than_days",
+            });
+        }
+    }
+    if let Some(Some(n)) = patch.policy_larger_than_mb {
+        if !(1..=1_000_000).contains(&n) {
+            return Err(ConfigPatchError::InvalidValue {
+                field: "policy_larger_than_mb",
+            });
+        }
+    }
+    if let Some(items) = &patch.exclude {
+        if items.len() > 100 {
+            return Err(ConfigPatchError::InvalidValue { field: "exclude" });
+        }
+        for s in items {
+            let len = s.chars().count();
+            if s.is_empty() || len > 1024 {
+                return Err(ConfigPatchError::InvalidValue { field: "exclude" });
+            }
+            if toml_string(s).is_none() {
+                return Err(ConfigPatchError::InvalidValue { field: "exclude" });
+            }
+        }
+    }
+    // Optimistic concurrency: the caller must still be looking at the file
+    // it loaded the form from.
+    if let Some(expected) = expected_version {
+        if config_version(config_path) != expected {
+            return Err(ConfigPatchError::VersionConflict);
+        }
+    }
+    let current_text = std::fs::read_to_string(config_path).unwrap_or_default();
+    if patch.exclude.is_some() && exclude_spans_lines(&current_text) {
+        return Err(ConfigPatchError::Uneditable);
+    }
+    let mut lines: Vec<String> = if current_text.is_empty() {
+        Vec::new()
+    } else {
+        current_text.lines().map(|l| l.to_string()).collect()
+    };
+    match patch.policy_older_than_days {
+        Some(Some(n)) => upsert_line(
+            &mut lines,
+            "[policy]",
+            "older_than_days",
+            Some(format!("older_than_days = {n}")),
+        ),
+        Some(None) => upsert_line(&mut lines, "[policy]", "older_than_days", None),
+        None => {}
+    }
+    match patch.policy_larger_than_mb {
+        Some(Some(n)) => upsert_line(
+            &mut lines,
+            "[policy]",
+            "larger_than_mb",
+            Some(format!("larger_than_mb = {n}")),
+        ),
+        Some(None) => upsert_line(&mut lines, "[policy]", "larger_than_mb", None),
+        None => {}
+    }
+    if let Some(b) = patch.policy_include_manual {
+        upsert_line(
+            &mut lines,
+            "[policy]",
+            "include_manual",
+            Some(format!("include_manual = {b}")),
+        );
+    }
+    if let Some(b) = patch.trash_mode {
+        upsert_line(
+            &mut lines,
+            "",
+            "trash_mode",
+            Some(format!("trash_mode = {b}")),
+        );
+    }
+    if let Some(b) = patch.suppress {
+        upsert_line(&mut lines, "", "suppress", Some(format!("suppress = {b}")));
+    }
+    if let Some(b) = patch.deep_suppress {
+        upsert_line(
+            &mut lines,
+            "",
+            "deep_suppress",
+            Some(format!("deep_suppress = {b}")),
+        );
+    }
+    if let Some(n) = patch.logs_keep_days {
+        upsert_line(
+            &mut lines,
+            "[logs]",
+            "keep_days",
+            Some(format!("keep_days = {n}")),
+        );
+    }
+    if let Some(items) = &patch.exclude {
+        let rendered: Option<Vec<String>> = items.iter().map(|s| toml_string(s)).collect();
+        let Some(rendered) = rendered else {
+            return Err(ConfigPatchError::InvalidValue { field: "exclude" });
+        };
+        let line = format!("exclude = [{}]", rendered.join(", "));
+        upsert_line(&mut lines, "", "exclude", Some(line));
+    }
+    let mut new_text = lines.join("\n");
+    if !new_text.is_empty() {
+        new_text.push('\n');
+    }
+    let parent: PathBuf = config_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    if !parent.as_os_str().is_empty() {
+        let _ = std::fs::create_dir_all(&parent);
+    }
+    let validate_path = parent.join(".sasurahime-web-validate.toml");
+    if std::fs::write(&validate_path, &new_text).is_err() {
+        return Err(ConfigPatchError::Io);
+    }
+    let valid = crate::config::Config::load_from_path(&validate_path).is_ok();
+    let _ = std::fs::remove_file(&validate_path);
+    if !valid {
+        return Err(ConfigPatchError::Io);
+    }
+    let tmp_path = parent.join(".sasurahime-web-config.tmp");
+    if std::fs::write(&tmp_path, &new_text).is_err() {
+        return Err(ConfigPatchError::Io);
+    }
+    if std::fs::rename(&tmp_path, config_path).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(ConfigPatchError::Io);
+    }
+    Ok(())
+}
+
 pub(super) fn handle_config_put(req: &RawRequest, state: &AppState) -> RawResponse {
     if state.deps.frozen {
         return conflict("frozen_mode");
@@ -258,128 +470,31 @@ pub(super) fn handle_config_put(req: &RawRequest, state: &AppState) -> RawRespon
             None => return bad_request("invalid_body", "invalid body"),
         },
     };
-    if let Some(n) = logs_keep_days {
-        if !(1..=3650).contains(&n) {
-            return bad_request("invalid_body", "invalid body");
-        }
-    }
-    if let Some(Some(n)) = older_than_days {
-        if !(1..=3650).contains(&n) {
-            return bad_request("invalid_body", "invalid body");
-        }
-    }
-    if let Some(Some(n)) = larger_than_mb {
-        if !(1..=1_000_000).contains(&n) {
-            return bad_request("invalid_body", "invalid body");
-        }
-    }
-    if let Some(ref items) = exclude {
-        if items.len() > 100 {
-            return bad_request("invalid_body", "invalid body");
-        }
-        for s in items {
-            let len = s.chars().count();
-            if s.is_empty() || len > 1024 {
-                return bad_request("invalid_body", "invalid body");
-            }
-            if toml_string(s).is_none() {
-                return bad_request("invalid_body", "invalid body");
-            }
-        }
-    }
-    if config_version(&state.deps.config_path) != version {
-        return conflict("config_conflict");
-    }
-    let current_text = std::fs::read_to_string(&state.deps.config_path).unwrap_or_default();
-    if exclude.is_some() && exclude_spans_lines(&current_text) {
-        return bad_request("uneditable", "uneditable");
-    }
-    let mut lines: Vec<String> = if current_text.is_empty() {
-        Vec::new()
-    } else {
-        current_text.lines().map(|l| l.to_string()).collect()
+    // The validation, the version conflict check, the multi-line exclude
+    // guard, the validate-parse step and the atomic rename live ONCE in
+    // `apply_config_patch` — shared verbatim with the GUI set_config
+    // command (its errors map onto the same statuses: invalid value /
+    // version → 400/409, uneditable → 400, Io → 500).
+    let patch = ConfigPatch {
+        trash_mode,
+        // Web scope: suppress fields are not PUT-accepted (CONFIG_FIELDS
+        // above); the GUI set_config command is their editor.
+        suppress: None,
+        deep_suppress: None,
+        logs_keep_days,
+        policy_older_than_days: older_than_days,
+        policy_larger_than_mb: larger_than_mb,
+        policy_include_manual,
+        exclude,
     };
-    match older_than_days {
-        Some(Some(n)) => upsert_line(
-            &mut lines,
-            "[policy]",
-            "older_than_days",
-            Some(format!("older_than_days = {n}")),
-        ),
-        Some(None) => upsert_line(&mut lines, "[policy]", "older_than_days", None),
-        None => {}
-    }
-    match larger_than_mb {
-        Some(Some(n)) => upsert_line(
-            &mut lines,
-            "[policy]",
-            "larger_than_mb",
-            Some(format!("larger_than_mb = {n}")),
-        ),
-        Some(None) => upsert_line(&mut lines, "[policy]", "larger_than_mb", None),
-        None => {}
-    }
-    if let Some(b) = policy_include_manual {
-        upsert_line(
-            &mut lines,
-            "[policy]",
-            "include_manual",
-            Some(format!("include_manual = {b}")),
-        );
-    }
-    if let Some(b) = trash_mode {
-        upsert_line(
-            &mut lines,
-            "",
-            "trash_mode",
-            Some(format!("trash_mode = {b}")),
-        );
-    }
-    if let Some(n) = logs_keep_days {
-        upsert_line(
-            &mut lines,
-            "[logs]",
-            "keep_days",
-            Some(format!("keep_days = {n}")),
-        );
-    }
-    if let Some(items) = exclude {
-        let rendered: Option<Vec<String>> = items.iter().map(|s| toml_string(s)).collect();
-        let Some(rendered) = rendered else {
-            return bad_request("invalid_body", "invalid body");
-        };
-        let line = format!("exclude = [{}]", rendered.join(", "));
-        upsert_line(&mut lines, "", "exclude", Some(line));
-    }
-    let mut new_text = lines.join("\n");
-    if !new_text.is_empty() {
-        new_text.push('\n');
-    }
-    let parent: PathBuf = state
-        .deps
-        .config_path
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
-    if !parent.as_os_str().is_empty() {
-        let _ = std::fs::create_dir_all(&parent);
-    }
-    let validate_path = parent.join(".sasurahime-web-validate.toml");
-    if std::fs::write(&validate_path, &new_text).is_err() {
-        return http::error_response(WebError::Internal, false);
-    }
-    let valid = crate::config::Config::load_from_path(&validate_path).is_ok();
-    let _ = std::fs::remove_file(&validate_path);
-    if !valid {
-        return http::error_response(WebError::Internal, false);
-    }
-    let tmp_path = parent.join(".sasurahime-web-config.tmp");
-    if std::fs::write(&tmp_path, &new_text).is_err() {
-        return http::error_response(WebError::Internal, false);
-    }
-    if std::fs::rename(&tmp_path, &state.deps.config_path).is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
-        return http::error_response(WebError::Internal, false);
+    match apply_config_patch(&patch, &state.deps.config_path, Some(version)) {
+        Ok(()) => {}
+        Err(ConfigPatchError::InvalidValue { .. }) => {
+            return bad_request("invalid_body", "invalid body")
+        }
+        Err(ConfigPatchError::VersionConflict) => return conflict("config_conflict"),
+        Err(ConfigPatchError::Uneditable) => return bad_request("uneditable", "uneditable"),
+        Err(ConfigPatchError::Io) => return http::error_response(WebError::Internal, false),
     }
     http::json(
         200,
@@ -691,5 +806,57 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("# exclude = ["), "{text}");
         assert!(text.contains("exclude = [\"x\"]"), "{text}");
+    }
+
+    #[test]
+    fn apply_config_patch_writes_suppress_flags_the_web_put_does_not_touch() {
+        // The GUI set_config command is the suppress fields' editor; the
+        // shared write path owns the upsert once, here. The web handler
+        // always builds these `None`, so web behavior is untouched.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(&path, "trash_mode = true\n").unwrap();
+        let patch = ConfigPatch {
+            suppress: Some(true),
+            deep_suppress: Some(true),
+            ..Default::default()
+        };
+        apply_config_patch(&patch, &path, None).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("suppress = true"), "{text}");
+        assert!(text.contains("deep_suppress = true"), "{text}");
+        let cfg = crate::config::Config::load_from_path(&path).unwrap();
+        assert!(cfg.suppress);
+        assert!(cfg.deep_suppress);
+        assert!(cfg.trash_mode, "an unrelated line must stay untouched");
+    }
+
+    #[test]
+    fn apply_config_patch_reports_a_version_conflict_without_touching_the_file() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(&path, "trash_mode = true\n").unwrap();
+        let stale = config_version(&path);
+        std::fs::write(
+            &path,
+            "trash_mode = true\n\n[[custom]]\nname = \"a\"\npath = \"/tmp/a\"\n",
+        )
+        .unwrap();
+        let patch = ConfigPatch {
+            trash_mode: Some(false),
+            ..Default::default()
+        };
+        let err = apply_config_patch(&patch, &path, Some(stale)).unwrap_err();
+        assert_eq!(err, ConfigPatchError::VersionConflict);
+        // The file keeps its newer content: the caller must reload, not retry.
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("[[custom]]"));
+        // The fresh version accepts the same patch.
+        let fresh = config_version(&path);
+        apply_config_patch(&patch, &path, Some(fresh)).unwrap();
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("trash_mode = false"));
     }
 }

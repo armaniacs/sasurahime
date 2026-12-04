@@ -15,6 +15,11 @@ use sasurahime::config::Config;
 use sasurahime::progress::ProgressReporter;
 use sasurahime::registry::{all_cleaners, clean_by_name_with_thin, ALL_TARGETS};
 use sasurahime::scanner::build_scan_json_document;
+// GUI parity seam: config saves go through the SAME validation and file
+// write path as web PUT /api/config (no duplicated rules), and the history
+// view reads the library's history module directly.
+use sasurahime::history::{compute_stats, default_history_dir, load_history};
+use sasurahime::web::api::{apply_config_patch, config_version, ConfigPatch, ConfigPatchError};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter, State};
@@ -103,6 +108,59 @@ struct ProgressPayload {
     current: usize,
     total: usize,
     size_bytes: u64,
+}
+
+/// The config values the settings form edits, plus the file identity the
+/// form needs (path for the reveal button, version for the save guard).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConfigDto {
+    config_path: String,
+    /// The file's content-hash version, carried as a STRING over IPC: the
+    /// u64 FNV hash can exceed 2^53 and a JS number would round it, which
+    /// would break the echo-back version guard in `set_config`.
+    config_version: String,
+    trash_mode: bool,
+    suppress: bool,
+    deep_suppress: bool,
+    logs_keep_days: u32,
+    exclude: Vec<String>,
+}
+
+/// The explicit-save patch the settings form sends. `logs_keep_days` stays
+/// i64 so a negative / over-u32 number arrives HERE as data (rejected with
+/// the Japanese range message) instead of as an English serde type error.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ConfigPatchDto {
+    config_version: Option<String>,
+    trash_mode: Option<bool>,
+    suppress: Option<bool>,
+    deep_suppress: Option<bool>,
+    logs_keep_days: Option<i64>,
+    exclude: Option<Vec<String>>,
+}
+
+/// One row of the history view. Same data the web historyView renders,
+/// assembled on the GUI side from the library's `history` module.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoryEntryDto {
+    timestamp: String,
+    cleaner: String,
+    freed_bytes: u64,
+    skipped_count: usize,
+    moved_to_trash: bool,
+}
+
+/// The history view payload: totals over the whole file plus the entries
+/// (newest first, exactly as `load_history` sorts them).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoryDto {
+    total_freed: u64,
+    run_count: usize,
+    entries: Vec<HistoryEntryDto>,
 }
 
 // ---------------------------------------------------------------------------
@@ -366,6 +424,130 @@ fn progress_finish_payload(stage: &'static str, label: &str, total: usize) -> Pr
 }
 
 // ---------------------------------------------------------------------------
+// Testable core: config view (shared web write path) and history view
+// ---------------------------------------------------------------------------
+
+/// Maps a `Config` onto the settings-form DTO. The form's first installment
+/// covers trash mode / suppress / deep_suppress / logs_keep_days / exclude;
+/// custom targets, per_cleaner and policy stay file-managed (the reveal
+/// button opens config.toml).
+fn to_config_dto(config: &Config, config_path: &Path) -> ConfigDto {
+    ConfigDto {
+        config_path: config_path.display().to_string(),
+        config_version: config_version(config_path).to_string(),
+        trash_mode: config.trash_mode,
+        suppress: config.suppress,
+        deep_suppress: config.deep_suppress,
+        logs_keep_days: config.logs_keep_days,
+        exclude: config.exclude.clone(),
+    }
+}
+
+/// The logs_keep_days boundary: the shared path validates 1..=3650, but a
+/// negative / over-u32 number from the number input must already fail HERE
+/// with the same Japanese message (an i64 DTO field cannot express it as a
+/// serde type error).
+fn logs_keep_days_from_dto(value: Option<i64>) -> Result<Option<u32>, String> {
+    match value {
+        None => Ok(None),
+        Some(n) => match u32::try_from(n) {
+            Ok(v) => Ok(Some(v)),
+            Err(_) => Err("ログ保持日数は 1〜3650 の範囲で指定してください。".to_string()),
+        },
+    }
+}
+
+/// Maps the IPC patch DTO onto the shared `ConfigPatch` — the web
+/// `config_store` write path's input type. Policy fields are not form-ized
+/// (first installment), so they always stay `None` = untouched.
+fn config_patch_from_dto(dto: &ConfigPatchDto) -> Result<ConfigPatch, String> {
+    Ok(ConfigPatch {
+        trash_mode: dto.trash_mode,
+        suppress: dto.suppress,
+        deep_suppress: dto.deep_suppress,
+        logs_keep_days: logs_keep_days_from_dto(dto.logs_keep_days)?,
+        policy_older_than_days: None,
+        policy_larger_than_mb: None,
+        policy_include_manual: None,
+        exclude: dto.exclude.clone(),
+    })
+}
+
+/// Maps the shared write-path errors onto the user-facing Japanese
+/// messages. The field-specific messages name the form field, not the
+/// internal key.
+fn format_config_patch_error(err: &ConfigPatchError) -> String {
+    match err {
+        ConfigPatchError::InvalidValue { field: "logs_keep_days" } => {
+            "ログ保持日数は 1〜3650 の範囲で指定してください。".to_string()
+        }
+        ConfigPatchError::InvalidValue { field: "exclude" } => {
+            "除外リストの値が不正です。空の項目・1024 文字を超える項目・制御文字は指定できず、最大 100 件までです。"
+                .to_string()
+        }
+        ConfigPatchError::InvalidValue { field } => format!("設定値が不正です: {field}"),
+        ConfigPatchError::VersionConflict => {
+            "設定ファイルがほかの操作で更新されています。再読み込みしてから保存してください。".to_string()
+        }
+        ConfigPatchError::Uneditable => {
+            "除外リストが複数行にわたって書かれているため、GUI からは編集できません。config.toml を直接編集してください。"
+                .to_string()
+        }
+        ConfigPatchError::Io => "設定ファイルの書き込みに失敗しました。".to_string(),
+    }
+}
+
+/// Saves the settings patch through the shared web write path and returns
+/// the freshly re-read config (web parity: the caller sees exactly what the
+/// next per-call-reload clean will see). The version guard uses the version
+/// the form was filled from; a stale form is refused, never overwritten.
+fn save_config_patch(config_path: &Path, dto: &ConfigPatchDto) -> Result<Config, String> {
+    let patch = config_patch_from_dto(dto)?;
+    let expected_version = match &dto.config_version {
+        None => None,
+        Some(text) => match text.parse::<u64>() {
+            Ok(v) => Some(v),
+            // Unparsable version text means the form is not trustworthy:
+            // the reload flow (same as a conflict) fixes it.
+            Err(_) => {
+                return Err(format_config_patch_error(
+                    &ConfigPatchError::VersionConflict,
+                ))
+            }
+        },
+    };
+    apply_config_patch(&patch, config_path, expected_version)
+        .map_err(|e| format_config_patch_error(&e))?;
+    Config::load_from_path(config_path)
+        .map_err(|e| format!("設定は保存されましたが、再読み込みに失敗しました: {e:#}"))
+}
+
+/// Builds the history DTO straight from the library's `load_history` +
+/// `compute_stats` — the same data source the web historyView consumes.
+/// Read-only: history writes stay owned by the clean seam; the file's own
+/// cap (1000 entries) bounds the payload.
+fn to_history_dto(home: &Path) -> HistoryDto {
+    let history_path = default_history_dir(home).join("history.json");
+    let entries = load_history(&history_path);
+    let summary = compute_stats(&entries);
+    HistoryDto {
+        total_freed: summary.total_freed,
+        run_count: summary.run_count,
+        entries: summary
+            .entries
+            .iter()
+            .map(|e| HistoryEntryDto {
+                timestamp: e.timestamp.clone(),
+                cleaner: e.cleaner.clone(),
+                freed_bytes: e.freed_bytes,
+                skipped_count: e.skipped_count,
+                moved_to_trash: e.moved_to_trash,
+            })
+            .collect(),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // ProgressReporter impl: Tauri event emit version
 // ---------------------------------------------------------------------------
 
@@ -590,6 +772,48 @@ async fn run_clean_command(
         .map_err(|e| format_gui_error(&e))
 }
 
+/// The current settings for the form. Read-only: a MISSING config file is
+/// the library contract's defaults (`Config::load_from_path`), the same
+/// per-call reload convention every other command follows.
+#[tauri::command]
+async fn get_config(state: State<'_, GuiState>) -> Result<ConfigDto, String> {
+    let config_path = state.config_path.clone();
+    let fallback = state.startup_config.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let config = load_config_for_run(&config_path, &fallback);
+        to_config_dto(&config, &config_path)
+    })
+    .await
+    .map_err(|e| format!("設定の取得に失敗しました: {e}"))
+}
+
+/// The explicit save of the settings form. Validation and the file write
+/// are the web `config_store`'s own path (`apply_config_patch`), the version
+/// guard rejects a stale form, and the response carries the freshly
+/// re-read config. A rejected save never touches the file.
+#[tauri::command]
+async fn set_config(
+    state: State<'_, GuiState>,
+    patch: ConfigPatchDto,
+) -> Result<ConfigDto, String> {
+    let config_path = state.config_path.clone();
+    let save_path = config_path.clone();
+    tauri::async_runtime::spawn_blocking(move || save_config_patch(&save_path, &patch))
+        .await
+        .map_err(|e| format!("設定の保存に失敗しました: {e}"))?
+        .map(|config| to_config_dto(&config, &config_path))
+}
+
+/// The history view payload: the real `history.json` (newest first) plus
+/// totals. Read-only — the GUI never appends history itself.
+#[tauri::command]
+async fn get_history(state: State<'_, GuiState>) -> Result<HistoryDto, String> {
+    let home = state.home.clone();
+    tauri::async_runtime::spawn_blocking(move || to_history_dto(&home))
+        .await
+        .map_err(|e| format!("履歴の取得に失敗しました: {e}"))
+}
+
 /// Reveals a path in the OS file manager (Finder on macOS). The Windows
 /// branch is prepared in the skill's default shape; Linux is an explicit
 /// error, not a silent no-op.
@@ -688,6 +912,9 @@ fn main() {
             run_scan,
             preview_target,
             clean_target,
+            get_config,
+            set_config,
+            get_history,
             reveal_in_finder
         ])
         .run(tauri::generate_context!())
@@ -1111,5 +1338,347 @@ mod tests {
         let home = Path::new("/Users/dev");
         let out = augment_path("", home, &["$HOME/.local/bin", "/usr/local/bin"]);
         assert_eq!(out, "/Users/dev/.local/bin:/usr/local/bin");
+    }
+
+    // --- config view: the shared web write path -----------------------------
+
+    /// A full-form patch DTO; the tests flip the fields they care about.
+    fn patch_dto() -> ConfigPatchDto {
+        ConfigPatchDto {
+            config_version: None,
+            trash_mode: None,
+            suppress: None,
+            deep_suppress: None,
+            logs_keep_days: None,
+            exclude: None,
+        }
+    }
+
+    #[test]
+    fn config_dto_carries_the_version_string_and_the_form_fields() {
+        let (_dir, path) = temp_config("trash_mode = false\nexclude = [\"a\"]\n");
+        let config = load_config_for_run(&path, &Config::default());
+        let dto = to_config_dto(&config, &path);
+        assert!(!dto.trash_mode);
+        assert!(!dto.suppress);
+        assert!(!dto.deep_suppress);
+        assert_eq!(dto.logs_keep_days, 7, "the library default");
+        assert_eq!(dto.exclude, vec!["a"]);
+        assert!(
+            dto.config_path.ends_with("config.toml"),
+            "{}",
+            dto.config_path
+        );
+        // The version travels as a string and must parse back to the exact
+        // hash (a u64 hash does not survive a JS number round-trip).
+        assert_eq!(
+            dto.config_version.parse::<u64>().unwrap(),
+            sasurahime::web::api::config_version(&path)
+        );
+    }
+
+    #[test]
+    fn set_config_flips_trash_mode_and_the_next_reload_sees_it() {
+        // BDD: 設定ビューで trash モードをオフにして保存すると config.toml
+        // が更新され、次の clean (呼び出し毎再読み込み) が新しいモードで
+        // 走る。他の設定行は変わらない。
+        let (_dir, path) = temp_config("trash_mode = true\n");
+        let mut dto = patch_dto();
+        dto.trash_mode = Some(false);
+        let saved = save_config_patch(&path, &dto).expect("save");
+        assert!(!saved.trash_mode);
+        assert_eq!(saved.logs_keep_days, 7, "untouched lines keep their values");
+        // The next per-call reload — what the next GUI clean resolves —
+        // sees the saved mode.
+        assert!(!load_config_for_run(&path, &Config::default()).trash_mode);
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("trash_mode = false"),
+            "{}",
+            std::fs::read_to_string(&path).unwrap()
+        );
+    }
+
+    #[test]
+    fn set_config_keeps_unrelated_lines_untouched() {
+        let (_dir, path) =
+            temp_config("trash_mode = true\n\n[[custom]]\nname = \"a\"\npath = \"/tmp/a\"\n");
+        let mut dto = patch_dto();
+        dto.logs_keep_days = Some(30);
+        let saved = save_config_patch(&path, &dto).expect("save");
+        assert_eq!(saved.logs_keep_days, 30);
+        assert!(saved.trash_mode, "trash_mode stays");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("[[custom]]"), "{text}");
+        assert!(text.contains("path = \"/tmp/a\""), "{text}");
+    }
+
+    #[test]
+    fn set_config_rejects_out_of_range_keep_days_without_touching_the_file() {
+        // BDD: 不正な設定値は保存前に弾かれ、config.toml は書き換わらない。
+        // 負の数は DTO 境界で、0 / 上限超過は共有検証で拒否される。
+        let (_dir, path) = temp_config("trash_mode = true\n");
+        let before = std::fs::read_to_string(&path).unwrap();
+        for value in [-1i64, 0, 3651] {
+            let mut dto = patch_dto();
+            dto.logs_keep_days = Some(value);
+            let err = save_config_patch(&path, &dto).expect_err("must refuse");
+            assert!(err.contains("ログ保持日数"), "{err}");
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                before,
+                "a rejected save must not write the file"
+            );
+        }
+    }
+
+    #[test]
+    fn set_config_writes_the_exclude_list_and_the_suppress_flags() {
+        let (_dir, path) = temp_config("trash_mode = true\n");
+        let mut dto = patch_dto();
+        dto.suppress = Some(true);
+        dto.deep_suppress = Some(true);
+        dto.exclude = Some(vec![
+            "~/Playground/secret".to_string(),
+            "node_modules".to_string(),
+        ]);
+        let saved = save_config_patch(&path, &dto).expect("save");
+        assert!(saved.suppress);
+        assert!(saved.deep_suppress);
+        assert_eq!(saved.exclude, vec!["~/Playground/secret", "node_modules"]);
+        let reloaded = load_config_for_run(&path, &Config::default());
+        assert!(reloaded.suppress);
+        assert!(reloaded.deep_suppress);
+        assert_eq!(reloaded.exclude.len(), 2);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("suppress = true"), "{text}");
+        assert!(text.contains("deep_suppress = true"), "{text}");
+        assert!(
+            text.contains("exclude = [\"~/Playground/secret\", \"node_modules\"]"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn set_config_refuses_an_over_limit_exclude_list_without_writing() {
+        let (_dir, path) = temp_config("trash_mode = true\n");
+        let before = std::fs::read_to_string(&path).unwrap();
+        let mut dto = patch_dto();
+        dto.exclude = Some((0..101).map(|i| format!("p{i}")).collect());
+        let err = save_config_patch(&path, &dto).expect_err("101 items must refuse");
+        assert!(err.contains("除外リスト"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn set_config_refuses_a_multiline_exclude_span_as_uneditable() {
+        let (_dir, path) = temp_config("trash_mode = true\nexclude = [\n  \"a\",\n]\n");
+        let before = std::fs::read_to_string(&path).unwrap();
+        let mut dto = patch_dto();
+        dto.exclude = Some(vec!["x".to_string()]);
+        let err = save_config_patch(&path, &dto).expect_err("a spanning array is uneditable");
+        assert!(err.contains("複数行"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn set_config_detects_a_version_conflict_from_the_stale_form() {
+        // Web parity of the optimistic-concurrency guard: the second save
+        // echoes the pre-save version, so it must be refused and the file
+        // must keep the first save's content. A reload (refill from the
+        // returned dto) fixes it.
+        let (_dir, path) = temp_config("trash_mode = true\n");
+        let mut dto = patch_dto();
+        dto.trash_mode = Some(false);
+        dto.config_version = Some(sasurahime::web::api::config_version(&path).to_string());
+        save_config_patch(&path, &dto).expect("the first save has the fresh version");
+        let err = save_config_patch(&path, &dto).expect_err("the stale version must conflict");
+        assert!(err.contains("再読み込み"), "{err}");
+        assert!(!load_config_for_run(&path, &Config::default()).trash_mode);
+        // The version the save RESPONSE would carry (the file's new hash):
+        // saving with it works.
+        let mut fresh = patch_dto();
+        fresh.trash_mode = Some(true);
+        fresh.config_version = Some(sasurahime::web::api::config_version(&path).to_string());
+        save_config_patch(&path, &fresh).expect("the fresh version accepts the save");
+        assert!(load_config_for_run(&path, &Config::default()).trash_mode);
+    }
+
+    #[test]
+    fn set_config_creates_a_missing_config_file() {
+        // The form on a fresh install: no file yet — defaults in the form,
+        // and the first save creates the file through the shared path.
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let path = dir.path().join("config.toml");
+        assert!(!path.exists());
+        let mut dto = patch_dto();
+        dto.trash_mode = Some(false);
+        dto.logs_keep_days = Some(14);
+        let saved = save_config_patch(&path, &dto).expect("save");
+        assert!(!saved.trash_mode);
+        assert_eq!(saved.logs_keep_days, 14);
+        assert!(path.exists(), "the save must create the file");
+    }
+
+    #[test]
+    fn set_config_unparsable_version_text_is_treated_as_a_stale_form() {
+        let (_dir, path) = temp_config("trash_mode = true\n");
+        let before = std::fs::read_to_string(&path).unwrap();
+        let mut dto = patch_dto();
+        dto.trash_mode = Some(false);
+        dto.config_version = Some("not-a-number".to_string());
+        let err = save_config_patch(&path, &dto).expect_err("unparsable version text");
+        assert!(err.contains("再読み込み"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn config_patch_from_dto_maps_the_form_shape_and_boundaries() {
+        let mut dto = patch_dto();
+        dto.trash_mode = Some(false);
+        dto.suppress = Some(true);
+        dto.logs_keep_days = Some(3650);
+        dto.exclude = Some(vec!["a".to_string()]);
+        assert_eq!(
+            config_patch_from_dto(&dto).unwrap(),
+            ConfigPatch {
+                trash_mode: Some(false),
+                suppress: Some(true),
+                deep_suppress: None,
+                logs_keep_days: Some(3650),
+                policy_older_than_days: None,
+                policy_larger_than_mb: None,
+                policy_include_manual: None,
+                exclude: Some(vec!["a".to_string()]),
+            }
+        );
+        // The upper u32 boundary stays data (the shared range check rejects
+        // it); beyond u32 it is refused at the DTO mapping.
+        dto.logs_keep_days = Some(i64::from(u32::MAX));
+        assert!(config_patch_from_dto(&dto).is_ok());
+        dto.logs_keep_days = Some(i64::from(u32::MAX) + 1);
+        assert!(config_patch_from_dto(&dto).is_err());
+    }
+
+    #[test]
+    fn format_config_patch_error_maps_every_variant_to_japanese() {
+        let cases = [
+            (
+                ConfigPatchError::InvalidValue {
+                    field: "logs_keep_days",
+                },
+                "ログ保持日数",
+            ),
+            (
+                ConfigPatchError::InvalidValue { field: "exclude" },
+                "除外リスト",
+            ),
+            (
+                ConfigPatchError::InvalidValue { field: "other" },
+                "設定値が不正です",
+            ),
+            (ConfigPatchError::VersionConflict, "再読み込み"),
+            (ConfigPatchError::Uneditable, "複数行"),
+            (ConfigPatchError::Io, "書き込みに失敗"),
+        ];
+        for (err, needle) in cases {
+            let msg = format_config_patch_error(&err);
+            assert!(msg.contains(needle), "{err:?} => {msg}");
+        }
+    }
+
+    // --- history view: the library's history module, read-only -------------
+
+    fn history_entry(
+        ts: &str,
+        cleaner: &str,
+        freed: u64,
+        trash: bool,
+    ) -> sasurahime::history::HistoryEntry {
+        sasurahime::history::HistoryEntry {
+            timestamp: ts.to_string(),
+            cleaner: cleaner.to_string(),
+            freed_bytes: freed,
+            skipped_count: 0,
+            moved_to_trash: trash,
+        }
+    }
+
+    #[test]
+    fn get_history_is_an_empty_state_without_a_history_file() {
+        // BDD: 履歴ファイルが存在しないとき、履歴ビューはエラーではなく
+        // 空状態のデータを受け取る。
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let dto = to_history_dto(tmp.path());
+        assert_eq!(dto.total_freed, 0);
+        assert_eq!(dto.run_count, 0);
+        assert!(dto.entries.is_empty());
+    }
+
+    #[test]
+    fn get_history_returns_the_real_entries_newest_first_with_the_trash_mode() {
+        // BDD: clean の結果が履歴に載る — the DTO is exactly what
+        // load_history + compute_stats see, including the trash/delete
+        // distinction the 方法 column renders.
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let dir = default_history_dir(tmp.path());
+        sasurahime::history::append_history(
+            &history_entry("2026-05-24T10:00:00+09:00", "brew", 200, false),
+            &dir,
+        )
+        .unwrap();
+        sasurahime::history::append_history(
+            &history_entry("2026-05-25T10:30:00+09:00", "uv", 500, true),
+            &dir,
+        )
+        .unwrap();
+        let dto = to_history_dto(tmp.path());
+        assert_eq!(dto.run_count, 2);
+        assert_eq!(dto.total_freed, 700);
+        assert_eq!(dto.entries.len(), 2);
+        assert_eq!(dto.entries[0].cleaner, "uv", "newest first");
+        assert_eq!(dto.entries[0].freed_bytes, 500);
+        assert!(dto.entries[0].moved_to_trash);
+        assert_eq!(dto.entries[1].cleaner, "brew");
+        assert!(!dto.entries[1].moved_to_trash);
+    }
+
+    #[test]
+    fn get_history_passes_a_file_beyond_the_cap_through_unchanged() {
+        // 上限件: the history FILE caps itself at 1000 entries on append;
+        // the DTO must not silently cap further — the totals and the count
+        // stay the file's truth (the frontend renders what it gets).
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let dir = default_history_dir(tmp.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        let entries: Vec<sasurahime::history::HistoryEntry> = (0..1050)
+            .map(|i| {
+                let day = 1 + i / (24 * 60);
+                let hour = (i / 60) % 24;
+                let minute = i % 60;
+                history_entry(
+                    &format!("2026-05-{day:02}T{hour:02}:{minute:02}:00+09:00"),
+                    "uv",
+                    10,
+                    false,
+                )
+            })
+            .collect();
+        std::fs::write(
+            dir.join("history.json"),
+            serde_json::to_string(&entries).unwrap(),
+        )
+        .unwrap();
+        let dto = to_history_dto(tmp.path());
+        assert_eq!(dto.run_count, 1050);
+        assert_eq!(dto.entries.len(), 1050);
+        assert_eq!(dto.total_freed, 10_500);
+        // i = 1049 is the newest generated timestamp (all entries stay on
+        // day 1: hour = (i / 60) % 24 → 17:29 at the top of the range).
+        assert_eq!(
+            dto.entries[0].timestamp, "2026-05-01T17:29:00+09:00",
+            "newest first"
+        );
     }
 }
