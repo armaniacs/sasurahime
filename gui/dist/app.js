@@ -2,6 +2,13 @@
 // Rendering hygiene: every string from the backend (names, paths, errors)
 // goes through textContent — never innerHTML.
 
+// Run-gate predicates live in run-gate.js (pure logic, no DOM) so
+// scripts/check-gui-run-gate.mjs can pin the BDD scenarios under plain node.
+import {
+  missingConfirmationTitles,
+  runGateDecision,
+} from "./run-gate.js";
+
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
@@ -203,25 +210,18 @@ function buildScanRow(target) {
 // Target detail: preview (dry-run) -> confirm -> clean, two-stage gate
 // ---------------------------------------------------------------------------
 
-// Web vocabulary (src/web/assets/flow.js): targets whose whole-clean run the
-// web UI refuses while no individual item is picked. The SSOT for this set is
-// web's flow.js; the GUI mirrors it because its item checklist lives in the
-// preview detail panel instead of a scan-table drawer.
-const MULTI_SELECT_REQUIRED_TARGETS = new Set([
-  "library-caches",
-  "library-logs",
-  "app-support",
-  "orphan-containers",
-  "ios-backup",
-  "ollama",
-  "apfs-snapshot",
-]);
-
-// Web's exact wording (src/web/assets/i18n.js): the empty-selection refusal
-// for a selection target, and the all-confirmed hint of the confirm box.
+// Web's exact wording (src/web/assets/i18n.js) for the run-gate refusal
+// codes run-gate.js returns (the gate module itself stays text-free): the
+// empty-selection refusal for a selection target, and the all-confirmed
+// hint of the confirm box.
 const ITEMS_REQUIRED_HINT = "この対象は削除する個別項目にチェックを入れてから試算してください。";
 const CONFIRM_REQUIRED_HINT =
   "上記の必須確認項目すべてにチェックを入れると実行ボタンが有効になります。";
+
+const GATE_REASON_TEXT = {
+  "confirm-required": CONFIRM_REQUIRED_HINT,
+  "items-required": ITEMS_REQUIRED_HINT,
+};
 
 const detailState = {
   target: null,
@@ -317,10 +317,7 @@ async function runClean() {
   if (!detailState.target || !detailState.previewed) {
     return; // two-stage gate: never clean without a confirmed preview
   }
-  if (
-    (detailState.confirmations.length > 0 && !allConfirmationsApproved()) ||
-    emptySelectionRefused()
-  ) {
+  if (!runGateDecision(detailGateInput()).allowed) {
     return; // the run button is disabled for both; this is the belt to it
   }
   const seq = ++detailState.seq;
@@ -501,35 +498,32 @@ function buildConfirmationRow(req) {
 
 // --- the run button's gate (web step-2 parity) ------------------------------
 
+// The gate predicates live in run-gate.js (pure, pinned by
+// scripts/check-gui-run-gate.mjs); these adapters feed them detailState —
+// the single owner of the gate's state — and render the refusal text.
 function allConfirmationsApproved() {
-  return detailState.confirmations.every((req) => detailState.approved.has(req.id));
+  return (
+    missingConfirmationTitles(detailState.confirmations, detailState.approved).length === 0
+  );
 }
 
-// Web flow.js's MULTI_SELECT_REQUIRED_TARGETS rule: a selection target with
-// a standing checklist refuses a run with nothing checked. Web refuses the
-// PREVIEW in that state; the GUI needs the preview to render the checklist
-// at all, so the refusal lands on the run — same UX outcome, web's wording.
-function emptySelectionRefused() {
-  const name = detailState.target && detailState.target.name;
-  return (
-    MULTI_SELECT_REQUIRED_TARGETS.has(name) &&
-    detailState.items.length > 0 &&
-    detailState.selected.size === 0
-  );
+function detailGateInput() {
+  return {
+    previewed: detailState.previewed,
+    targetName: detailState.target && detailState.target.name,
+    items: detailState.items,
+    selected: detailState.selected,
+    confirmations: detailState.confirmations,
+    approved: detailState.approved,
+  };
 }
 
 function updateRunGate() {
   const runButton = document.getElementById("clean-button");
   const hint = document.getElementById("run-gate-hint");
-  let reason = "";
-  if (detailState.previewed) {
-    if (detailState.confirmations.length > 0 && !allConfirmationsApproved()) {
-      reason = CONFIRM_REQUIRED_HINT;
-    } else if (emptySelectionRefused()) {
-      reason = ITEMS_REQUIRED_HINT;
-    }
-  }
-  runButton.disabled = !detailState.previewed || reason !== "";
+  const decision = runGateDecision(detailGateInput());
+  const reason = decision.reason === null ? "" : GATE_REASON_TEXT[decision.reason];
+  runButton.disabled = !decision.allowed;
   hint.textContent = reason;
   setHidden(hint, reason === "");
   setHidden(
