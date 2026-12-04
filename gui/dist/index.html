@@ -173,8 +173,85 @@
           </table>
         </div>
       </section>
+      <!-- 探索: preset 走査 → 選択 → 試算 → 確認 (2 段構え) → 個別削除 -->
       <section id="view-explore" class="view" hidden>
-        <p class="muted-line">探索ビューは準備中です。</p>
+        <div class="scan-toolbar">
+          <div class="explore-preset-row">
+            <label for="explore-preset">探索ルート</label>
+            <select id="explore-preset">
+              <option value="default">標準ルート (Application Support / Caches / .cache / .local/share)</option>
+              <option value="home">ホーム (~)</option>
+              <option value="library">ライブラリ (~/Library)</option>
+              <option value="caches">キャッシュ (~/Library/Caches, ~/.cache)</option>
+            </select>
+            <button id="explore-start" class="btn btn-primary" type="button">探索を開始する</button>
+          </div>
+        </div>
+        <p id="explore-progress" class="progress-line" role="status" hidden></p>
+        <p id="explore-error" class="error-line" role="alert" hidden></p>
+        <p id="explore-hint" class="muted-line">
+          探索ルートを選択して「探索を開始する」を押すと、管理対象外の大きなディレクトリを調査できます。
+        </p>
+        <p id="explore-meta" class="muted-line" hidden></p>
+
+        <section id="explore-clean-outcome" class="result-box" hidden>
+          <h3 class="result-title">探索ディレクトリの削除結果</h3>
+          <p id="explore-clean-summary" class="result-summary"></p>
+          <ul id="explore-clean-paths" class="skip-list"></ul>
+        </section>
+
+        <section class="explore-section">
+          <h2 class="explore-section-title">管理対象外ディレクトリ</h2>
+          <div class="table-wrap">
+            <table class="scan-table" aria-label="管理対象外ディレクトリ">
+              <thead>
+                <tr>
+                  <th scope="col">選択</th>
+                  <th scope="col">パス</th>
+                  <th scope="col" class="num">サイズ</th>
+                  <th scope="col">操作</th>
+                </tr>
+              </thead>
+              <tbody id="explore-unmanaged-tbody"></tbody>
+            </table>
+          </div>
+          <p id="explore-unmanaged-empty" class="muted-line" hidden>管理対象外ディレクトリは見つかりませんでした。</p>
+
+          <div class="detail-actions">
+            <span id="explore-selected-summary" class="muted-line"></span>
+            <button id="explore-dry-run" class="btn" type="button" disabled>試算して削除</button>
+            <button id="explore-clear-selection" class="btn" type="button" disabled>選択を解除</button>
+          </div>
+
+          <!-- 2 段構えの第 2 段: 試算を確認してからでないと実行できない -->
+          <section id="explore-preview" class="result-box" hidden>
+            <h3 class="result-title">削除プレビュー (試算)</h3>
+            <p id="explore-preview-total" class="result-summary"></p>
+            <ul id="explore-preview-items" class="skip-list"></ul>
+            <div class="detail-actions">
+              <button id="explore-confirm-clean" class="btn btn-danger" type="button">確認して削除を実行する</button>
+              <button id="explore-cancel-clean" class="btn btn-ghost" type="button">取り消す</button>
+            </div>
+            <p class="muted-line">削除は取り消せません。実行方法 (ごみ箱 / 完全削除) は設定に従います。</p>
+          </section>
+        </section>
+
+        <section class="explore-section">
+          <h2 class="explore-section-title">管理対象ディレクトリ</h2>
+          <div class="table-wrap">
+            <table class="scan-table" aria-label="管理対象ディレクトリ">
+              <thead>
+                <tr>
+                  <th scope="col">パス</th>
+                  <th scope="col" class="num">サイズ</th>
+                  <th scope="col">操作</th>
+                </tr>
+              </thead>
+              <tbody id="explore-managed-tbody"></tbody>
+            </table>
+          </div>
+          <p id="explore-managed-empty" class="muted-line" hidden>管理対象ディレクトリは見つかりませんでした。</p>
+        </section>
       </section>
     </main>
 

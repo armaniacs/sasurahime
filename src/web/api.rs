@@ -21,6 +21,14 @@ pub use super::jobs::format_event;
 // GUI parity seam: the confirmation gate must resolve requirements through
 // the same helper the web flow uses (see jobs.rs `confirmation_requirements`).
 pub use explore::run_explore_scan;
+// GUI parity seam (explore view): the GUI `explore_clean` command resolves
+// its requested paths and executes its deletions through the SAME helpers
+// web `handle_explore_clean` uses — one deletion path, no GUI-only rm.
+pub use explore::{
+    explore_clean_delete_items, explore_clean_execute, explore_clean_preview,
+    explore_clean_safety_check, match_explore_clean_items, resolve_explore_candidate_path,
+    to_explore_item_views, ExploreCleanExecuted, ExploreCleanMatchError, ExploreUnsafePath,
+};
 pub use jobs::confirmation_requirements;
 pub use runners::{run_batch, run_job, run_preview_job};
 pub use snapshot::refresh_snapshot;

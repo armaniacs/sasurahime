@@ -434,3 +434,42 @@ body {
   justify-content: space-between;
   gap: 16px;
 }
+
+/* 探索ビュー: preset 走査 + 選択 + 試算確認の 2 段構え */
+.explore-preset-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.explore-preset-row label {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.explore-preset-row select {
+  font: inherit;
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 10px;
+}
+
+.explore-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.explore-section-title {
+  margin: 0;
+  font-size: 15px;
+}
+
+.explore-path-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+}

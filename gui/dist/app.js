@@ -550,15 +550,375 @@ async function loadHistory() {
 }
 
 // ---------------------------------------------------------------------------
+// Explore view: preset 走査 → 選択 → 試算 → 確認 (2 段構え) → 個別削除.
+// The backend resolves every requested path through the web's shared gate
+// (managed rows are refused; only the latest scan results qualify), so this
+// code sends display paths and renders what comes back — no local deletion
+// logic, no innerHTML.
+// ---------------------------------------------------------------------------
+
+const exploreState = {
+  seq: 0, // race guard: only the latest scan may render
+  actionSeq: 0, // race guard for the preview/clean pair
+  busy: false, // scan or dry-run in flight
+  cleaning: false, // the confirmed deletion in flight
+  managed: [],
+  unmanaged: [],
+  computedAtSecs: null,
+  selected: new Set(), // display paths of the checked unmanaged rows
+  preview: null, // the confirmed dry-run ({ totalBytes, items })
+};
+
+function exploreBusy() {
+  return exploreState.busy || exploreState.cleaning;
+}
+
+function showExploreError(err) {
+  const errorLine = document.getElementById("explore-error");
+  errorLine.textContent = typeof err === "string" ? err : String(err);
+  setHidden(errorLine, false);
+}
+
+async function runExploreScan() {
+  const seq = ++exploreState.seq;
+  exploreState.busy = true;
+  exploreState.preview = null; // a new scan invalidates a stale preview
+  exploreState.selected.clear();
+  setHidden(document.getElementById("explore-preview"), true);
+  setHidden(document.getElementById("explore-error"), true);
+  const button = document.getElementById("explore-start");
+  const progress = document.getElementById("explore-progress");
+  button.disabled = true;
+  progress.textContent = "探索スキャンを実行しています...";
+  setHidden(progress, false);
+  renderExploreResults(); // rebuild rows disabled while the scan runs
+  try {
+    const dto = await invoke("explore_scan", {
+      preset: document.getElementById("explore-preset").value,
+    });
+    if (seq !== exploreState.seq) {
+      return; // a newer scan superseded this one
+    }
+    exploreState.managed = Array.isArray(dto.managed) ? dto.managed : [];
+    exploreState.unmanaged = Array.isArray(dto.unmanaged) ? dto.unmanaged : [];
+    exploreState.computedAtSecs = dto.computedAtSecs || null;
+    renderExploreResults();
+  } catch (err) {
+    if (seq === exploreState.seq) {
+      showExploreError(err);
+    }
+  } finally {
+    if (seq === exploreState.seq) {
+      exploreState.busy = false;
+      setHidden(progress, true);
+      renderExploreResults();
+    }
+  }
+}
+
+function buildRevealButton(absPath) {
+  const btn = el("button", "Finderで開く", "btn btn-small");
+  btn.type = "button";
+  btn.disabled = exploreBusy();
+  btn.addEventListener("click", async () => {
+    btn.disabled = true;
+    setHidden(document.getElementById("explore-error"), true);
+    const progress = document.getElementById("explore-progress");
+    try {
+      await invoke("reveal_in_finder", { path: absPath });
+      progress.textContent = "Finder で表示しました";
+      setHidden(progress, false);
+    } catch (err) {
+      showExploreError(err);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  return btn;
+}
+
+function buildExploreUnmanagedRow(item) {
+  const tr = document.createElement("tr");
+
+  const checkCell = el("td");
+  const checkbox = document.createElement("input");
+  checkbox.type = "checkbox";
+  checkbox.checked = exploreState.selected.has(item.displayPath);
+  checkbox.disabled = exploreBusy();
+  checkbox.addEventListener("change", () => {
+    if (checkbox.checked) {
+      exploreState.selected.add(item.displayPath);
+    } else {
+      exploreState.selected.delete(item.displayPath);
+    }
+    // Selection changed → the previous preview no longer matches (web parity).
+    exploreState.preview = null;
+    setHidden(document.getElementById("explore-preview"), true);
+    updateExploreControls();
+  });
+  checkCell.appendChild(checkbox);
+  tr.appendChild(checkCell);
+
+  const pathCell = el("td", "", "cell-name");
+  pathCell.appendChild(el("div", item.displayPath, "cell-name"));
+  const badges = el("div", "", "explore-path-badges");
+  badges.appendChild(el("span", "未管理", "status status-warn"));
+  pathCell.appendChild(badges);
+  tr.appendChild(pathCell);
+
+  tr.appendChild(el("td", formatBytes(item.sizeBytes), "num"));
+
+  const actionCell = el("td");
+  actionCell.appendChild(buildRevealButton(item.absPath));
+  tr.appendChild(actionCell);
+  return tr;
+}
+
+function buildExploreManagedRow(item) {
+  const tr = document.createElement("tr");
+
+  const pathCell = el("td", "", "cell-name");
+  pathCell.appendChild(el("div", item.displayPath, "cell-name"));
+  const badges = el("div", "", "explore-path-badges");
+  badges.appendChild(el("span", "管理対象", "status status-ok"));
+  if (item.managedTarget) {
+    badges.appendChild(el("span", item.managedTarget, "status status-info"));
+  }
+  pathCell.appendChild(badges);
+  tr.appendChild(pathCell);
+
+  tr.appendChild(el("td", formatBytes(item.sizeBytes), "num"));
+
+  const actionCell = el("td");
+  const scanButton = el("button", "スキャンタブで開く", "btn btn-small");
+  scanButton.type = "button";
+  scanButton.addEventListener("click", () => {
+    switchTab("scan");
+    if (item.managedTarget) {
+      openTargetDetail(item.managedTarget);
+    }
+  });
+  actionCell.appendChild(scanButton);
+  actionCell.appendChild(buildRevealButton(item.absPath));
+  tr.appendChild(actionCell);
+  return tr;
+}
+
+function renderExploreResults() {
+  const unmanagedBody = document.getElementById("explore-unmanaged-tbody");
+  const managedBody = document.getElementById("explore-managed-tbody");
+  while (unmanagedBody.firstChild) {
+    unmanagedBody.removeChild(unmanagedBody.firstChild);
+  }
+  while (managedBody.firstChild) {
+    managedBody.removeChild(managedBody.firstChild);
+  }
+
+  const managed = exploreState.managed
+    .slice()
+    .sort((a, b) => (b.sizeBytes || 0) - (a.sizeBytes || 0));
+  const unmanaged = exploreState.unmanaged
+    .slice()
+    .sort((a, b) => (b.sizeBytes || 0) - (a.sizeBytes || 0));
+
+  // Selections that no longer exist in the results are dropped (web parity).
+  const validPaths = new Set(unmanaged.map((item) => item.displayPath));
+  for (const path of Array.from(exploreState.selected)) {
+    if (!validPaths.has(path)) {
+      exploreState.selected.delete(path);
+    }
+  }
+
+  for (const item of unmanaged) {
+    unmanagedBody.appendChild(buildExploreUnmanagedRow(item));
+  }
+  for (const item of managed) {
+    managedBody.appendChild(buildExploreManagedRow(item));
+  }
+
+  setHidden(
+    document.getElementById("explore-unmanaged-empty"),
+    unmanaged.length > 0,
+  );
+  setHidden(document.getElementById("explore-managed-empty"), managed.length > 0);
+  const hasResults = unmanaged.length > 0 || managed.length > 0;
+  setHidden(document.getElementById("explore-hint"), hasResults);
+  const meta = document.getElementById("explore-meta");
+  if (exploreState.computedAtSecs) {
+    meta.textContent = `探索日時: ${new Date(
+      exploreState.computedAtSecs * 1000,
+    ).toLocaleString()}`;
+    setHidden(meta, false);
+  } else {
+    setHidden(meta, true);
+  }
+  updateExploreControls();
+}
+
+function updateExploreControls() {
+  const busy = exploreBusy();
+  document.getElementById("explore-start").disabled = busy;
+  document.getElementById("explore-preset").disabled = busy;
+
+  let selectedBytes = 0;
+  for (const item of exploreState.unmanaged) {
+    if (exploreState.selected.has(item.displayPath)) {
+      selectedBytes += item.sizeBytes || 0;
+    }
+  }
+  document.getElementById("explore-selected-summary").textContent =
+    exploreState.selected.size > 0
+      ? `選択中: ${exploreState.selected.size} 件 / ${formatBytes(selectedBytes)}`
+      : "";
+  document.getElementById("explore-dry-run").disabled =
+    busy || exploreState.selected.size === 0;
+  document.getElementById("explore-clear-selection").disabled =
+    busy || exploreState.selected.size === 0;
+
+  // The 2-stage gate's second stage only exists while a preview stands.
+  const items = exploreState.preview && exploreState.preview.items;
+  document.getElementById("explore-confirm-clean").disabled =
+    busy || !items || items.length === 0;
+  document.getElementById("explore-cancel-clean").disabled = busy;
+  const previewBox = document.getElementById("explore-preview");
+  if (exploreState.preview) {
+    document.getElementById("explore-preview-total").textContent =
+      `プレビュー合計 (試算値): ${formatBytes(exploreState.preview.totalBytes || 0)}`;
+    const list = document.getElementById("explore-preview-items");
+    while (list.firstChild) {
+      list.removeChild(list.firstChild);
+    }
+    for (const item of items || []) {
+      list.appendChild(el("li", `${item.displayPath} ― ${formatBytes(item.sizeBytes)}`));
+    }
+    setHidden(previewBox, false);
+  } else {
+    setHidden(previewBox, true);
+  }
+}
+
+async function runExploreDryRun() {
+  const paths = Array.from(exploreState.selected);
+  if (paths.length === 0 || exploreBusy()) {
+    return;
+  }
+  const seq = ++exploreState.actionSeq;
+  exploreState.busy = true;
+  exploreState.preview = null;
+  setHidden(document.getElementById("explore-error"), true);
+  const progress = document.getElementById("explore-progress");
+  progress.textContent = "選択した項目の試算を実行しています...";
+  setHidden(progress, false);
+  try {
+    const dto = await invoke("explore_dry_run", { paths });
+    if (seq !== exploreState.actionSeq) {
+      return;
+    }
+    exploreState.preview = dto;
+    updateExploreControls();
+    document
+      .getElementById("explore-preview")
+      .scrollIntoView({ behavior: "smooth", block: "nearest" });
+  } catch (err) {
+    if (seq === exploreState.actionSeq) {
+      showExploreError(err);
+    }
+  } finally {
+    if (seq === exploreState.actionSeq) {
+      exploreState.busy = false;
+      setHidden(progress, true);
+      updateExploreControls();
+    }
+  }
+}
+
+async function runExploreClean() {
+  // 2-stage gate: the confirmed preview is the ONLY source of the paths.
+  const items = exploreState.preview && exploreState.preview.items;
+  const paths = (items || []).map((item) => item.displayPath).filter(Boolean);
+  if (paths.length === 0 || exploreBusy()) {
+    return;
+  }
+  const seq = ++exploreState.actionSeq;
+  exploreState.cleaning = true;
+  setHidden(document.getElementById("explore-error"), true);
+  const progress = document.getElementById("explore-progress");
+  progress.textContent = "探索対象の削除を実行しています...";
+  setHidden(progress, false);
+  updateExploreControls();
+  try {
+    const dto = await invoke("explore_clean", { paths });
+    if (seq !== exploreState.actionSeq) {
+      return;
+    }
+    exploreState.preview = null;
+    // The deleted rows leave the local results too (the backend dropped
+    // them from the stored latest results; a repeat request is refused).
+    const cleaned = new Set(dto.cleanedPaths || []);
+    exploreState.unmanaged = exploreState.unmanaged.filter(
+      (item) => !cleaned.has(item.displayPath),
+    );
+    for (const path of cleaned) {
+      exploreState.selected.delete(path);
+    }
+    renderExploreResults();
+
+    const summary = document.getElementById("explore-clean-summary");
+    const parts = [
+      dto.usesTrash ? "ごみ箱へ移動" : "完全削除",
+      `解放済み: ${formatBytes(dto.freedBytes)}`,
+    ];
+    if (dto.skippedCount > 0) {
+      parts.push(`除外: ${dto.skippedCount}`);
+    }
+    summary.textContent = parts.join(" / ");
+    const pathList = document.getElementById("explore-clean-paths");
+    while (pathList.firstChild) {
+      pathList.removeChild(pathList.firstChild);
+    }
+    for (const path of dto.cleanedPaths || []) {
+      pathList.appendChild(el("li", path));
+    }
+    setHidden(document.getElementById("explore-clean-outcome"), false);
+  } catch (err) {
+    if (seq === exploreState.actionSeq) {
+      showExploreError(err);
+    }
+  } finally {
+    if (seq === exploreState.actionSeq) {
+      exploreState.cleaning = false;
+      setHidden(progress, true);
+      renderExploreResults(); // rebuild rows re-enabled
+    }
+  }
+}
+
+function clearExploreSelection() {
+  exploreState.selected.clear();
+  exploreState.preview = null;
+  renderExploreResults();
+}
+
+// ---------------------------------------------------------------------------
 // Progress events
 // ---------------------------------------------------------------------------
 
 function renderProgress(payload) {
-  // Stage "scan" drives the toolbar line; preview/clean drive the detail line.
+  // Stage "scan" drives the toolbar line, "explore" the explore line;
+  // preview/clean drive the detail line.
   const line =
     payload.stage === "scan"
       ? document.getElementById("scan-progress")
-      : document.getElementById("detail-progress");
+      : payload.stage === "explore"
+        ? document.getElementById("explore-progress")
+        : document.getElementById("detail-progress");
+  // A progress event emitted just before a command returned can land after
+  // the run's cleanup hid the line: an explore line for a run that is no
+  // longer busy is stale, so it stays hidden (the next run re-shows it).
+  if (payload.stage === "explore" && !exploreBusy()) {
+    setHidden(line, true);
+    return;
+  }
   line.textContent = payload.message || "";
   setHidden(line, false);
 }
@@ -582,6 +942,18 @@ async function boot() {
   document.getElementById("config-reload").addEventListener("click", () => loadConfig());
   document.getElementById("config-open-file").addEventListener("click", () => openConfigFile());
   document.getElementById("history-reload").addEventListener("click", () => loadHistory());
+  document.getElementById("explore-start").addEventListener("click", () => runExploreScan());
+  document.getElementById("explore-dry-run").addEventListener("click", () => runExploreDryRun());
+  document
+    .getElementById("explore-clear-selection")
+    .addEventListener("click", () => clearExploreSelection());
+  document
+    .getElementById("explore-confirm-clean")
+    .addEventListener("click", () => runExploreClean());
+  document.getElementById("explore-cancel-clean").addEventListener("click", () => {
+    exploreState.preview = null;
+    updateExploreControls();
+  });
 
   try {
     const version = await invoke("get_app_version");

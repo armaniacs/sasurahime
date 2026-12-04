@@ -19,16 +19,31 @@ use sasurahime::scanner::build_scan_json_document;
 // write path as web PUT /api/config (no duplicated rules), and the history
 // view reads the library's history module directly.
 use sasurahime::history::{compute_stats, default_history_dir, load_history};
-use sasurahime::web::api::{apply_config_patch, config_version, ConfigPatch, ConfigPatchError};
+use sasurahime::web::api::{
+    apply_config_patch, config_version, explore_clean_delete_items, explore_clean_execute,
+    explore_clean_preview, explore_clean_safety_check, match_explore_clean_items,
+    resolve_explore_candidate_path, to_explore_item_views, ConfigPatch, ConfigPatchError,
+    ExploreCleanMatchError,
+};
+// GUI parity seam (explore view): the scan ticks flow through the SAME
+// throttling collector web's SSE stream uses, and the stored results keep the
+// web `ExploreStreamState`'s item shape (managed/unmanaged + latest-only
+// refusals).
+use sasurahime::web::jobs::{DigestCollector, ExploreItemView, ProgressDigest, SkippedDetail};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter, State};
 
-/// The one Tauri progress event, shared by scan / preview / clean.
+/// The one Tauri progress event, shared by scan / preview / clean / explore.
 const PROGRESS_EVENT: &str = "sasurahime://progress";
 const STAGE_SCAN: &str = "scan";
 const STAGE_PREVIEW: &str = "preview";
 const STAGE_CLEAN: &str = "clean";
+const STAGE_EXPLORE: &str = "explore";
+
+/// The refusal while an explore scan or explore deletion is running (web
+/// `conflict("already_running")`).
+const EXPLORE_BUSY_MESSAGE: &str = "探索または削除が実行中です。完了してから再度実行してください。";
 
 /// Per-process state captured once at startup. The config itself is NOT
 /// pinned: every command re-reads the file (the web flow convention), and
@@ -37,6 +52,33 @@ struct GuiState {
     home: PathBuf,
     config_path: PathBuf,
     startup_config: Config,
+    /// Latest explore scan results + active flags — the web
+    /// `ExploreStreamState`'s role: "not in latest results" refusals and the
+    /// post-deletion removal are decided against THIS state.
+    explore: std::sync::Arc<std::sync::Mutex<ExploreState>>,
+}
+
+/// The explore view's latest scan results (the web `ExploreStreamState`
+/// fields the GUI needs; no SSE ring buffer — the IPC command returns the
+/// finished result directly and progress rides `sasurahime://progress`).
+#[derive(Default)]
+struct ExploreState {
+    active: bool,
+    clean_active: bool,
+    preset: String,
+    computed_at_secs: Option<u64>,
+    managed: Vec<ExploreItemView>,
+    unmanaged: Vec<ExploreItemView>,
+}
+
+impl ExploreState {
+    /// Drops the deleted items from the stored latest results (web
+    /// `remove_unmanaged_paths`): a later request for a deleted path is a
+    /// "not in latest results" refusal, not a silent re-delete attempt.
+    fn remove_unmanaged_paths(&mut self, removed_abs_paths: &std::collections::HashSet<PathBuf>) {
+        self.unmanaged
+            .retain(|item| !removed_abs_paths.contains(&item.abs_path));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -161,6 +203,60 @@ struct HistoryDto {
     total_freed: u64,
     run_count: usize,
     entries: Vec<HistoryEntryDto>,
+}
+
+/// One row of the explore results. Unlike the web JSON (which skips
+/// `abs_path`), the GUI row carries the absolute path too: the Finder button
+/// opens it through the existing `reveal_in_finder` command.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExploreItemDto {
+    display_path: String,
+    abs_path: String,
+    size_bytes: u64,
+    managed_target: Option<String>,
+}
+
+/// The finished explore scan: both sections (the engine's size-desc order)
+/// plus the preset that produced them and when it ran (探索日時).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExploreResultsDto {
+    preset: String,
+    computed_at_secs: u64,
+    managed: Vec<ExploreItemDto>,
+    unmanaged: Vec<ExploreItemDto>,
+}
+
+/// One row of the dry-run preview (sizes only, nothing deleted).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExploreCleanPreviewItemDto {
+    display_path: String,
+    size_bytes: u64,
+}
+
+/// The dry-run branch of the explore clean: the 2-stage confirm's first
+/// stage. Nothing is deleted on this path (the shared seam's preview).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExploreCleanPreviewDto {
+    dry_run: bool,
+    total_bytes: u64,
+    items: Vec<ExploreCleanPreviewItemDto>,
+}
+
+/// The execution branch of the explore clean. `skipped_details` is the
+/// shared path's `SkippedDetail` (path / category / reason) as-is.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExploreCleanResultDto {
+    dry_run: bool,
+    freed_bytes: u64,
+    uses_trash: bool,
+    skipped_count: usize,
+    skipped_details: Vec<SkippedDetail>,
+    cleaned_paths: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -548,6 +644,248 @@ fn to_history_dto(home: &Path) -> HistoryDto {
 }
 
 // ---------------------------------------------------------------------------
+// Testable core: explore view (preset scan + individual deletion, the shared
+// web seam — the GUI owns NO scan or deletion logic of its own)
+// ---------------------------------------------------------------------------
+
+/// Unix seconds for the 探索日時 readout (web's `current_unix_secs`).
+fn current_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// The preset gate for `explore_scan`: a known preset maps to the SAME root
+/// list web `preset_roots` returns, an unknown one is refused — a GUI preset
+/// id can never widen the scan scope.
+fn explore_roots_for_preset(home: &Path, preset: &str) -> Result<Vec<PathBuf>, String> {
+    sasurahime::explorer::preset_roots(home, preset)
+        .ok_or_else(|| "探索ルートの指定が不正です。".to_string())
+}
+
+fn to_explore_item_dto(item: &ExploreItemView) -> ExploreItemDto {
+    ExploreItemDto {
+        display_path: item.display_path.clone(),
+        abs_path: item.abs_path.display().to_string(),
+        size_bytes: item.size_bytes,
+        managed_target: item.managed_target.clone(),
+    }
+}
+
+fn to_explore_results_dto(
+    preset: &str,
+    computed_at_secs: u64,
+    managed: &[ExploreItemView],
+    unmanaged: &[ExploreItemView],
+) -> ExploreResultsDto {
+    ExploreResultsDto {
+        preset: preset.to_string(),
+        computed_at_secs,
+        managed: managed.iter().map(to_explore_item_dto).collect(),
+        unmanaged: unmanaged.iter().map(to_explore_item_dto).collect(),
+    }
+}
+
+/// The `explore_clean` request paths through the web handler's parse rules:
+/// 1..=200 entries, each a non-empty string ≤4096 chars, each resolved
+/// through the shared unsafe-path gate (`resolve_explore_candidate_path`),
+/// deduped by the resolved candidate.
+fn resolve_explore_clean_request(
+    home: &Path,
+    paths: &[String],
+) -> Result<Vec<(String, PathBuf)>, String> {
+    if paths.is_empty() || paths.len() > 200 {
+        return Err("削除するパスを 1 件以上 200 件以内で指定してください。".to_string());
+    }
+    let mut seen = std::collections::HashSet::with_capacity(paths.len());
+    let mut requested = Vec::with_capacity(paths.len());
+    for raw in paths {
+        if raw.is_empty() || raw.len() > 4096 {
+            return Err("削除できないパスが含まれています。".to_string());
+        }
+        let candidate = resolve_explore_candidate_path(raw, home)
+            .map_err(|_| format!("削除できないパスです: {raw}"))?;
+        if seen.insert(candidate.clone()) {
+            requested.push((raw.clone(), candidate));
+        }
+    }
+    Ok(requested)
+}
+
+/// The shared matcher's refusals in the GUI's Japanese (web maps them onto
+/// its 400 `unsafe_path` / 404 `not_found` responses).
+fn format_explore_match_error(err: ExploreCleanMatchError) -> String {
+    match err {
+        ExploreCleanMatchError::ManagedPathMustUseTarget => {
+            "管理対象のディレクトリはスキャンタブから削除してください。".to_string()
+        }
+        ExploreCleanMatchError::NotInLatestResults => {
+            "最新の探索結果に含まれないパスです。探索し直してから削除してください。".to_string()
+        }
+    }
+}
+
+/// What the explore clean produced, before DTO mapping: the preview or the
+/// execution branch of the shared path (which one is known from the
+/// command's own `dry_run` argument — the shared sync fn never crosses it).
+#[derive(Debug)]
+struct ExploreCleanOutcome {
+    total_bytes: u64,
+    preview_items: Vec<(String, u64)>,
+    freed_bytes: u64,
+    uses_trash: bool,
+    skipped_count: usize,
+    skipped_details: Vec<SkippedDetail>,
+    cleaned_paths: Vec<String>,
+}
+
+/// The GUI's explore clean — the SAME path web `handle_explore_clean` runs,
+/// composed from the shared seam helpers: resolve (unsafe-path gate) → match
+/// against the latest results (managed refusal / not-found) → safety
+/// re-check → dry-run preview | deletion via `explore_clean_execute` (the
+/// ledger + the history recording owner). No deletion logic lives here; the
+/// post-deletion removal applies to the SAME state web's handler mutates.
+/// `reporter` is the caller's progress sink (command: Tauri emitter, tests:
+/// the library's silent reporter).
+fn explore_clean_sync(
+    home: &Path,
+    trash_mode: sasurahime::trash::TrashMode,
+    explore: &std::sync::Mutex<ExploreState>,
+    paths: &[String],
+    dry_run: bool,
+    reporter: &dyn sasurahime::progress::ProgressReporter,
+) -> Result<ExploreCleanOutcome, String> {
+    let requested = resolve_explore_clean_request(home, paths)?;
+    let matched = {
+        let mut ex = explore
+            .lock()
+            .map_err(|_| "探索の状態を取得できませんでした。".to_string())?;
+        if ex.active || ex.clean_active {
+            return Err(EXPLORE_BUSY_MESSAGE.to_string());
+        }
+        let items = match match_explore_clean_items(&ex.managed, &ex.unmanaged, &requested) {
+            Ok(items) => items,
+            Err(e) => return Err(format_explore_match_error(e)),
+        };
+        if !dry_run {
+            ex.clean_active = true;
+        }
+        items
+    };
+    // The clean_active flag resets on every exit path (web's CleanActiveGuard).
+    struct CleanActiveGuard<'a>(&'a std::sync::Mutex<ExploreState>, bool);
+    impl Drop for CleanActiveGuard<'_> {
+        fn drop(&mut self) {
+            if self.1 {
+                if let Ok(mut ex) = self.0.lock() {
+                    ex.clean_active = false;
+                }
+            }
+        }
+    }
+    let _guard = CleanActiveGuard(explore, !dry_run);
+
+    // The safety re-check both web branches run BEFORE previewing/deleting.
+    if explore_clean_safety_check(home, &matched).is_err() {
+        return Err("安全でないパスが含まれるため削除を中止しました。".to_string());
+    }
+
+    if dry_run {
+        // Preview: sizes only, nothing is deleted (dry_run transparency).
+        let (total_bytes, items) = explore_clean_preview(&matched);
+        return Ok(ExploreCleanOutcome {
+            total_bytes,
+            preview_items: items
+                .into_iter()
+                .map(|i| (i.display_path, i.size_bytes))
+                .collect(),
+            freed_bytes: 0,
+            uses_trash: false,
+            skipped_count: 0,
+            skipped_details: Vec::new(),
+            cleaned_paths: Vec::new(),
+        });
+    }
+
+    // Sizing stays outside the reporter scope (web convention): the walk
+    // emits nothing, so the digest sequence only covers the deletions.
+    let delete_items = explore_clean_delete_items(&matched);
+    let executed = explore_clean_execute(home, &matched, &delete_items, trash_mode, reporter);
+    if let Ok(mut ex) = explore.lock() {
+        ex.remove_unmanaged_paths(&executed.removed_abs_paths);
+    }
+    Ok(ExploreCleanOutcome {
+        total_bytes: 0,
+        preview_items: Vec::new(),
+        freed_bytes: executed.freed_bytes,
+        uses_trash: executed.uses_trash,
+        skipped_count: executed.skipped.len(),
+        skipped_details: executed.skipped_details,
+        cleaned_paths: executed.cleaned_display_paths,
+    })
+}
+
+/// The explore digest (throttled by the shared `DigestCollector`) as a
+/// progress event: its `summary` is the Japanese line web renders
+/// (「探索中: …」 while scanning, 「… を掃除中 …」 while deleting).
+fn progress_digest_payload(stage: &'static str, digest: &ProgressDigest) -> ProgressPayload {
+    ProgressPayload {
+        stage,
+        message: digest.summary.clone(),
+        current: digest.completed,
+        total: digest.total,
+        size_bytes: digest.bytes_so_far,
+    }
+}
+
+/// The deletion-phase progress sink of the GUI explore clean: `delete_ledger`'s
+/// init/tick calls go through the shared `DigestCollector` (phase "clean",
+/// target "explore" — web's own explore-clean collector), so the IPC events
+/// carry the same throttled Japanese lines web's SSE stream does. Best-effort
+/// emits (a closed window must not abort a running clean).
+struct ExploreCleanGuiReporter {
+    app: AppHandle,
+    collector: std::sync::Mutex<DigestCollector>,
+    start: std::time::Instant,
+}
+
+impl sasurahime::progress::ProgressReporter for ExploreCleanGuiReporter {
+    fn show_spinner(&self) -> bool {
+        false
+    }
+
+    fn progress_init(&self, label: &str, total: usize) {
+        let digest = self
+            .collector
+            .lock()
+            .ok()
+            .map(|mut c| c.record_init(label, total, self.start.elapsed()));
+        if let Some(d) = digest {
+            let _ = self
+                .app
+                .emit(PROGRESS_EVENT, progress_digest_payload(STAGE_EXPLORE, &d));
+        }
+    }
+
+    fn progress_tick(&self, path: &Path, current: usize, size_bytes: u64) {
+        let name = sasurahime::web::jobs::safe_display_name(path);
+        let maybe = self
+            .collector
+            .lock()
+            .ok()
+            .and_then(|mut c| c.record_tick(&name, current, size_bytes, self.start.elapsed()));
+        if let Some(d) = maybe {
+            let _ = self
+                .app
+                .emit(PROGRESS_EVENT, progress_digest_payload(STAGE_EXPLORE, &d));
+        }
+    }
+
+    fn progress_finish(&self) {}
+}
+
+// ---------------------------------------------------------------------------
 // ProgressReporter impl: Tauri event emit version
 // ---------------------------------------------------------------------------
 
@@ -814,6 +1152,170 @@ async fn get_history(state: State<'_, GuiState>) -> Result<HistoryDto, String> {
         .map_err(|e| format!("履歴の取得に失敗しました: {e}"))
 }
 
+/// The explore scan: preset → roots through the web gate (`preset_roots` —
+/// unknown presets are refused, never widened), then the SAME engine web's
+/// `run_explore_scan` runs, with the per-entry ticks throttled through the
+/// shared `DigestCollector` and emitted as `sasurahime://progress` events
+/// (stage "explore"). Read-only: scanning never deletes anything.
+#[tauri::command]
+async fn explore_scan(
+    app: AppHandle,
+    state: State<'_, GuiState>,
+    preset: String,
+) -> Result<ExploreResultsDto, String> {
+    let home = state.home.clone();
+    let explore = state.explore.clone();
+    {
+        let mut ex = explore
+            .lock()
+            .map_err(|_| "探索の状態を取得できませんでした。".to_string())?;
+        if ex.active || ex.clean_active {
+            return Err(EXPLORE_BUSY_MESSAGE.to_string());
+        }
+        // The preset gate BEFORE flipping active: an unknown preset never
+        // wedges the view into "running".
+        explore_roots_for_preset(&home, &preset)?;
+        ex.active = true;
+        ex.preset = preset.clone();
+        ex.computed_at_secs = None;
+    }
+    let preset_label = preset.clone();
+    let joined = tauri::async_runtime::spawn_blocking(move || {
+        let start = std::time::Instant::now();
+        let roots = explore_roots_for_preset(&home, &preset_label)?;
+        let opts = sasurahime::explorer::ExploreOptions {
+            roots,
+            top: None,
+            dry_run: false,
+        };
+        let mut collector = DigestCollector::new("explore", &preset_label);
+        let init = collector.record_init(&preset_label, 0, std::time::Duration::ZERO);
+        let _ = app.emit(
+            PROGRESS_EVENT,
+            progress_digest_payload(STAGE_EXPLORE, &init),
+        );
+        let (managed_raw, unmanaged_raw) = sasurahime::explorer::explore_results_with_progress(
+            &home,
+            &opts,
+            |path, _size, completed, total, total_bytes| {
+                let name = sasurahime::web::jobs::safe_display_name(path);
+                let maybe = collector.record_snapshot_tick(
+                    &name,
+                    completed,
+                    total,
+                    total_bytes,
+                    start.elapsed(),
+                );
+                if let Some(digest) = maybe {
+                    let _ = app.emit(
+                        PROGRESS_EVENT,
+                        progress_digest_payload(STAGE_EXPLORE, &digest),
+                    );
+                }
+            },
+        );
+        Ok((
+            to_explore_item_views(managed_raw, &home),
+            to_explore_item_views(unmanaged_raw, &home),
+        ))
+    })
+    .await
+    .map_err(|e| format!("探索が失敗しました: {e}"))?;
+
+    let (managed, unmanaged) = match joined {
+        Ok(pair) => pair,
+        Err(e) => {
+            // A failed (panicked) run must never leave the view "active".
+            if let Ok(mut ex) = explore.lock() {
+                ex.active = false;
+            }
+            return Err(e);
+        }
+    };
+    let computed_at_secs = current_unix_secs();
+    if let Ok(mut ex) = explore.lock() {
+        ex.managed = managed.clone();
+        ex.unmanaged = unmanaged.clone();
+        ex.computed_at_secs = Some(computed_at_secs);
+        ex.active = false;
+    }
+    Ok(to_explore_results_dto(
+        &preset,
+        computed_at_secs,
+        &managed,
+        &unmanaged,
+    ))
+}
+
+/// The shared dry-run/execute command body: owned state out of `State`, the
+/// shared seam on `spawn_blocking`, and trash mode resolved from the freshly
+/// re-read config (web `fresh_config` convention) so a settings change takes
+/// effect on the next deletion without a restart.
+async fn run_explore_clean_command(
+    app: AppHandle,
+    state: &State<'_, GuiState>,
+    paths: Vec<String>,
+    dry_run: bool,
+) -> Result<ExploreCleanOutcome, String> {
+    let home = state.home.clone();
+    let config_path = state.config_path.clone();
+    let fallback = state.startup_config.clone();
+    let explore = state.explore.clone();
+    let reporter = ExploreCleanGuiReporter {
+        app,
+        collector: std::sync::Mutex::new(DigestCollector::new("clean", "explore")),
+        start: std::time::Instant::now(),
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let config = load_config_for_run(&config_path, &fallback);
+        let trash_mode = resolve_trash_mode(&config);
+        explore_clean_sync(&home, trash_mode, &explore, &paths, dry_run, &reporter)
+    })
+    .await
+    .map_err(|e| format!("探索の削除が失敗しました: {e}"))?
+}
+
+/// The 2-stage confirm's first stage: sizes only, nothing deleted.
+#[tauri::command]
+async fn explore_dry_run(
+    app: AppHandle,
+    state: State<'_, GuiState>,
+    paths: Vec<String>,
+) -> Result<ExploreCleanPreviewDto, String> {
+    let outcome = run_explore_clean_command(app, &state, paths, true).await?;
+    Ok(ExploreCleanPreviewDto {
+        dry_run: true,
+        total_bytes: outcome.total_bytes,
+        items: outcome
+            .preview_items
+            .into_iter()
+            .map(|(display_path, size_bytes)| ExploreCleanPreviewItemDto {
+                display_path,
+                size_bytes,
+            })
+            .collect(),
+    })
+}
+
+/// The real deletion of explore results. The frontend's confirmed preview
+/// gate is the ONLY caller; trash mode follows the freshly re-read config.
+#[tauri::command]
+async fn explore_clean(
+    app: AppHandle,
+    state: State<'_, GuiState>,
+    paths: Vec<String>,
+) -> Result<ExploreCleanResultDto, String> {
+    let outcome = run_explore_clean_command(app, &state, paths, false).await?;
+    Ok(ExploreCleanResultDto {
+        dry_run: false,
+        freed_bytes: outcome.freed_bytes,
+        uses_trash: outcome.uses_trash,
+        skipped_count: outcome.skipped_count,
+        skipped_details: outcome.skipped_details,
+        cleaned_paths: outcome.cleaned_paths,
+    })
+}
+
 /// Reveals a path in the OS file manager (Finder on macOS). The Windows
 /// branch is prepared in the skill's default shape; Linux is an explicit
 /// error, not a silent no-op.
@@ -905,6 +1407,7 @@ fn main() {
             home,
             config_path,
             startup_config,
+            explore: std::sync::Arc::new(std::sync::Mutex::new(ExploreState::default())),
         })
         .invoke_handler(tauri::generate_handler![
             get_app_version,
@@ -915,6 +1418,9 @@ fn main() {
             get_config,
             set_config,
             get_history,
+            explore_scan,
+            explore_dry_run,
+            explore_clean,
             reveal_in_finder
         ])
         .run(tauri::generate_context!())
@@ -1680,5 +2186,279 @@ mod tests {
             dto.entries[0].timestamp, "2026-05-01T17:29:00+09:00",
             "newest first"
         );
+    }
+
+    // --- explore view: preset gate, DTO mapping, the shared deletion path ---
+
+    /// HOME swapped onto a path for the duration of a test (restored on
+    /// drop). The shared seam's safety checks (`is_safe_delete_target`,
+    /// `symlink_scope`) resolve env HOME fail-closed, so the explore tests
+    /// point it at their tempdir sandbox — the web suite's EnvGuard
+    /// convention. The other GUI tests pass explicit paths and never read
+    /// env HOME, so the swap window stays local to these tests.
+    struct HomeGuard {
+        previous: Option<String>,
+    }
+
+    impl HomeGuard {
+        fn set(home: &Path) -> Self {
+            let previous = std::env::var("HOME").ok();
+            std::env::set_var("HOME", home);
+            Self { previous }
+        }
+    }
+
+    impl Drop for HomeGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => std::env::set_var("HOME", value),
+                None => std::env::remove_var("HOME"),
+            }
+        }
+    }
+
+    #[test]
+    fn explore_roots_resolves_known_presets_and_refuses_unknown() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        assert_eq!(
+            explore_roots_for_preset(home, "caches").unwrap(),
+            vec![home.join("Library/Caches"), home.join(".cache")]
+        );
+        assert_eq!(
+            explore_roots_for_preset(home, "home").unwrap(),
+            vec![home.to_path_buf()]
+        );
+        assert_eq!(
+            explore_roots_for_preset(home, "default").unwrap(),
+            sasurahime::explorer::default_roots(home)
+        );
+        // An unknown preset id is refused: the GUI can never widen the scan
+        // scope beyond the web preset list.
+        assert!(explore_roots_for_preset(home, "free-path").is_err());
+    }
+
+    #[test]
+    fn explore_results_dto_maps_the_camel_case_shape_and_both_sections() {
+        let managed = vec![ExploreItemView {
+            display_path: "~/.cache/uv".to_string(),
+            abs_path: PathBuf::from("/Users/u/.cache/uv"),
+            size_bytes: 10,
+            managed_target: Some("uv".to_string()),
+        }];
+        let unmanaged = vec![ExploreItemView {
+            display_path: "~/.cache/mystery".to_string(),
+            abs_path: PathBuf::from("/Users/u/.cache/mystery"),
+            size_bytes: 20,
+            managed_target: None,
+        }];
+        let dto = to_explore_results_dto("default", 1_700_000_000, &managed, &unmanaged);
+        let value = serde_json::to_value(&dto).unwrap();
+        assert_eq!(value["preset"], "default");
+        assert_eq!(value["computedAtSecs"], 1_700_000_000);
+        assert_eq!(value["managed"][0]["displayPath"], "~/.cache/uv");
+        assert_eq!(value["managed"][0]["absPath"], "/Users/u/.cache/uv");
+        assert_eq!(value["managed"][0]["sizeBytes"], 10);
+        assert_eq!(value["managed"][0]["managedTarget"], "uv");
+        assert_eq!(value["unmanaged"][0]["displayPath"], "~/.cache/mystery");
+        assert_eq!(
+            value["unmanaged"][0]["managedTarget"],
+            serde_json::Value::Null
+        );
+    }
+
+    #[test]
+    fn explore_clean_request_resolves_dedupes_and_refuses_bad_paths() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let doomed = home.join(".cache/doomed");
+        fs::create_dir_all(&doomed).unwrap();
+        let _guard = HomeGuard::set(&home);
+        // Duplicate display paths dedupe onto one requested item.
+        let requested = resolve_explore_clean_request(
+            &home,
+            &["~/.cache/doomed".to_string(), "~/.cache/doomed".to_string()],
+        )
+        .unwrap();
+        assert_eq!(requested.len(), 1);
+        assert_eq!(requested[0].1, doomed);
+        // The refusals the web handler returns 400 for.
+        assert!(resolve_explore_clean_request(&home, &[]).is_err(), "empty");
+        assert!(
+            resolve_explore_clean_request(&home, &["".to_string()]).is_err(),
+            "empty string"
+        );
+        assert!(
+            resolve_explore_clean_request(&home, &["..".to_string()]).is_err(),
+            "traversal"
+        );
+        assert!(
+            resolve_explore_clean_request(&home, &["~".to_string()]).is_err(),
+            "home itself"
+        );
+        assert!(
+            resolve_explore_clean_request(&home, &["/".to_string()]).is_err(),
+            "filesystem root"
+        );
+        assert!(
+            resolve_explore_clean_request(
+                &home,
+                &["/etc/hosts".to_string(), "~/.cache/doomed".to_string()]
+            )
+            .is_err(),
+            "a path outside home refuses the whole request"
+        );
+    }
+
+    #[test]
+    fn explore_clean_match_refusals_map_to_the_gui_messages() {
+        // Managed result → the scan-tab guidance; unscanned path → rescan
+        // guidance. Both decisions come from the SHARED matcher (pinned in
+        // the library); this pins the GUI's message mapping on top.
+        let managed = vec![ExploreItemView {
+            display_path: "~/.cache/uv".to_string(),
+            abs_path: PathBuf::from("/Users/u/.cache/uv"),
+            size_bytes: 10,
+            managed_target: Some("uv".to_string()),
+        }];
+        let unmanaged = vec![ExploreItemView {
+            display_path: "~/.cache/mystery".to_string(),
+            abs_path: PathBuf::from("/Users/u/.cache/mystery"),
+            size_bytes: 20,
+            managed_target: None,
+        }];
+        let explore = std::sync::Mutex::new(ExploreState {
+            managed,
+            unmanaged,
+            ..Default::default()
+        });
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let _guard = HomeGuard::set(&home);
+
+        let err = explore_clean_sync(
+            &home,
+            sasurahime::trash::TrashMode::Trash,
+            &explore,
+            &["~/.cache/uv".to_string()],
+            false,
+            &sasurahime::progress::DeepSuppressReporter,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "管理対象のディレクトリはスキャンタブから削除してください。"
+        );
+
+        let err = explore_clean_sync(
+            &home,
+            sasurahime::trash::TrashMode::Trash,
+            &explore,
+            &["~/.cache/never-scanned".to_string()],
+            true,
+            &sasurahime::progress::DeepSuppressReporter,
+        )
+        .unwrap_err();
+        assert!(err.starts_with("最新の探索結果に含まれないパスです"));
+    }
+
+    #[test]
+    fn explore_clean_dry_run_previews_sizes_and_touches_nothing() {
+        // Dry-run transparency: the preview reports the item's size, the
+        // file survives, uses_trash stays false, and the stored results are
+        // untouched (the item stays listed after the preview).
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let doomed = home.join(".cache/doomed");
+        fs::create_dir_all(&doomed).unwrap();
+        fs::write(doomed.join("blob.bin"), vec![b'x'; 512]).unwrap();
+        let _guard = HomeGuard::set(&home);
+        let explore = std::sync::Mutex::new(ExploreState {
+            unmanaged: vec![ExploreItemView {
+                display_path: "~/.cache/doomed".to_string(),
+                abs_path: doomed.clone(),
+                size_bytes: 512,
+                managed_target: None,
+            }],
+            ..Default::default()
+        });
+        let outcome = explore_clean_sync(
+            &home,
+            sasurahime::trash::TrashMode::Trash,
+            &explore,
+            &["~/.cache/doomed".to_string()],
+            true,
+            &sasurahime::progress::DeepSuppressReporter,
+        )
+        .unwrap();
+        assert!(doomed.exists(), "a dry run never deletes");
+        assert_eq!(outcome.freed_bytes, 0);
+        assert!(!outcome.uses_trash);
+        assert!(outcome.skipped_details.is_empty());
+        assert_eq!(outcome.cleaned_paths, Vec::<String>::new());
+        assert_eq!(outcome.preview_items.len(), 1);
+        assert_eq!(outcome.preview_items[0].0, "~/.cache/doomed");
+        assert!(outcome.preview_items[0].1 > 0, "the size is measured");
+        assert_eq!(outcome.total_bytes, outcome.preview_items[0].1);
+        assert!(
+            explore.lock().unwrap().unmanaged.len() == 1,
+            "the preview keeps the results intact"
+        );
+    }
+
+    #[test]
+    fn explore_clean_runs_the_real_deletion_through_the_shared_seam() {
+        // The REAL deletion branch (Permanent mode — trash_mode = false, the
+        // web test convention): the shared `explore_clean_execute` runs, the
+        // item is gone, the outcome reports the freed bytes and no trash,
+        // the skipped details are empty, and the state bookkeeping drops the
+        // deleted item from the stored latest results.
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(dir.path().join("config.toml"), "trash_mode = false\n").unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let doomed = home.join(".cache/doomed");
+        fs::create_dir_all(&doomed).unwrap();
+        fs::write(doomed.join("blob.bin"), vec![b'h'; 4096]).unwrap();
+        let explore = std::sync::Mutex::new(ExploreState {
+            unmanaged: vec![ExploreItemView {
+                display_path: "~/.cache/doomed".to_string(),
+                abs_path: doomed.clone(),
+                size_bytes: 4096,
+                managed_target: None,
+            }],
+            ..Default::default()
+        });
+        // The history owner resolves HOME itself; point it at the tempdir so
+        // the recording stays inside the test sandbox.
+        let _guard = HomeGuard::set(&home);
+        let outcome = explore_clean_sync(
+            &home,
+            sasurahime::trash::TrashMode::Permanent,
+            &explore,
+            &["~/.cache/doomed".to_string()],
+            false,
+            &sasurahime::progress::DeepSuppressReporter,
+        )
+        .unwrap();
+        assert!(!doomed.exists(), "the real clean deletes the item");
+        assert!(outcome.freed_bytes >= 4096);
+        assert!(!outcome.uses_trash, "Permanent mode never claims Trash");
+        assert_eq!(outcome.skipped_count, 0);
+        assert_eq!(outcome.cleaned_paths, vec!["~/.cache/doomed".to_string()]);
+        assert!(outcome.preview_items.is_empty());
+        // The bookkeeping: the deleted item left the stored results, and a
+        // repeat request is now the not-found refusal (web parity: a deleted
+        // path is never silently re-deletable).
+        assert!(explore.lock().unwrap().unmanaged.is_empty());
+        let err = explore_clean_sync(
+            &home,
+            sasurahime::trash::TrashMode::Permanent,
+            &explore,
+            &["~/.cache/doomed".to_string()],
+            false,
+            &sasurahime::progress::DeepSuppressReporter,
+        )
+        .unwrap_err();
+        assert!(err.starts_with("最新の探索結果に含まれないパスです"));
     }
 }
