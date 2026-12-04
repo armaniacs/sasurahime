@@ -132,12 +132,34 @@ function renderScan(doc) {
   total.textContent = formatBytes(doc.total_reclaimable_bytes || 0);
 }
 
+// Target metadata joined by name (list_targets): the scan document carries
+// no description field, so the scan view and the detail header take the
+// description from this once-at-boot fetch — the same descriptions the web
+// scan view shows. Missing entries (a target list_targets does not know)
+// simply render without a description.
+const targetMeta = new Map();
+
+function descriptionFor(name) {
+  return targetMeta.get(name)?.description || "";
+}
+
+async function loadTargetMeta() {
+  try {
+    const infos = await invoke("list_targets");
+    for (const info of infos || []) {
+      targetMeta.set(info.name, info);
+    }
+  } catch {
+    // Non-fatal: descriptions stay empty, like the version badge.
+  }
+}
+
 function buildScanRow(target) {
   const tr = document.createElement("tr");
 
   const nameCell = el("td", "", "cell-name");
   nameCell.appendChild(el("div", target.name, "cell-name"));
-  nameCell.appendChild(el("div", target.description || "", "cell-desc"));
+  nameCell.appendChild(el("div", descriptionFor(target.name), "cell-desc"));
   tr.appendChild(nameCell);
 
   const sizeCell = el("td", "", "num");
@@ -180,12 +202,15 @@ const detailState = {
 };
 
 function openTargetDetail(name) {
-  const row = scanState.rows.find((t) => t.name === name);
-  detailState.target = row ? { name, description: row.description } : { name, description: "" };
+  // Invalidate in-flight preview/clean renders of the PREVIOUS target: a
+  // late preview for A must never pass the stale guard and enable a run
+  // of B on A's result (the close handler uses the same idiom).
+  detailState.seq += 1;
+  detailState.target = { name };
   detailState.previewed = false;
 
   document.getElementById("detail-name").textContent = name;
-  document.getElementById("detail-desc").textContent = detailState.target.description || "";
+  document.getElementById("detail-desc").textContent = descriptionFor(name);
   setHidden(document.getElementById("target-detail"), false);
   setHidden(document.getElementById("preview-result"), true);
   setHidden(document.getElementById("clean-result"), true);
@@ -221,6 +246,7 @@ async function runPreview() {
     }
     detailState.previewed = true;
     renderResult("preview-result", "preview-summary", "preview-skips", dto, true);
+    renderPendingConfirmations(dto);
     cleanButton.disabled = false;
     document.getElementById("detail-hint").textContent =
       "試算を確認しました。「実行する」で削除を実行します (ごみ箱モードの設定に従います)。";
@@ -277,6 +303,24 @@ async function runClean() {
       setHidden(progress, true);
     }
   }
+}
+
+// Web parity: the preview surfaces the confirmation requirements a real
+// clean must have approved. The backend refuses the clean without them
+// (「確認が必要です: …」, the same decision web's confirm endpoint makes);
+// item-level approval UI is a later PBI, so until then this list explains
+// WHY a run is refused instead of offering checkboxes.
+function renderPendingConfirmations(dto) {
+  const box = document.getElementById("preview-confirms");
+  const list = document.getElementById("preview-confirm-list");
+  while (list.firstChild) {
+    list.removeChild(list.firstChild);
+  }
+  const pending = Array.isArray(dto.confirmations) ? dto.confirmations : [];
+  for (const req of pending) {
+    list.appendChild(el("li", `${req.title} — ${req.message}`));
+  }
+  setHidden(box, pending.length === 0);
 }
 
 function renderResult(boxId, summaryId, listId, dto, isPreview) {
@@ -337,6 +381,10 @@ async function boot() {
   } catch {
     // Non-fatal: the badge stays empty.
   }
+
+  // Descriptions for the scan view and the detail header (the scan
+  // document has none). Non-fatal on failure.
+  await loadTargetMeta();
 
   await listen(PROGRESS_EVENT, (event) => {
     renderProgress(event.payload || {});

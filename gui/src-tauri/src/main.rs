@@ -10,7 +10,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use sasurahime::cleaner::{CancelClassified, CleanResult};
+use sasurahime::cleaner::{CancelClassified, CleanResult, ConfirmationRequirement};
 use sasurahime::config::Config;
 use sasurahime::progress::ProgressReporter;
 use sasurahime::registry::{all_cleaners, clean_by_name_with_thin, ALL_TARGETS};
@@ -64,8 +64,23 @@ struct SkippedDto {
     reason: String,
 }
 
+/// One pending confirmation requirement of a preview. Web parity: the web
+/// preview job stores its `confirmations_required` and the frontend renders
+/// them before the user can confirm a run; the GUI preview DTO carries the
+/// same list so the user sees WHY a clean is refused.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConfirmationDto {
+    id: String,
+    target: String,
+    title: String,
+    message: String,
+}
+
 /// The seam's `CleanResult`, translated for the frontend. `dryRun` tells the
 /// preview/clean cases apart without a second field on the JS side.
+/// `confirmations` is the preview path's pending requirements (empty on the
+/// clean path — the command-side gate already refused unapproved runs).
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CleanResultDto {
@@ -74,6 +89,7 @@ struct CleanResultDto {
     uses_trash: bool,
     dry_run: bool,
     skipped: Vec<SkippedDto>,
+    confirmations: Vec<ConfirmationDto>,
 }
 
 /// The `sasurahime://progress` event payload. `stage` discriminates
@@ -157,16 +173,68 @@ fn collect_target_infos(home: &Path, config: &Config) -> Vec<TargetInfo> {
         .collect()
 }
 
+/// The confirmation-gate refusal (web parity with `confirm_with_warnings`
+/// → 400 `confirmation_required`): a real clean whose required
+/// confirmations are not approved is refused BEFORE the seam runs, with the
+/// same wording the web frontend receives. A dedicated type so
+/// [`format_gui_error`] passes the wording through verbatim instead of
+/// prefixing 「エラー: 」.
+#[derive(Debug)]
+struct ConfirmationGateRefusal {
+    missing_titles: Vec<String>,
+}
+
+impl std::fmt::Display for ConfirmationGateRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "確認が必要です: {}", self.missing_titles.join("、"))
+    }
+}
+
+impl std::error::Error for ConfirmationGateRefusal {}
+
+/// The one gate decision, mirroring web's `confirm_with_warnings`
+/// (src/web/jobs.rs): a requirement counts as missing when its id is not in
+/// the approved list, and the refusal names the missing titles.
+fn unapproved_titles(requirements: &[ConfirmationRequirement], approved: &[String]) -> Vec<String> {
+    requirements
+        .iter()
+        .filter(|req| !approved.iter().any(|a| a == &req.id))
+        .map(|req| req.title.clone())
+        .collect()
+}
+
+/// The required confirmations for one target run, resolved by the SAME
+/// helper the web flow uses (`web::api::confirmation_requirements` over the
+/// standard `all_cleaners` construction). The gate is a seam-parity
+/// contract, so the resolution is owned once in the library — never copied
+/// here.
+fn required_confirmations(
+    home: &Path,
+    config: &Config,
+    name: &str,
+    sub: Option<&str>,
+    selected_items: Option<&[String]>,
+    apfs_thin: Option<(u64, u32)>,
+) -> Vec<ConfirmationRequirement> {
+    let cleaners = all_cleaners(home, config);
+    sasurahime::web::api::confirmation_requirements(&cleaners, name, sub, selected_items, apfs_thin)
+}
+
 /// Runs one target through the shared registry seam. This is the whole clean
-/// path of the GUI: config re-read per call, options mapped, everything else
-/// (spinner-free progress, `CleanCancelled`, the history guard) is the
-/// seam's own behavior. `dry_run = true` is the preview path — the seam
-/// honours it and no deletion can happen.
+/// path of the GUI: config already re-read per call by the command body,
+/// options mapped, everything else (spinner-free progress, `CleanCancelled`,
+/// the history guard) is the seam's own behavior. `dry_run = true` is the
+/// preview path — the seam honours it and no deletion can happen.
+///
+/// The confirmation gate (web parity): a real clean (`dry_run = false`)
+/// whose required confirmations are not approved is refused HERE, before
+/// the seam runs — the same decision web's `confirm_with_warnings` makes
+/// (400 `confirmation_required`). The preview path is never gated: the
+/// preview is how the user LEARNS the requirements, also web parity.
 #[allow(clippy::too_many_arguments)]
 fn execute_clean(
     home: &Path,
-    config_path: &Path,
-    fallback_config: &Config,
+    config: &Config,
     name: &str,
     sub: Option<&str>,
     selected_items: Option<Vec<String>>,
@@ -175,11 +243,24 @@ fn execute_clean(
     approved_confirmations: Vec<String>,
     reporter: &dyn ProgressReporter,
 ) -> anyhow::Result<CleanResult> {
-    let config = load_config_for_run(config_path, fallback_config);
-    let opts = build_clean_options(&config, selected_items, approved_confirmations);
-    clean_by_name_with_thin(
-        home, &config, name, sub, apfs_thin, dry_run, reporter, &opts,
-    )
+    if !dry_run {
+        let requirements = required_confirmations(
+            home,
+            config,
+            name,
+            sub,
+            selected_items.as_deref(),
+            apfs_thin,
+        );
+        let missing = unapproved_titles(&requirements, &approved_confirmations);
+        if !missing.is_empty() {
+            return Err(anyhow::Error::new(ConfirmationGateRefusal {
+                missing_titles: missing,
+            }));
+        }
+    }
+    let opts = build_clean_options(config, selected_items, approved_confirmations);
+    clean_by_name_with_thin(home, config, name, sub, apfs_thin, dry_run, reporter, &opts)
 }
 
 /// Translates a seam error into the user-facing message. Cancellation is a
@@ -188,6 +269,11 @@ fn execute_clean(
 fn format_gui_error(err: &anyhow::Error) -> String {
     if err.is_user_cancelled() {
         return "取り消されました。".to_string();
+    }
+    if err.downcast_ref::<ConfirmationGateRefusal>().is_some() {
+        // The gate refusal IS the user-facing wording: the exact message
+        // web's 400 `confirmation_required` carries (「確認が必要です: …」).
+        return format!("{err:#}");
     }
     let msg = format!("{err:#}");
     if msg.contains("unknown clean target") {
@@ -203,8 +289,24 @@ fn format_gui_error(err: &anyhow::Error) -> String {
     format!("エラー: {msg}")
 }
 
-/// Maps a seam `CleanResult` onto the IPC DTO.
-fn to_dto(result: &CleanResult, dry_run: bool) -> CleanResultDto {
+/// Maps a seam `ConfirmationRequirement` onto the IPC DTO.
+fn to_confirmation_dto(req: &ConfirmationRequirement) -> ConfirmationDto {
+    ConfirmationDto {
+        id: req.id.clone(),
+        target: req.target.clone(),
+        title: req.title.clone(),
+        message: req.message.clone(),
+    }
+}
+
+/// Maps a seam `CleanResult` onto the IPC DTO. `confirmations` is the
+/// preview path's pending requirements (web parity: what the web preview
+/// job surfaces); the clean path passes an empty list.
+fn to_dto(
+    result: &CleanResult,
+    dry_run: bool,
+    confirmations: Vec<ConfirmationDto>,
+) -> CleanResultDto {
     CleanResultDto {
         name: result.name.to_string(),
         bytes_freed: result.bytes_freed,
@@ -218,6 +320,7 @@ fn to_dto(result: &CleanResult, dry_run: bool) -> CleanResultDto {
                 reason: s.reason.to_string(),
             })
             .collect(),
+        confirmations,
     }
 }
 
@@ -426,6 +529,9 @@ async fn clean_target(
 
 /// The shared preview/clean command body: owned state out of `State`, the
 /// run on `spawn_blocking`, the result mapped to a DTO or a localized error.
+/// The config file is re-read per call (the web flow convention) and fed to
+/// both the confirmation gate inside `execute_clean` and the preview DTO's
+/// pending-requirements lookup.
 #[allow(clippy::too_many_arguments)]
 async fn run_clean_command(
     app: AppHandle,
@@ -443,23 +549,44 @@ async fn run_clean_command(
     let stage = if dry_run { STAGE_PREVIEW } else { STAGE_CLEAN };
     let reporter = TauriProgressReporter::new(app, stage);
     let outcome = tauri::async_runtime::spawn_blocking(move || {
-        execute_clean(
+        let config = load_config_for_run(&config_path, &fallback);
+        let thin = apfs_thin_to_core(apfs_thin);
+        let result = execute_clean(
             &home,
-            &config_path,
-            &fallback,
+            &config,
             &name,
             sub.as_deref(),
-            selected_items,
-            apfs_thin_to_core(apfs_thin),
+            selected_items.clone(),
+            thin,
             dry_run,
             approved_confirmations,
             &reporter,
-        )
+        )?;
+        // Web parity: the PREVIEW response surfaces the pending
+        // confirmation requirements (web stores them on the preview job
+        // state); a real clean already passed the command-side gate in
+        // `execute_clean`, so its DTO carries no pending list.
+        let confirmations = if dry_run {
+            required_confirmations(
+                &home,
+                &config,
+                &name,
+                sub.as_deref(),
+                selected_items.as_deref(),
+                thin,
+            )
+            .iter()
+            .map(to_confirmation_dto)
+            .collect()
+        } else {
+            Vec::new()
+        };
+        Ok((result, confirmations))
     })
     .await
     .map_err(|e| format_gui_error(&anyhow::anyhow!(e)))?;
     outcome
-        .map(|result| to_dto(&result, dry_run))
+        .map(|(result, confirmations)| to_dto(&result, dry_run, confirmations))
         .map_err(|e| format_gui_error(&e))
 }
 
@@ -491,8 +618,61 @@ fn reveal_in_finder(path: &str) -> Result<(), String> {
     }
 }
 
+/// Directories appended to a minimal PATH when missing (`$HOME` entries are
+/// expanded against the real home). A Finder/launchd .app launch starts with
+/// `/usr/bin:/bin:/usr/sbin:/sbin` only, so the external-tool lookups behind
+/// `SystemCommandRunner::exists` (uv/brew/colima/go/...) would report 未導入
+/// and refuse cleans for tools that ARE installed — a silent CLI/web parity
+/// break for desktop launches that a shell-launched smoke test never sees.
+const LAUNCHD_PATH_ADDITIONS: &[&str] = &[
+    "/opt/homebrew/bin",
+    "/opt/homebrew/sbin",
+    "/usr/local/bin",
+    "/usr/local/sbin",
+    "$HOME/.cargo/bin",
+    "$HOME/.local/bin",
+];
+
+/// Appends the missing standard dev-tool locations to `path` ($HOME entries
+/// expanded against `home`): existing entries keep their order and their
+/// duplicates, only absent additions are appended once, and an empty PATH
+/// becomes the additions alone. Pure so the rules are unit-testable.
+fn augment_path(path: &str, home: &Path, additions: &[&str]) -> String {
+    let home_str = home.to_string_lossy();
+    let mut entries: Vec<String> = if path.is_empty() {
+        Vec::new()
+    } else {
+        path.split(':').map(str::to_string).collect()
+    };
+    for addition in additions {
+        let dir = addition.replace("$HOME", home_str.as_ref());
+        if !entries.iter().any(|e| e == &dir) {
+            entries.push(dir);
+        }
+    }
+    entries.join(":")
+}
+
 fn main() {
     let home = sasurahime::config::resolved_home_dir().expect("cannot determine HOME directory");
+    // WHY (launchd's minimal PATH): a Finder/launchd .app launch gives this
+    // process `/usr/bin:/bin:/usr/sbin:/sbin` only, so tool lookups
+    // (`SystemCommandRunner::exists` → uv/brew/colima/go/...) report 未導入
+    // and cleans get refused even for installed tools. Appending the
+    // missing standard locations once at startup, before any command
+    // handling runs, restores parity with the terminal-launched CLI/web
+    // (same lookups, same results) — it adds no deletion path of its own.
+    // Existing entries are never removed or reordered (see `augment_path`).
+    // macOS only: the ':' separator is the macOS PATH convention (Windows
+    // support stays a prepared shape, and its separator would differ).
+    #[cfg(target_os = "macos")]
+    {
+        let path = std::env::var("PATH").unwrap_or_default();
+        let augmented = augment_path(&path, &home, LAUNCHD_PATH_ADDITIONS);
+        if augmented != path {
+            std::env::set_var("PATH", augmented);
+        }
+    }
     let config_path = home.join(".config/sasurahime/config.toml");
     let startup_config = Config::load_from_path(&config_path).unwrap_or_else(|_| Config::default());
     tauri::Builder::default()
@@ -654,12 +834,13 @@ mod tests {
     #[test]
     fn to_dto_maps_freed_result_and_dry_run_flag() {
         let result = CleanResult::freed("uv", 4096, true);
-        let dto = to_dto(&result, false);
+        let dto = to_dto(&result, false, Vec::new());
         assert_eq!(dto.name, "uv");
         assert_eq!(dto.bytes_freed, 4096);
         assert!(dto.uses_trash);
         assert!(!dto.dry_run);
         assert!(dto.skipped.is_empty());
+        assert!(dto.confirmations.is_empty());
     }
 
     #[test]
@@ -669,7 +850,7 @@ mod tests {
             path: PathBuf::from("/tmp/a b/log.txt"),
             reason: SkipCause::Reason("使用中".to_string()),
         });
-        let dto = to_dto(&result, true);
+        let dto = to_dto(&result, true, Vec::new());
         assert!(dto.dry_run);
         assert_eq!(dto.skipped.len(), 1);
         assert_eq!(dto.skipped[0].path, "/tmp/a b/log.txt");
@@ -707,11 +888,9 @@ mod tests {
         // do not exist, and even where they did, `dry_run = true` is the
         // preview contract — bytes_freed must be 0.
         let tmp = tempfile::TempDir::new().expect("temp dir");
-        let (_cfg_dir, config_path) = temp_config("");
         let reporter = NullProgressReporter;
         let result = execute_clean(
             tmp.path(),
-            &config_path,
             &Config::default(),
             "tree-sitter",
             None,
@@ -728,11 +907,9 @@ mod tests {
     #[test]
     fn preview_of_an_unknown_target_is_an_error() {
         let tmp = tempfile::TempDir::new().expect("temp dir");
-        let (_cfg_dir, config_path) = temp_config("");
         let reporter = NullProgressReporter;
         let err = execute_clean(
             tmp.path(),
-            &config_path,
             &Config::default(),
             "no-such-target",
             None,
@@ -792,5 +969,147 @@ mod tests {
         assert_eq!(finish.stage, "preview");
         assert_eq!(finish.current, 3);
         assert!(finish.message.contains("完了"));
+    }
+
+    // --- confirmation gate (web parity: confirmation_required) ---------------
+
+    #[test]
+    fn confirmation_gate_refuses_a_real_clean_with_unapproved_confirmations() {
+        // Web parity pin: a REAL clean (dry_run = false) of a confirm-gated
+        // target (colima) with an empty approved list is refused by the
+        // command layer BEFORE the seam runs — the same decision web's
+        // `confirm_with_warnings` makes (400 `confirmation_required`), with
+        // the same message. The refusal precedes `clean_by_name_with_thin`,
+        // so no cleaner code (and no external tool) executes here.
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let reporter = NullProgressReporter;
+        let err = execute_clean(
+            tmp.path(),
+            &Config::default(),
+            "colima",
+            None,
+            None,
+            None,
+            false,
+            Vec::new(),
+            &reporter,
+        )
+        .expect_err("unapproved confirmations must refuse the clean");
+        // Exact web wording (`確認が必要です: {titles joined by 、}`), no
+        // 「エラー: 」 prefix in front of it.
+        assert_eq!(format_gui_error(&err), "確認が必要です: colima の削除確認");
+    }
+
+    #[test]
+    fn confirmation_gate_allows_a_clean_when_every_requirement_is_approved() {
+        // The gate decision pinned WITHOUT executing the destructive
+        // command: the requirements resolved through the shared web helper
+        // are fully covered by the approved list → the missing set is
+        // empty and the run would proceed to the seam.
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let requirements =
+            required_confirmations(tmp.path(), &Config::default(), "colima", None, None, None);
+        let ids: Vec<String> = requirements.iter().map(|r| r.id.clone()).collect();
+        assert_eq!(ids, vec!["colima_full_delete".to_string()]);
+        assert!(
+            unapproved_titles(&requirements, &ids).is_empty(),
+            "a fully approved run must pass the gate"
+        );
+        // The unapproved side of the same decision (web semantics): the
+        // refusal names the missing requirement's title.
+        assert_eq!(
+            unapproved_titles(&requirements, &[]),
+            vec!["colima の削除確認".to_string()]
+        );
+    }
+
+    #[test]
+    fn preview_is_not_blocked_by_the_confirmation_gate() {
+        // Web parity: the preview is how the user LEARNS the requirements,
+        // so the gate must not refuse a dry-run. colima's dry-run never
+        // executes the tool (`run_tool` prints [dry-run] or skips
+        // not-found) and the fallback delete is unreachable on a preview
+        // of an existing tool.
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let reporter = NullProgressReporter;
+        let result = execute_clean(
+            tmp.path(),
+            &Config::default(),
+            "colima",
+            None,
+            None,
+            None,
+            true,
+            Vec::new(),
+            &reporter,
+        );
+        assert!(
+            result.is_ok(),
+            "the preview must not be gated: {:?}",
+            result.err()
+        );
+    }
+
+    #[test]
+    fn preview_surfaces_the_pending_confirmations_for_the_frontend() {
+        // The preview DTO's pending list comes from the SAME helper the web
+        // preview job uses (`web::api::confirmation_requirements`) — the
+        // apfs thin mode's urgency-4 requirement included — and maps onto
+        // the DTO the frontend renders.
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let pending = required_confirmations(
+            tmp.path(),
+            &Config::default(),
+            "apfs-snapshot",
+            None,
+            None,
+            Some((10_000_000_000, 4)),
+        );
+        let ids: Vec<&str> = pending.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["apfs_snapshot_urgency_4"]);
+        let dtos = pending.iter().map(to_confirmation_dto).collect();
+        let dto = to_dto(&CleanResult::freed("uv", 0, true), true, dtos);
+        assert_eq!(dto.confirmations.len(), 1);
+        assert_eq!(dto.confirmations[0].id, "apfs_snapshot_urgency_4");
+        assert!(!dto.confirmations[0].title.is_empty());
+        assert!(!dto.confirmations[0].message.is_empty());
+    }
+
+    // --- launchd PATH augmentation -------------------------------------------
+
+    #[test]
+    fn augment_path_appends_missing_standard_dirs() {
+        // (a) missing dirs get added, $HOME entries expand against home.
+        let home = Path::new("/Users/dev");
+        let out = augment_path(
+            "/usr/bin:/bin",
+            home,
+            &["/opt/homebrew/bin", "$HOME/.cargo/bin"],
+        );
+        assert_eq!(out, "/usr/bin:/bin:/opt/homebrew/bin:/Users/dev/.cargo/bin");
+    }
+
+    #[test]
+    fn augment_path_preserves_existing_order_and_duplicates() {
+        // (b) existing entries (the duplicate included) stay first, in
+        // order; only the absent addition is appended, exactly once.
+        let home = Path::new("/Users/dev");
+        let out = augment_path(
+            "/usr/local/bin:/opt/homebrew/bin:/usr/local/bin",
+            home,
+            &["/opt/homebrew/bin", "/usr/local/sbin"],
+        );
+        assert_eq!(
+            out,
+            "/usr/local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/local/sbin"
+        );
+    }
+
+    #[test]
+    fn augment_path_handles_an_empty_path() {
+        // (c) an empty PATH becomes the additions alone.
+        let home = Path::new("/Users/dev");
+        let out = augment_path("", home, &["$HOME/.local/bin", "/usr/local/bin"]);
+        assert_eq!(out, "/Users/dev/.local/bin:/usr/local/bin");
     }
 }

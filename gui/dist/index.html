@@ -71,6 +71,14 @@
           <section id="preview-result" class="result-box" hidden>
             <h3 class="result-title">試算結果 (プレビュー・削除は未実行)</h3>
             <p id="preview-summary" class="result-summary"></p>
+            <div id="preview-confirms" hidden>
+              <h4 class="result-title">実行前に確認が必要な項目</h4>
+              <ul id="preview-confirm-list" class="skip-list"></ul>
+              <p class="muted-line">
+                このターゲットを実行するには、上記の確認への同意が必要です。項目ごとの承認 UI
+                は今後のアップデートで提供されます。それまでの間、このターゲットは「実行する」から実行できません。
+              </p>
+            </div>
             <ul id="preview-skips" class="skip-list"></ul>
           </section>
           <section id="clean-result" class="result-box" hidden>

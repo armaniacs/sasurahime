@@ -173,12 +173,19 @@ fn validate_selected_items(
     Ok(())
 }
 
-pub(super) fn resolve_confirmations(
+/// The deps-free core of [`resolve_confirmations`] — `pub` (re-exported in
+/// `api.rs`) so the GUI command layer asks the exact same question the web
+/// asks: which confirmations must be approved before a real clean may run.
+/// The confirmation gate is a seam-parity contract (web refuses with
+/// `confirmation_required`, the GUI must refuse with the same decision), so
+/// the requirement resolution is owned once here; a GUI-side copy would
+/// drift the moment a cleaner grows a mode-dependent requirement.
+pub fn confirmation_requirements(
+    cleaners: &[Box<dyn Cleaner>],
     target: &str,
     sub: Option<&str>,
     selected_items: Option<&[String]>,
     apfs_thin: Option<(u64, u32)>,
-    deps: &WebDeps,
 ) -> Vec<ConfirmationRequirement> {
     let raw = if target == "apfs-snapshot" {
         if let Some((target_bytes, urgency)) = apfs_thin {
@@ -191,7 +198,6 @@ pub(super) fn resolve_confirmations(
             });
             cleaner.web_confirmations(selected_items, sub)
         } else {
-            let cleaners = (deps.list_cleaners)();
             cleaners
                 .iter()
                 .find(|c| c.name() == target)
@@ -199,7 +205,6 @@ pub(super) fn resolve_confirmations(
                 .unwrap_or_default()
         }
     } else {
-        let cleaners = (deps.list_cleaners)();
         cleaners
             .iter()
             .find(|c| c.name() == target)
@@ -214,6 +219,17 @@ pub(super) fn resolve_confirmations(
         }
     }
     deduped
+}
+
+pub(super) fn resolve_confirmations(
+    target: &str,
+    sub: Option<&str>,
+    selected_items: Option<&[String]>,
+    apfs_thin: Option<(u64, u32)>,
+    deps: &WebDeps,
+) -> Vec<ConfirmationRequirement> {
+    let cleaners = (deps.list_cleaners)();
+    confirmation_requirements(&cleaners, target, sub, selected_items, apfs_thin)
 }
 
 fn sanitize_skipped_path(path: &Path, home: &Path) -> String {
