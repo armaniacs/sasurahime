@@ -481,6 +481,22 @@ mod tests {
     }
 
     #[test]
+    fn wizard_preview_renders_zero_freed_bytes_as_not_estimated() {
+        // A source pin because the repo has no DOM harness for web assets.
+        let wizard_js = embedded_body("/wizard.js").expect("/wizard.js");
+        for marker in [
+            "c.preview.freed_bytes > 0",
+            "parts.push(T.previewNotEstimated)",
+            ": T.previewNotEstimated;",
+        ] {
+            assert!(
+                wizard_js.contains(marker),
+                "wizard.js missing not-estimated branch {marker:?}"
+            );
+        }
+    }
+
+    #[test]
     fn assets_include_serving_browser_badge_and_skip_strings() {
         let api_js = embedded_body("/api.js").expect("/api.js");
         assert!(api_js.contains("/api/session"));

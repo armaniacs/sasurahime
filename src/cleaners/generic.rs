@@ -720,7 +720,16 @@ impl CliCleaner {
                 detect_dir.display(),
                 crate::format::format_bytes(size_before)
             );
-            return Ok(CleanResult::empty(self.name()));
+            // This branch is file-origin (the tool is
+            // gone; the seam deletes the tree), so the plan's bytes ride
+            // the result for the web/GUI previews; the trash claim matches
+            // the ledger run below. The tool-delegation branch (run_tool)
+            // stays the not-computed empty().
+            return Ok(crate::trash::planned_result(
+                self.name(),
+                &[(detect_dir.to_path_buf(), size_before)],
+                mode == crate::trash::TrashMode::Trash,
+            ));
         }
         // PBI 69 (WHY): this fallback delete removes the
         // whole detect_dir tree — for colima, ~/.colima
@@ -875,14 +884,22 @@ impl PathCleaner {
                 }
                 continue;
             }
+            // The item joins the plan before the dry-run print so the
+            // dry-run branch below can report the plan's sum
+            //; the print stays byte-identical.
+            items.push((d.clone(), size));
             if dry_run {
                 println!("[dry-run] would remove: {}", d.display());
-                continue;
             }
-            items.push((d.clone(), size));
         }
         if dry_run {
-            return Ok(CleanResult::empty(self.name()));
+            // The plan's bytes ride the result for the
+            // web/GUI previews; the trash claim matches the ledger run.
+            return Ok(crate::trash::planned_result(
+                self.name(),
+                &items,
+                mode == crate::trash::TrashMode::Trash,
+            ));
         }
         // There is no caller-side unsafe-path guard here anymore: the
         // seam's scope tripwire refuses the same paths at deletion time,

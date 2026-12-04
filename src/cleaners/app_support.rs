@@ -589,7 +589,16 @@ impl AppSupportCleaner {
         let cands = scan_candidates(&base, self.min_app_bytes);
         if dry_run {
             self.print_dry_run(&cands);
-            return Ok(CleanResult::empty(NAME));
+            // The plan's bytes ride the result for the
+            // web/GUI previews; the trash claim matches the ledger run
+            // (delete_entries with this mode).
+            let items: Vec<(std::path::PathBuf, u64)> =
+                cands.iter().map(|c| (c.path.clone(), c.size)).collect();
+            return Ok(crate::trash::planned_result(
+                NAME,
+                &items,
+                mode == crate::trash::TrashMode::Trash,
+            ));
         }
         if cands.is_empty() {
             println!("[{NAME}] nothing to clean");
@@ -742,8 +751,15 @@ impl Cleaner for AppSupportCleaner {
                 return Ok(CleanResult::empty(NAME));
             }
             if dry_run {
+                // The trash claim matches what the
+                // ledger run below (apply_selection → seam) would resolve
+                // from opts.trash_mode.
                 let bytes_freed = selected.iter().map(|c| c.size).sum();
-                return Ok(CleanResult::freed(NAME, bytes_freed, false));
+                return Ok(CleanResult::freed(
+                    NAME,
+                    bytes_freed,
+                    opts.trash_mode == crate::trash::TrashMode::Trash,
+                ));
             }
             let approved: HashSet<&'static str> = selected
                 .iter()
@@ -1443,7 +1459,10 @@ mod tests {
                 &crate::cleaner::CleanOptions::default(),
             )
             .unwrap();
-        assert_eq!(r.bytes_freed, 0);
+        assert_eq!(
+            r.bytes_freed,
+            crate::format::dir_size(&base.join("Slack/Cache"))
+        );
         assert!(base.join("Slack/Cache/a.bin").exists());
         assert!(fake.calls().is_empty(), "calls: {:?}", fake.calls());
     }

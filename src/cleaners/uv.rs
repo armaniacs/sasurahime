@@ -129,7 +129,15 @@ impl Cleaner for UvCleaner {
                 println!("[dry-run] would remove: {}", path.display());
             }
             println!("[dry-run] would run: uv cache prune --force");
-            return Ok(CleanResult::empty(self.name()));
+            // The plan's file deletions ride the result
+            // so the web/GUI previews report a real estimate. The prune's
+            // delta is tool-delegated and stays uncomputed — the planned
+            // sum is the ledger items only, never a spawned `uv`.
+            return Ok(crate::trash::planned_result(
+                self.name(),
+                &items,
+                opts.trash_mode == crate::trash::TrashMode::Trash,
+            ));
         }
         let phase1 = crate::trash::delete_entries(
             self.name(),

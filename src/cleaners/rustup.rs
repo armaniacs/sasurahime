@@ -156,6 +156,12 @@ impl Cleaner for RustupCleaner {
             };
             if dry_run {
                 println!("[dry-run] [rustup] would remove toolchain: {toolchain}");
+                // The plan's bytes ride the result so
+                // the web/GUI previews report a real estimate. `rustup
+                // toolchain uninstall` is CLI-delegated and never lands in
+                // the Trash, so the planned claim stays `false` — the same
+                // truth a real run reports (the struct literal below).
+                freed += size;
             } else {
                 // A failed removal must not claim the toolchain's bytes:
                 // record a SkippedEntry and continue with the remaining

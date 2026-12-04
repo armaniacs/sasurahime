@@ -1828,7 +1828,11 @@ mod tests {
             &CleanOptions::default(),
         )
         .expect("dry-run through the seam must succeed");
-        assert_eq!(result.bytes_freed, 0, "dry run must not report freed bytes");
+        assert_eq!(
+            result.bytes_freed,
+            sasurahime::format::dir_size(&archives.join("MyApp-2026")),
+            "dry run reports the planned bytes"
+        );
         assert!(
             archives.join("MyApp-2026").exists(),
             "dry run must not delete anything"

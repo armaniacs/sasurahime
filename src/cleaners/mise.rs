@@ -269,7 +269,13 @@ impl MiseCleaner {
                     crate::format::format_bytes(*size)
                 );
             }
-            return Ok(CleanResult::empty(self.name()));
+            // The plan's bytes ride the result for the
+            // web/GUI previews; the trash claim matches the ledger run.
+            return Ok(crate::trash::planned_result(
+                self.name(),
+                &items,
+                mode == crate::trash::TrashMode::Trash,
+            ));
         }
 
         // The seam adapter fixes safe_delete as the per-item deletion, so

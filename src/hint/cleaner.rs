@@ -491,7 +491,12 @@ impl Cleaner for KnownAppHintsCleaner {
 
         // The top safety contract inside the cleaner too: a dry run never
         // reaches the quit/delete/relaunch seam — it lists what would be
-        // cleaned and returns a zero result (or summed selected bytes for Web).
+        // cleaned. The plan's bytes ride the result so
+        // the web/GUI previews report a real estimate; the trash claim
+        // matches what the ledger run below (auto_clean_hint →
+        // delete_entries with opts.trash_mode) would resolve. The dry-run
+        // return above keeps the `summary.uses_trash |=` loop from ever
+        // seeing a dry-run result.
         if dry_run {
             for hint in &selected {
                 let size_str = format_bytes(hint.size_bytes);
@@ -508,9 +513,10 @@ impl Cleaner for KnownAppHintsCleaner {
                     );
                 }
             }
-            if opts.selected_items.is_some() {
-                summary.bytes_freed = selected.iter().map(|h| h.size_bytes).sum();
-            }
+            let bytes_freed = selected.iter().map(|h| h.size_bytes).sum();
+            summary.bytes_freed = bytes_freed;
+            summary.uses_trash =
+                bytes_freed > 0 && opts.trash_mode == crate::trash::TrashMode::Trash;
             return Ok(summary);
         }
 

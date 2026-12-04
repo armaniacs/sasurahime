@@ -377,7 +377,18 @@ impl OrphanContainersCleaner {
                 );
             }
             print_unreadable_hint(scan.unreadable);
-            return Ok(CleanResult::empty(self.name()));
+            // The plan's bytes ride the result for the
+            // web/GUI previews; the trash claim matches the ledger run.
+            let items: Vec<(std::path::PathBuf, u64)> = scan
+                .candidates
+                .iter()
+                .map(|c| (c.path.clone(), c.size))
+                .collect();
+            return Ok(crate::trash::planned_result(
+                self.name(),
+                &items,
+                mode == crate::trash::TrashMode::Trash,
+            ));
         }
 
         // Which folders are safe to remove is a judgement call that only the
@@ -504,8 +515,14 @@ impl Cleaner for OrphanContainersCleaner {
                 return Ok(CleanResult::empty(self.name()));
             }
             if dry_run {
+                // The trash claim matches what the
+                // ledger run below would resolve from opts.trash_mode.
                 let bytes_freed = selected.iter().map(|c| c.size).sum();
-                return Ok(CleanResult::freed(self.name(), bytes_freed, false));
+                return Ok(CleanResult::freed(
+                    self.name(),
+                    bytes_freed,
+                    opts.trash_mode == crate::trash::TrashMode::Trash,
+                ));
             }
             return self.delete_selected(&selected, reporter, opts.trash_mode);
         }
@@ -971,7 +988,7 @@ mod tests {
                 &crate::cleaner::CleanOptions::default(),
             )
             .unwrap();
-        assert_eq!(result.bytes_freed, 0);
+        assert_eq!(result.bytes_freed, crate::format::dir_size(&gone));
         assert!(result.skipped.is_empty());
         assert!(gone.join("Data/blob.bin").exists());
     }

@@ -170,6 +170,9 @@ impl Cleaner for OllamaCleaner {
                         return Ok(CleanResult::empty(self.name()));
                     }
                     if dry_run {
+                        // `ollama rm` never uses the Trash, so the planned
+                        // claim stays `false` — the same truth the real
+                        // run's ledger closure reports (PBI 43).
                         let bytes_freed = selected.iter().map(|m| m.size).sum();
                         return Ok(CleanResult::freed(self.name(), bytes_freed, false));
                     }
@@ -180,7 +183,14 @@ impl Cleaner for OllamaCleaner {
                 let size = dir_size(&self.models_dir);
                 if size > 0 && ids.iter().any(|id| id == "models-dir") {
                     if dry_run {
-                        return Ok(CleanResult::freed(self.name(), size, false));
+                        // The fallback delete rides the seam with
+                        // opts.trash_mode, so the planned claim resolves
+                        // the same way.
+                        return Ok(CleanResult::freed(
+                            self.name(),
+                            size,
+                            opts.trash_mode == crate::trash::TrashMode::Trash,
+                        ));
                     }
                     return self.clean_fallback(false, opts.trash_mode, reporter);
                 }
@@ -207,7 +217,13 @@ impl Cleaner for OllamaCleaner {
                         crate::format::format_bytes(m.size)
                     );
                 }
-                return Ok(CleanResult::empty(self.name()));
+                // The plan's bytes ride the result so
+                // the web/GUI previews report a real estimate. The
+                // deletion is `ollama rm` (never the Trash), so the
+                // planned claim stays `false` — the same truth a real run
+                // reports.
+                let bytes_freed = models.iter().map(|m| m.size).sum();
+                return Ok(CleanResult::freed(self.name(), bytes_freed, false));
             }
 
             // PBI-52: ollama is classified `Risk::Safe`, so `--yes` selects it
@@ -300,7 +316,14 @@ impl OllamaCleaner {
                 dir.display(),
                 crate::format::format_bytes(size)
             );
-            return Ok(CleanResult::empty(self.name()));
+            // The plan's bytes ride the result for the
+            // web/GUI previews; the trash claim matches the ledger run
+            // below (delete_entries with this mode).
+            return Ok(crate::trash::planned_result(
+                self.name(),
+                &[(dir.to_path_buf(), size)],
+                mode == crate::trash::TrashMode::Trash,
+            ));
         }
         // The fallback delete rides the delete ledger (PBI 77): progress_init
         // runs with items.len() (PBI 68) and the deletion ticks, a fatal

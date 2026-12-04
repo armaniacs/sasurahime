@@ -191,7 +191,15 @@ pub fn clean_cli_or_fallback(
             dir.display(),
             crate::format::format_bytes(size)
         );
-        return Ok(CleanResult::empty(name));
+        // The fallback delete is file-origin (the seam
+        // below), so the plan's bytes ride the result for the web/GUI
+        // previews; the trash claim matches the ledger run. The CLI-tool
+        // branch above stays the not-computed empty().
+        return Ok(crate::trash::planned_result(
+            name,
+            &[(dir.to_path_buf(), size)],
+            mode == crate::trash::TrashMode::Trash,
+        ));
     }
     // There is no caller-side unsafe-path guard here anymore: the seam's
     // scope tripwire refuses the same paths at deletion time, and the ledger

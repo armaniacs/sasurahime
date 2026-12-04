@@ -1328,9 +1328,13 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let mut deps = test_deps_in(&tmp);
         deps.target_list = vec![("hints".to_string(), "Known app hints".to_string())];
-        deps.clean_by_name = Arc::new(|_name, _sub, _dry, _rep| {
-            // WHY literal: CleanResult::empty requires &'static str.
-            Ok(crate::cleaner::CleanResult::empty("hints"))
+        deps.clean_by_name = Arc::new(|_name, _sub, dry, _rep| {
+            assert!(dry, "a preview rides the dry-run seam");
+            // The dry-run seam reports the deletion
+            // PLAN's bytes, and the preview flows them to freed_bytes —
+            // the stub mirrors the real computable cleaner (planned
+            // result), not the old empty() convention.
+            Ok(crate::cleaner::CleanResult::freed("hints", 512, false))
         });
         let state = test_state_with_deps(deps);
         let token = state.token.hex();
@@ -1339,6 +1343,28 @@ mod tests {
         assert_eq!(resp.status, 202);
         let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
         assert!(v["job_id"].as_u64().is_some());
+        assert!(
+            v["preview"]["freed_bytes"].as_u64().unwrap_or(0) > 0,
+            "a computable cleaner's preview reports the planned bytes: {v}"
+        );
+    }
+
+    #[test]
+    fn jobs_preview_reports_the_not_computed_zero_signal() {
+        // The other half of the dry-run convention: a
+        // tool-delegated cleaner keeps CleanResult::empty, and its 0 flows
+        // through unchanged — the wizard renders that 0 as the
+        // not-estimated note instead of "0 B".
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut deps = test_deps_in(&tmp);
+        deps.target_list = vec![("hints".to_string(), "Known app hints".to_string())];
+        deps.clean_by_name = Arc::new(|_, _, _, _| Ok(crate::cleaner::CleanResult::empty("hints")));
+        let state = test_state_with_deps(deps);
+        let token = state.token.hex();
+        let body = br#"{"target":"hints","sub":"Microsoft Edge","dry_run":true}"#.to_vec();
+        let resp = handle_api(&post("/api/jobs", body, 8471, &token), &state, 0);
+        assert_eq!(resp.status, 202);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
         assert_eq!(v["preview"]["freed_bytes"], 0);
     }
 

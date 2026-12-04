@@ -634,16 +634,14 @@ export function renderStep2Card() {
     0
   );
   const hasSub = lastCandidates.some((c) => c.sub);
-  card.appendChild(
-    el(
-      "p",
-      T.totalPreview +
-        ": " +
-        formatBytes(total) +
-        (hasSub ? " (" + T.previewNotEstimated + ")" : ""),
-      "muted"
-    )
-  );
+  // Freed_bytes === 0 is the not-computed signal (a
+  // tool-delegated cleaner never reports a plan). Show the note instead of
+  // a misleading "0 B"; a computed total keeps the (sub-target) caveat.
+  const totalText =
+    total > 0
+      ? formatBytes(total) + (hasSub ? " (" + T.previewNotEstimated + ")" : "")
+      : T.previewNotEstimated;
+  card.appendChild(el("p", T.totalPreview + ": " + totalText, "muted"));
   for (const line of batchSummaryLines(lastCandidates)) {
     card.appendChild(el("p", line, "muted"));
   }
@@ -677,8 +675,12 @@ export function renderStep2Card() {
         ")";
     } else {
       const parts = [];
-      if (typeof c.preview.freed_bytes === "number") {
+      if (typeof c.preview.freed_bytes === "number" && c.preview.freed_bytes > 0) {
         parts.push(T.freed + ": " + formatBytes(c.preview.freed_bytes));
+      } else if (typeof c.preview.freed_bytes === "number") {
+        // Freed_bytes === 0 is the not-computed signal
+        // (tool-delegated cleaner) — never render it as "0 B".
+        parts.push(T.previewNotEstimated);
       }
       if (typeof c.preview.skipped === "number") {
         parts.push(T.jobSkipped + ": " + String(c.preview.skipped));

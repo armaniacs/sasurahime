@@ -1773,16 +1773,22 @@ mod tests {
     // --- preview path: the seam honours dry_run (no deletion, ever) ----------
 
     #[test]
-    fn preview_via_the_seam_reports_zero_freed_bytes() {
-        // A real registry seam run on a temp home: the target's directories
-        // do not exist, and even where they did, `dry_run = true` is the
-        // preview contract — bytes_freed must be 0.
+    fn preview_via_the_seam_reports_the_planned_bytes() {
+        // The dry-run seam reports the deletion PLAN's
+        // bytes, so a preview of a target whose directories exist flows a
+        // real estimate (> 0) — and the non-destruction contract holds:
+        // every planned file survives the dry run. The 0 case stays the
+        // not-computed signal (missing directories plan nothing).
         let tmp = tempfile::TempDir::new().expect("temp dir");
         let reporter = NullProgressReporter;
+        let cache = tmp.path().join(".cargo/registry/cache/pkg");
+        std::fs::create_dir_all(&cache).expect("cache dir");
+        std::fs::write(cache.join("dummy.crate"), b"x").expect("cache file");
+
         let result = execute_clean(
             tmp.path(),
             &Config::default(),
-            "tree-sitter",
+            "cargo",
             None,
             None,
             None,
@@ -1791,7 +1797,16 @@ mod tests {
             &reporter,
         )
         .expect("dry-run must not fail");
-        assert_eq!(result.bytes_freed, 0);
+        assert_eq!(
+            result.bytes_freed,
+            sasurahime::format::dir_size(&cache),
+            "the plan's bytes ride the dry-run result"
+        );
+        assert!(
+            cache.join("dummy.crate").exists(),
+            "a dry run must not delete"
+        );
+        assert!(result.uses_trash, "the default config resolves to Trash");
     }
 
     #[test]

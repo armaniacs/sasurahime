@@ -382,10 +382,41 @@ pub fn delete_entries(
     delete_ledger(label, reporter, items, seam_delete(runner, mode))
 }
 
+/// The dry-run planned-bytes constructor: the twin of
+/// [`delete_ledger`] for `clean(dry_run = true)`. It sums the same
+/// `items: Vec<(PathBuf, u64)>` the real run would hand the ledger and
+/// reports the total as `bytes_freed`, so a web/GUI preview flows real
+/// estimates instead of the not-computed `0` signal.
+///
+/// Contract:
+/// - `items` is the deletion plan itself — the same pairs the real run
+///   passes the ledger. Call it only after the plan is built; never spawn
+///   an external tool to "improve" the estimate (0 stays the not-computed
+///   signal for tool-delegated cleaners, which keep `CleanResult::empty`).
+/// - `uses_trash` must equal what a real run with these opts would report:
+///   `mode == TrashMode::Trash` for seam-deleted paths, `false` when the
+///   deletion cannot land in the Trash (CLI delegation like `ollama rm` /
+///   `rustup toolchain uninstall`). A dry run never reaches the ledger, so
+///   this is the plan's claim, not an outcome — an empty plan (`items`
+///   empty) reports 0 bytes and no trash claim either way.
+pub fn planned_result(
+    name: &'static str,
+    items: &[(std::path::PathBuf, u64)],
+    uses_trash: bool,
+) -> crate::cleaner::CleanResult {
+    crate::cleaner::CleanResult {
+        name,
+        bytes_freed: items.iter().map(|(_, size)| size).sum(),
+        uses_trash,
+        skipped: Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+    use std::path::PathBuf;
     use tempfile::TempDir;
 
     // DeleteCtx-based tests carry the mode as an argument and need no
@@ -831,6 +862,33 @@ mod tests {
         assert_eq!(r.bytes_freed, 0);
         assert!(r.skipped.is_empty());
         assert!(!r.uses_trash);
+    }
+
+    #[test]
+    fn planned_result_empty_items_is_a_zero_result() {
+        let r = planned_result("plan-test", &[], false);
+        assert_eq!(r.bytes_freed, 0);
+        assert!(!r.uses_trash);
+        assert!(r.skipped.is_empty());
+    }
+
+    #[test]
+    fn planned_result_sums_every_item() {
+        let items = vec![
+            (PathBuf::from("/tmp/a"), 100),
+            (PathBuf::from("/tmp/b"), 2048),
+            (PathBuf::from("/tmp/c"), 24),
+        ];
+        let r = planned_result("plan-test", &items, false);
+        assert_eq!(r.bytes_freed, 2172, "the sum of the per-item sizes");
+        assert!(!r.uses_trash);
+    }
+
+    #[test]
+    fn planned_result_carries_both_trash_claims() {
+        let items = vec![(PathBuf::from("/tmp/a"), 1)];
+        assert!(planned_result("plan-test", &items, true).uses_trash);
+        assert!(!planned_result("plan-test", &items, false).uses_trash);
     }
 
     #[test]

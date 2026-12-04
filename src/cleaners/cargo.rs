@@ -111,14 +111,21 @@ impl Cleaner for CargoCleaner {
                     crate::format::format_bytes(size)
                 );
             }
-            for (path, size) in targets {
+            for (path, size) in targets.iter() {
                 println!(
                     "[dry-run] [cargo] would remove target dir: {} ({})",
                     path.display(),
                     crate::format::format_bytes(*size)
                 );
             }
-            return Ok(CleanResult::empty(self.name()));
+            // The plan's bytes ride the result so the
+            // web/GUI previews report a real estimate. The trash claim
+            // matches what the ledger run below would resolve from opts.
+            return Ok(crate::trash::planned_result(
+                self.name(),
+                &items,
+                opts.trash_mode == crate::trash::TrashMode::Trash,
+            ));
         }
 
         // The delete ledger owns the per-item contracts (progress, skip
@@ -273,5 +280,44 @@ mod tests {
         );
         assert_eq!(r.exit_code(), 1, "all-skipped reports failure");
         assert!(reg.exists(), "the cache dir is untouched");
+    }
+
+    #[test]
+    fn dry_run_reports_planned_bytes_without_deleting() {
+        let tmp = TempDir::new().unwrap();
+        let reg = tmp.path().join(".cargo/registry/cache/pkg");
+        fs::create_dir_all(&reg).unwrap();
+        fs::write(reg.join("dummy.crate"), vec![0u8; 1024]).unwrap();
+        let target = tmp.path().join("project/target");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("dummy.o"), vec![0u8; 2048]).unwrap();
+        let reg_size = dir_size(&tmp.path().join(".cargo/registry/cache"));
+        let target_size = dir_size(&target);
+        assert!(reg_size > 0 && target_size > 0);
+        let expected = reg_size + target_size;
+
+        let cleaner = CargoCleaner::new(tmp.path(), Box::new(SystemCommandRunner));
+        let r = cleaner
+            .clean(
+                true,
+                &crate::progress::DeepSuppressReporter,
+                &crate::cleaner::CleanOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(r.bytes_freed, expected);
+        assert!(r.uses_trash, "default opts resolve to Trash mode");
+        assert!(reg.join("dummy.crate").exists(), "dry-run deletes nothing");
+        assert!(target.join("dummy.o").exists(), "dry-run deletes nothing");
+
+        let perm_opts = crate::cleaner::CleanOptions {
+            trash_mode: crate::trash::TrashMode::Permanent,
+            ..Default::default()
+        };
+        let r_perm = cleaner
+            .clean(true, &crate::progress::DeepSuppressReporter, &perm_opts)
+            .unwrap();
+        assert_eq!(r_perm.bytes_freed, expected);
+        assert!(!r_perm.uses_trash);
+        assert!(reg.join("dummy.crate").exists(), "dry-run deletes nothing");
     }
 }

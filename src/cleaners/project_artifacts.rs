@@ -186,7 +186,13 @@ impl ProjectArtifactsCleaner {
             for (path, _) in &items {
                 println!("[dry-run] would remove: {}", path.display());
             }
-            return Ok(CleanResult::empty(self.name()));
+            // The plan's bytes ride the result for the
+            // web/GUI previews; the trash claim matches the ledger run.
+            return Ok(crate::trash::planned_result(
+                self.name(),
+                &items,
+                mode == crate::trash::TrashMode::Trash,
+            ));
         }
         // The cleaner has no runner field: the seam only needs one for the
         // permanent-mode uchg clear, which the system runner performs.
@@ -368,7 +374,10 @@ mod tests {
         let result = cleaner
             .clean(true, &reporter, &crate::cleaner::CleanOptions::default())
             .unwrap();
-        assert_eq!(result.bytes_freed, 0);
+        assert_eq!(
+            result.bytes_freed,
+            crate::format::dir_size(&project.join("node_modules"))
+        );
         assert!(project.join("node_modules").exists());
     }
 

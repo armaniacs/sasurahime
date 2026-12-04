@@ -869,9 +869,15 @@ mod tests {
                     .exists(),
             "nothing may be deleted in dry-run mode"
         );
+        let planned: u64 = ["Cache", "CachedExtensionVSIXs", "CachedData"]
+            .iter()
+            .map(|d| {
+                crate::format::dir_size(&home.join("Library/Application Support/Code").join(d))
+            })
+            .sum();
         assert_eq!(
-            result.bytes_freed, 0,
-            "a dry run must not report freed bytes"
+            result.bytes_freed, planned,
+            "a dry run reports the planned bytes"
         );
     }
 

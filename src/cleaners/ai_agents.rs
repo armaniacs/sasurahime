@@ -711,8 +711,14 @@ impl AiAgentsCleaner {
             return Ok(CleanResult::empty(NAME));
         }
         if dry_run {
+            // The trash claim matches what the ledger
+            // run below would resolve from `mode` (delete_units → seam).
             let bytes_freed = selected.iter().map(|u| u.size()).sum();
-            return Ok(CleanResult::freed(NAME, bytes_freed, false));
+            return Ok(CleanResult::freed(
+                NAME,
+                bytes_freed,
+                mode == crate::trash::TrashMode::Trash,
+            ));
         }
         Ok(self.delete_units(&selected, reporter, mode))
     }
@@ -742,16 +748,27 @@ impl AiAgentsCleaner {
                 sessions.len(),
                 caches.len()
             );
+            let mut planned_items: Vec<(std::path::PathBuf, u64)> = Vec::new();
             for s in &sessions {
                 println!("  would remove: {} (session)", s.jsonl.display());
+                planned_items.push((s.jsonl.clone(), dir_size(&s.jsonl)));
                 if let Some(d) = &s.sibling_dir {
                     println!("  would remove: {} (session)", d.display());
+                    planned_items.push((d.clone(), dir_size(d)));
                 }
             }
             for c in &caches {
                 println!("  would remove: {} (cache)", c.path.display());
+                planned_items.push((c.path.clone(), dir_size(&c.path)));
             }
-            return Ok(CleanResult::empty(NAME));
+            // The plan's bytes ride the result for the
+            // web/GUI previews; the trash claim matches the ledger run
+            // (delete_units → seam with this mode).
+            return Ok(crate::trash::planned_result(
+                NAME,
+                &planned_items,
+                mode == crate::trash::TrashMode::Trash,
+            ));
         }
         let mut labels = Vec::new();
         let mut defaults = Vec::new();
@@ -1373,7 +1390,10 @@ mod tests {
         let r = cl
             .clean(true, &DeepSuppressReporter, &CleanOptions::default())
             .unwrap();
-        assert_eq!(r.bytes_freed, 0);
+        assert_eq!(
+            r.bytes_freed,
+            crate::format::dir_size(&jsonl) + crate::format::dir_size(&snap)
+        );
         assert!(jsonl.exists());
         assert!(snap.exists());
     }

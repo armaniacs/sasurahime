@@ -389,6 +389,10 @@ impl ApfsSnapshotCleaner {
             for name in &names {
                 println!("  would delete: {}", name);
             }
+            // Not computed: tmutil reports no snapshot
+            // sizes and the freed amount is the post-deletion free-space
+            // delta, which no dry run can predict — 0 stays the
+            // not-computed signal for the web/GUI previews.
             return Ok(CleanResult::empty(self.name()));
         }
 
@@ -539,6 +543,10 @@ impl ApfsSnapshotCleaner {
                 "[apfs-snapshot] dry-run: would run `tmutil thinlocalsnapshots / {} {}`",
                 target_bytes, urgency
             );
+            // Not computed: tmutil reports no snapshot
+            // sizes and the freed amount is the post-deletion free-space
+            // delta, which no dry run can predict — 0 stays the
+            // not-computed signal for the web/GUI previews.
             return Ok(CleanResult::empty(self.name()));
         }
         // Thinning is an explicit opt-in like --all, so it skips the plain

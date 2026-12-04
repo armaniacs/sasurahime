@@ -367,7 +367,20 @@ impl LibraryCachesCleaner {
             for e in &deletable {
                 println!("  would remove: {}", e.path.display());
             }
-            return Ok(CleanResult::empty(self.name()));
+            // The plan's bytes ride the result for the
+            // web/GUI previews. Running apps are split out exactly like the
+            // delete path below — a skipped entry is never planned as freed
+            // — and the trash claim matches the ledger run.
+            let (to_delete, skipped) = split_running(deletable);
+            let items: Vec<(std::path::PathBuf, u64)> =
+                to_delete.iter().map(|e| (e.path.clone(), e.size)).collect();
+            let mut planned = crate::trash::planned_result(
+                self.name(),
+                &items,
+                mode == crate::trash::TrashMode::Trash,
+            );
+            planned.skipped = skipped;
+            return Ok(planned);
         }
         if deletable.is_empty() {
             println!("\n[library-caches] no deletable known caches");
@@ -478,11 +491,13 @@ impl Cleaner for LibraryCachesCleaner {
             }
             let (to_delete, mut skipped) = split_running(selected);
             if dry_run {
+                // The trash claim matches what the
+                // ledger run below would resolve from opts.trash_mode.
                 let bytes_freed = to_delete.iter().map(|e| e.size).sum();
                 return Ok(CleanResult {
                     name: self.name(),
                     bytes_freed,
-                    uses_trash: false,
+                    uses_trash: opts.trash_mode == crate::trash::TrashMode::Trash,
                     skipped,
                 });
             }
@@ -967,7 +982,11 @@ mod tests {
                 &crate::cleaner::CleanOptions::default(),
             )
             .unwrap();
-        assert_eq!(r.bytes_freed, 0);
+        assert_eq!(
+            r.bytes_freed,
+            crate::format::dir_size(&c.join("typescript"))
+        );
+        assert!(r.uses_trash, "default opts resolve to Trash mode");
         assert!(c.join("typescript/data.bin").exists());
         assert!(c.join("SomeUnknownApp/data.bin").exists());
     }
