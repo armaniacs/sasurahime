@@ -23,49 +23,20 @@
 // safe.
 
 use anyhow::{bail, Result};
-use sasurahime::cleaner::{CleanOptions, Cleaner};
+use sasurahime::cleaner::Cleaner;
 use sasurahime::cleaners::library_logs::LibraryLogsCleaner;
-use sasurahime::command::CommandRunner;
 use sasurahime::format::dir_size;
 use sasurahime::progress::ProgressReporter;
 use sasurahime::prompt::{CleanPrompt, PromptPort};
 use std::fs;
-use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::sync::Mutex;
 use tempfile::TempDir;
 
+mod common;
+use common::{permanent_opts, QuietReporter, TestRunner};
+
 // ── Fixtures ────────────────────────────────────────────────────────────────
-
-/// A runner whose external calls (only `chflags`, under Permanent mode)
-/// succeed; the deletion itself is std::fs under Permanent.
-struct TestRunner;
-
-impl CommandRunner for TestRunner {
-    fn run(&self, program: &str, _args: &[&str]) -> Result<std::process::Output> {
-        Ok(std::process::Output {
-            status: std::process::ExitStatus::from_raw(0),
-            stdout: format!("{program} ok\n").into_bytes(),
-            stderr: vec![],
-        })
-    }
-
-    fn exists(&self, _program: &str) -> bool {
-        true
-    }
-}
-
-/// A reporter without live rendering: the mock port never asks for a screen.
-struct QuietReporter;
-
-impl ProgressReporter for QuietReporter {
-    fn show_spinner(&self) -> bool {
-        false
-    }
-    fn progress_init(&self, _label: &str, _total: usize) {}
-    fn progress_tick(&self, _path: &Path, _n: usize, _size: u64) {}
-    fn progress_finish(&self) {}
-}
 
 /// One oversized log dir under the tempdir HOME, the same fixture shape the
 /// library-logs drift pins use: `~/Library/Logs/<app>/logs/<file>`.
@@ -83,13 +54,6 @@ fn make_cleaner(home: &Path) -> LibraryLogsCleaner {
     let mut cleaner = LibraryLogsCleaner::new(home, Box::new(TestRunner));
     cleaner.size_threshold = 1;
     cleaner
-}
-
-fn permanent_opts() -> CleanOptions {
-    CleanOptions {
-        trash_mode: sasurahime::trash::TrashMode::Permanent,
-        ..Default::default()
-    }
 }
 
 // ── Mock ports ──────────────────────────────────────────────────────────────

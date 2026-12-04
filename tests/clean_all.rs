@@ -1,24 +1,8 @@
 use std::fs;
-use std::process::Command;
 use tempfile::TempDir;
 
-fn sasurahime(home: &std::path::Path) -> Command {
-    let bin = env!("CARGO_BIN_EXE_sasurahime");
-    let mut cmd = Command::new(bin);
-    cmd.env("HOME", home);
-    cmd.env("PATH", "/usr/bin:/bin");
-    cmd
-}
-
-fn set_old_mtime(path: &std::path::Path) {
-    // 2020-01-01 00:00 — comfortably older than any day threshold.
-    let status = Command::new("touch")
-        .args(["-t", "202001010000"])
-        .arg(path)
-        .status()
-        .expect("touch available on macOS");
-    assert!(status.success());
-}
+mod common;
+use common::{combined_output, make_hint_debris, sasurahime_std as sasurahime, set_old_mtime};
 
 #[test]
 fn clean_all_skips_moderate_targets_without_include_manual() {
@@ -32,11 +16,7 @@ fn clean_all_skips_moderate_targets_without_include_manual() {
         .output()
         .unwrap();
     assert!(output.status.success(), "clean all must exit 0");
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let combined = combined_output(&output);
     assert!(
         combined.contains("Skipped spm (Moderate)"),
         "Moderate targets must be skipped with their classification, got:\n{combined}"
@@ -64,11 +44,7 @@ fn clean_all_include_manual_cleans_moderate_targets() {
         .output()
         .unwrap();
     assert!(output.status.success());
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let combined = combined_output(&output);
     assert!(
         !spm_cache.exists(),
         "--include-manual must clean the Moderate target, got:\n{combined}"
@@ -98,11 +74,7 @@ fn global_older_than_filter_skips_fresh_entries_with_a_reason() {
         .output()
         .unwrap();
     assert!(output.status.success());
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let combined = combined_output(&output);
     assert!(
         combined.contains("younger than 30 day(s)"),
         "out-of-condition entries must be shown with a skip reason, got:\n{combined}"
@@ -133,11 +105,7 @@ fn global_older_than_filter_passes_old_entries() {
         .output()
         .unwrap();
     assert!(output.status.success());
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let combined = combined_output(&output);
     assert!(
         !spm_cache.exists(),
         "old entries must be cleaned under the global filter, got:\n{combined}"
@@ -152,11 +120,7 @@ fn clean_all_without_include_manual_reports_skipped_target_count() {
         .output()
         .unwrap();
     assert!(output.status.success());
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let combined = combined_output(&output);
     assert!(
         combined.contains("Skipped") && combined.contains("--include-manual"),
         "the summary must report skipped targets, got:\n{combined}"
@@ -217,11 +181,7 @@ fn per_cleaner_config_filters_apply_in_clean_all() {
         .output()
         .unwrap();
     assert!(output.status.success());
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let combined = combined_output(&output);
     assert!(
         combined.contains("younger than 30 day(s)"),
         "the [cleaner.*] setting must apply in clean --all, got:\n{combined}"
@@ -244,24 +204,6 @@ fn per_cleaner_config_filters_apply_in_clean_all() {
     );
 }
 
-/// 2 MB of debris in a KNOWN_ENTRIES directory, a multiple of the 4096-byte
-/// APFS page so `format::dir_size` (st_blocks × 512) measures it exactly —
-/// comfortably above the 1 MB log threshold.
-const HINTS_DEBRIS_BYTES: usize = 2_097_152;
-
-/// Creates debris for the no-quit "Diagnostic Reports" hint entry
-/// (~/Library/Logs/DiagnosticReports, threshold 1 MB). The no-quit
-/// KNOWN_ENTRIES keep the run deterministic in a tempdir HOME (no osascript,
-/// no relaunch — the quit path itself is pinned by the RecordingRunner tests
-/// in src/hint/mod.rs), and the directory is in the library_logs cleaner's
-/// SKIP_DIRS, so only the hints cleaner could ever touch it here.
-fn make_hint_debris(home: &std::path::Path) -> std::path::PathBuf {
-    let dir = home.join("Library/Logs/DiagnosticReports");
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("crash-report.ips"), vec![0u8; HINTS_DEBRIS_BYTES]).unwrap();
-    dir
-}
-
 #[test]
 fn clean_all_include_manual_never_runs_hints() {
     // BDD (PBI 87): clean all --include-manual も hints を選ばない. The
@@ -276,11 +218,7 @@ fn clean_all_include_manual_never_runs_hints() {
         .output()
         .unwrap();
     assert!(output.status.success(), "clean all must exit 0");
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let combined = combined_output(&output);
     assert!(
         combined.contains("Skipped hints (Moderate): never runs unattended"),
         "the skipped hints target must be reported with the quit-based guidance, got:\n{combined}"

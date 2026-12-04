@@ -1,14 +1,9 @@
 use assert_cmd::Command;
-use sasurahime::config;
 use std::fs;
 use tempfile::TempDir;
 
-fn sasurahime(home: &std::path::Path) -> Command {
-    let mut cmd = Command::cargo_bin("sasurahime").unwrap();
-    cmd.env("HOME", home);
-    cmd.env("PATH", "/usr/bin:/bin");
-    cmd
-}
+mod common;
+use common::sasurahime;
 
 #[test]
 fn scan_exits_zero_and_shows_categories() {
@@ -737,27 +732,21 @@ fn scan_json_with_no_cache_writes_nothing() {
 
 #[test]
 fn empty_home_never_writes_cwd_relative() {
-    // HOME="" must be filtered by home() like the tripwire's empty filter:
-    // fall back to dirs::home_dir(), so the scan cache never lands
-    // CWD-relative. Without the filter the cache path was
-    // ".local/share/sasurahime/scan-cache.json" under the process CWD.
-    //
-    // On CI the fallback resolves to the runner's real HOME, whose full scan
-    // costs minutes of cold metadata I/O (Xcode device support, simulators,
-    // caches). There the resolved-home cache path is verified against a
-    // tempdir HOME instead; the empty-HOME filter itself stays unit-covered
-    // by config::resolved_home_dir_filters_an_empty_home_var.
+    // The scan cache must never land CWD-relative: it lives under the
+    // resolved home (config::resolved_home_dir: a non-empty HOME first,
+    // then dirs::home_dir()). Without the home() empty filter the cache
+    // path was ".local/share/sasurahime/scan-cache.json" under the
+    // process CWD. HOME points at a tempdir fakehome on every machine:
+    // letting the fallback resolve to the real HOME full-scans the
+    // developer's or runner's home tree (minutes of cold metadata I/O
+    // on CI, real user data everywhere). The empty-HOME filter itself is
+    // unit-covered by config::resolved_home_dir_filters_an_empty_home_var.
     let tmp = TempDir::new().unwrap();
     let cwd = tmp.path().join("cwd");
     fs::create_dir_all(&cwd).unwrap();
 
-    let on_ci = config::is_ci();
     let mut cmd = Command::cargo_bin("sasurahime").unwrap();
-    if on_ci {
-        cmd.env("HOME", tmp.path().join("fakehome"));
-    } else {
-        cmd.env("HOME", "");
-    }
+    cmd.env("HOME", tmp.path().join("fakehome"));
     let output = cmd
         .current_dir(&cwd)
         .args(["scan", "--json"])

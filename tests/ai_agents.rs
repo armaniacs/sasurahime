@@ -19,20 +19,21 @@
 //! tests/web.rs.
 
 use std::fs;
-use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime};
 use tempfile::TempDir;
 
-use sasurahime::cleaner::{CleanOptions, Cleaner};
+use sasurahime::cleaner::Cleaner;
 use sasurahime::cleaners::ai_agents::AiAgentsCleaner;
-use sasurahime::command::CommandRunner;
 use sasurahime::format::dir_size;
 use sasurahime::progress::ProgressReporter;
 use sasurahime::prompt::{CleanPrompt, PromptPort};
-use sasurahime::trash::TrashMode;
+
+mod common;
+use common::{
+    aged, combined_output, permanent_opts, sasurahime_std as sasurahime, set_mtime, write_config,
+    QuietReporter, TestRunner,
+};
 
 // ── fixtures ────────────────────────────────────────────────────────────────
 
@@ -46,37 +47,6 @@ const S2: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
 /// 4 KiB payloads: `format::dir_size` measures blocks×512, so a smaller
 /// dummy would report 0 bytes (the physical-block floor).
 const PAYLOAD: usize = 4096;
-
-fn sasurahime(home: &Path) -> Command {
-    let bin = env!("CARGO_BIN_EXE_sasurahime");
-    let mut cmd = Command::new(bin);
-    cmd.env("HOME", home);
-    cmd.env("PATH", "/usr/bin:/bin");
-    cmd
-}
-
-fn combined_output(output: &std::process::Output) -> String {
-    format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    )
-}
-
-fn set_mtime(path: &Path, mtime: SystemTime) {
-    let f = if path.is_dir() {
-        fs::File::open(path)
-    } else {
-        fs::File::options().write(true).open(path)
-    }
-    .unwrap_or_else(|e| panic!("fixture {path:?} must open for set_times: {e}"));
-    f.set_times(fs::FileTimes::new().set_modified(mtime))
-        .unwrap_or_else(|e| panic!("set_times failed on {path:?}: {e}"));
-}
-
-fn aged(days_old: u64) -> SystemTime {
-    SystemTime::now() - Duration::from_secs(days_old * 86_400)
-}
 
 /// Writes `~/.claude/<rel>` with the payload size, aged `days_old` days.
 fn put_aged(home: &Path, rel: &str, days_old: u64) -> PathBuf {
@@ -105,12 +75,6 @@ fn session_fixture(
         None
     };
     (jsonl, sibling)
-}
-
-fn write_config(home: &Path, config: &str) {
-    let dir = home.join(".config/sasurahime");
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("config.toml"), config).unwrap();
 }
 
 // ── scan --json helpers ─────────────────────────────────────────────────────
@@ -175,36 +139,6 @@ fn scan_reports_the_candidate_sum_and_the_allowlist_keeps_settings_out() {
 
 // ── the select-port mock (the PBI 102 seam shape) ───────────────────────────
 
-/// A runner whose external calls (only `chflags`, under Permanent mode)
-/// succeed; the deletion itself is std::fs under Permanent.
-struct TestRunner;
-
-impl CommandRunner for TestRunner {
-    fn run(&self, program: &str, _args: &[&str]) -> anyhow::Result<std::process::Output> {
-        Ok(std::process::Output {
-            status: std::process::ExitStatus::from_raw(0),
-            stdout: format!("{program} ok\n").into_bytes(),
-            stderr: vec![],
-        })
-    }
-
-    fn exists(&self, _program: &str) -> bool {
-        true
-    }
-}
-
-/// A reporter without live rendering: the mock port never asks for a screen.
-struct QuietReporter;
-
-impl ProgressReporter for QuietReporter {
-    fn show_spinner(&self) -> bool {
-        false
-    }
-    fn progress_init(&self, _label: &str, _total: usize) {}
-    fn progress_tick(&self, _path: &Path, _current: usize, _size: u64) {}
-    fn progress_finish(&self) {}
-}
-
 /// The select mock: records the (items, defaults) it is shown, then picks
 /// exactly the s1 session item.
 struct PickS1Port;
@@ -233,13 +167,6 @@ impl PromptPort for PickS1Port {
             .position(|l| l.contains(S1))
             .expect("the s1 session item must reach the select screen");
         Ok(Some(vec![pick]))
-    }
-}
-
-fn permanent_opts() -> CleanOptions {
-    CleanOptions {
-        trash_mode: TrashMode::Permanent,
-        ..Default::default()
     }
 }
 
@@ -440,4 +367,262 @@ fn targets_lists_the_ai_agents_target() {
         line.contains("Claude Code"),
         "the listing must carry the target description, got: {line}"
     );
+}
+
+// ── BDD: OpenCode / Codex CLI / Gemini CLI 追加 (PBI 2026-12-02-02) ────────
+//
+// The agent table's new rows walk the same cleaner, so the assertions ride
+// the same surfaces as the Claude scenarios above: `scan --json` for the
+// aggregate, `clean ai-agents --dry-run` for the per-candidate paths (the
+// dry-run names exactly the candidates, so a protected path's absence from
+// that output is the fail-closed pin).
+
+/// The new rows' roots under HOME (mirrors the table; the unit pins in
+/// `src/cleaners/ai_agents.rs` pin the table itself).
+const OPENCODE_ROOT: &str = ".local/share/opencode";
+const CODEX_ROOT: &str = ".codex";
+const GEMINI_ROOT: &str = ".gemini";
+
+/// Writes `<home>/<root>/<rel>` with the payload size, aged `days_old`
+/// days. Works for the multi-component OpenCode root and for the file
+/// deep inside a two-level snapshot hash.
+fn put_aged_under(home: &Path, root: &str, rel: &str, days_old: u64) -> PathBuf {
+    let p = home.join(root).join(rel);
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(&p, vec![b'x'; PAYLOAD]).unwrap();
+    set_mtime(&p, aged(days_old));
+    p
+}
+
+/// The dry-run plan of `clean ai-agents` for `home`.
+fn ai_agents_dry_run(home: &Path) -> String {
+    let output = sasurahime(home)
+        .args(["clean", "ai-agents", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "the dry run must exit 0");
+    combined_output(&output)
+}
+
+// シナリオ 1: OpenCode の堆積データだけが候補になる
+
+#[test]
+fn opencode_candidates_come_only_from_the_cache_dirs() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    // snapshot is two hash levels deep: newest_mtime must judge the whole
+    // subtree from the inner files' mtimes.
+    put_aged_under(
+        home,
+        OPENCODE_ROOT,
+        "snapshot/abc123/abc123def/payload.bin",
+        60,
+    );
+    put_aged_under(home, OPENCODE_ROOT, "shell/def456/snap.json", 60);
+    put_aged_under(home, OPENCODE_ROOT, "tool-output/tool_1/out.txt", 60);
+    // protected content, present and old — its age must be irrelevant
+    put_aged_under(home, OPENCODE_ROOT, "worktree/d563dc/tree.file", 60);
+    put_aged_under(home, OPENCODE_ROOT, "storage/migration", 60);
+    put_aged_under(home, OPENCODE_ROOT, "project/config.json", 60);
+    put_aged_under(home, OPENCODE_ROOT, "bin/opencode", 60);
+    put_aged_under(home, OPENCODE_ROOT, "logs/run-2026.log", 40);
+    let root = home.join(OPENCODE_ROOT);
+    fs::write(root.join("opencode.db"), vec![b'x'; PAYLOAD]).unwrap();
+    fs::write(root.join("opencode.db-wal"), b"x").unwrap();
+    fs::write(root.join("opencode.db-shm"), b"x").unwrap();
+    fs::write(root.join("auth.json"), b"{}").unwrap();
+    fs::write(root.join("account.json"), b"{}").unwrap();
+
+    let doc = scan_json(home);
+    let entry = ai_agents_entry(&doc);
+    assert_eq!(entry["status"], "pruneable", "{entry}");
+
+    let combined = ai_agents_dry_run(home);
+    for candidate in [
+        ".local/share/opencode/shell",
+        ".local/share/opencode/tool-output",
+        ".local/share/opencode/snapshot",
+    ] {
+        assert!(
+            combined.contains(candidate),
+            "the deposition dir must be a candidate, missing {candidate}:\n{combined}"
+        );
+    }
+    for protected in [
+        "opencode.db",
+        "opencode/worktree",
+        "opencode/storage",
+        "opencode/project",
+        "opencode/bin",
+        "opencode/auth.json",
+        "opencode/account.json",
+        "opencode/logs",
+    ] {
+        assert!(
+            !combined.contains(protected),
+            "protected {protected} must never be a candidate:\n{combined}"
+        );
+    }
+}
+
+// シナリオ 2: Codex CLI は未導入でもエラーにならず、導入時は log だけ
+
+#[test]
+fn codex_absent_is_silent_and_present_scans_only_the_log_dir() {
+    // Part A: no ~/.codex and no other agent root — the target reports
+    // "not found" and the scan exits 0 (never an error).
+    let absent = TempDir::new().unwrap();
+    let doc = scan_json(absent.path());
+    assert_eq!(ai_agents_entry(&doc)["status"], "not found", "{doc}");
+
+    // Part B: an installed-looking ~/.codex — only `log/` is a candidate;
+    // auth.json and config.toml never are.
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    put_aged_under(home, CODEX_ROOT, "log/agent-20261201.log", 40);
+    fs::write(home.join(CODEX_ROOT).join("auth.json"), b"{}").unwrap();
+    fs::write(home.join(CODEX_ROOT).join("config.toml"), b"x").unwrap();
+
+    let doc = scan_json(home);
+    assert_eq!(ai_agents_entry(&doc)["status"], "pruneable", "{doc}");
+
+    let combined = ai_agents_dry_run(home);
+    assert!(
+        combined.contains(".codex/log"),
+        "codex/log must be the only candidate:\n{combined}"
+    );
+    assert!(
+        !combined.contains("auth.json") && !combined.contains("config.toml"),
+        "codex credentials/config must never be candidates:\n{combined}"
+    );
+}
+
+// シナリオ 3: Gemini CLI の tmp だけが候補になる
+
+#[test]
+fn gemini_tmp_is_the_only_candidate() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    put_aged_under(home, GEMINI_ROOT, "tmp/abc123/session.json", 40);
+    fs::write(home.join(GEMINI_ROOT).join("settings.json"), b"{}").unwrap();
+    fs::write(home.join(GEMINI_ROOT).join("oauth_creds.json"), b"{}").unwrap();
+
+    let doc = scan_json(home);
+    assert_eq!(ai_agents_entry(&doc)["status"], "pruneable", "{doc}");
+
+    let combined = ai_agents_dry_run(home);
+    assert!(
+        combined.contains(".gemini/tmp"),
+        "gemini/tmp must be a candidate:\n{combined}"
+    );
+    assert!(
+        !combined.contains("settings.json") && !combined.contains("oauth_creds.json"),
+        "gemini settings/credentials must never be candidates:\n{combined}"
+    );
+}
+
+// シナリオ 4: SQLite 単一 DB は部分削除せず候補から除外
+
+#[test]
+fn opencode_sqlite_db_is_never_a_candidate() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let root = home.join(OPENCODE_ROOT);
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("opencode.db"), vec![b'x'; PAYLOAD]).unwrap();
+    fs::write(root.join("opencode.db-wal"), b"x").unwrap();
+    fs::write(root.join("opencode.db-shm"), b"x").unwrap();
+
+    // The root exists with only the db family in it: no candidates at all
+    // (Clean, not an error), and no dry-run line ever names the db.
+    let doc = scan_json(home);
+    assert_eq!(ai_agents_entry(&doc)["status"], "clean", "{doc}");
+    let combined = ai_agents_dry_run(home);
+    assert!(
+        !combined.contains("opencode.db"),
+        "the SQLite store must never be a candidate:\n{combined}"
+    );
+}
+
+// 統合: logs クリーナーとの二重計上がない
+
+#[test]
+fn logs_and_ai_agents_never_double_count_opencode_logs() {
+    // The logs cleaner owns `~/.local/share/opencode/logs` (a builtin
+    // target in `src/cleaners/log.rs`); the opencode row's shapes must not
+    // also cover it, so one path never appears in both targets' plans.
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    put_aged_under(home, OPENCODE_ROOT, "logs/run-2026.log", 40);
+    put_aged_under(home, OPENCODE_ROOT, "shell/def456/snap.json", 60);
+
+    let logs = sasurahime(home)
+        .args(["clean", "logs", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(logs.status.success());
+    let logs_out = combined_output(&logs);
+    assert!(
+        logs_out.contains("[opencode]") && logs_out.contains("opencode/logs"),
+        "the logs target must own opencode/logs:\n{logs_out}"
+    );
+
+    let agents_out = ai_agents_dry_run(home);
+    assert!(
+        !agents_out.contains("opencode/logs"),
+        "ai-agents must not double-count opencode/logs:\n{agents_out}"
+    );
+    assert!(
+        agents_out.contains("opencode/shell"),
+        "the opencode cache candidates must still be there:\n{agents_out}"
+    );
+}
+
+// 統合: --yes (無人実行) は 3 ツール分も決して実行しない
+
+#[test]
+fn unattended_runs_never_execute_the_three_new_agents() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let shell = put_aged_under(home, OPENCODE_ROOT, "shell/def456/snap.json", 60);
+    let snapshot = put_aged_under(
+        home,
+        OPENCODE_ROOT,
+        "snapshot/abc123/abc123def/payload.bin",
+        60,
+    );
+    let tool = put_aged_under(home, OPENCODE_ROOT, "tool-output/tool_1/out.txt", 60);
+    let codex_log = put_aged_under(home, CODEX_ROOT, "log/agent-20261201.log", 40);
+    let gemini_tmp = put_aged_under(home, GEMINI_ROOT, "tmp/abc123/session.json", 40);
+
+    let output = sasurahime(home).arg("--yes").output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("ai-agents (Moderate): needs an explicit selection"),
+        "--yes must skip ai-agents with the new rows installed, got:\n{stdout}"
+    );
+    for p in [&shell, &snapshot, &tool, &codex_log, &gemini_tmp] {
+        assert!(
+            p.exists(),
+            "--yes must delete nothing from ai-agents: {p:?}"
+        );
+    }
+
+    let output = sasurahime(home)
+        .args(["--permanent", "clean", "all"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let combined = combined_output(&output);
+    assert!(
+        combined.contains("Skipped ai-agents (Moderate): needs --include-manual"),
+        "clean all must skip ai-agents, got:\n{combined}"
+    );
+    for p in [&shell, &snapshot, &tool, &codex_log, &gemini_tmp] {
+        assert!(
+            p.exists(),
+            "clean all must delete nothing from ai-agents: {p:?}"
+        );
+    }
 }

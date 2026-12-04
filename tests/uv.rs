@@ -1,24 +1,8 @@
-use assert_cmd::Command;
 use std::fs;
 use tempfile::TempDir;
 
-fn sasurahime(home: &std::path::Path) -> Command {
-    let mut cmd = Command::cargo_bin("sasurahime").unwrap();
-    cmd.env("HOME", home);
-    cmd.env("PATH", "/usr/bin:/bin");
-    cmd
-}
-
-/// Creates a fake `uv` script that does nothing and exits 0.
-fn install_fake_uv(bin_dir: &std::path::Path) {
-    let script = bin_dir.join("uv");
-    fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-}
+mod common;
+use common::{install_fake_tool, sasurahime};
 
 #[test]
 fn clean_uv_spares_regular_file_named_simple_index() {
@@ -28,7 +12,7 @@ fn clean_uv_spares_regular_file_named_simple_index() {
     let tmp = TempDir::new().unwrap();
     let bin_dir = tmp.path().join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
-    install_fake_uv(&bin_dir);
+    install_fake_tool(&bin_dir, "uv", false);
 
     let uv_cache = tmp.path().join(".cache/uv");
     fs::create_dir_all(uv_cache.join("simple-v16")).unwrap();
@@ -64,7 +48,7 @@ fn clean_uv_dry_run_does_not_delete_old_indexes() {
     let tmp = TempDir::new().unwrap();
     let bin_dir = tmp.path().join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
-    install_fake_uv(&bin_dir);
+    install_fake_tool(&bin_dir, "uv", false);
 
     let uv_cache = tmp.path().join(".cache/uv");
     fs::create_dir_all(uv_cache.join("simple-v16")).unwrap();
@@ -97,7 +81,7 @@ fn clean_uv_removes_old_simple_indexes() {
     let tmp = TempDir::new().unwrap();
     let bin_dir = tmp.path().join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
-    install_fake_uv(&bin_dir);
+    install_fake_tool(&bin_dir, "uv", false);
 
     let uv_cache = tmp.path().join(".cache/uv");
     fs::create_dir_all(uv_cache.join("simple-v16")).unwrap();

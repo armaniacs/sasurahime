@@ -1,25 +1,11 @@
-use assert_cmd::Command;
 use std::fs;
 use tempfile::TempDir;
 
+mod common;
+use common::{combined_output, install_fake_tool, sasurahime};
+
 // Keep in sync with Cargo.toml automatically.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-
-fn sasurahime(home: &std::path::Path) -> Command {
-    let mut cmd = Command::cargo_bin("sasurahime").unwrap();
-    cmd.env("HOME", home);
-    cmd.env("PATH", "/usr/bin:/bin");
-    cmd
-}
-
-fn install_fake_tool(bin_dir: &std::path::Path, name: &str) {
-    fs::write(bin_dir.join(name), "#!/bin/sh\nexit 0\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(bin_dir.join(name), fs::Permissions::from_mode(0o755)).unwrap();
-    }
-}
 
 #[test]
 fn version_flag_output() {
@@ -53,7 +39,7 @@ fn yes_flag_exits_zero_and_skips_tui() {
     for tool in &[
         "uv", "brew", "mise", "bun", "go", "pip", "npm", "yarn", "pnpm",
     ] {
-        install_fake_tool(&bin_dir, tool);
+        install_fake_tool(&bin_dir, tool, false);
     }
 
     // Create a minimal uv cache so at least one cleaner is pruneable
@@ -116,7 +102,7 @@ fn no_args_without_tty_exits_with_hint() {
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let combined = format!("{stdout}{stderr}");
+    let combined = combined_output(&output);
     // In a non-TTY test env, the process exits 1 with a hint about --yes
     assert!(
         !output.status.success() || combined.contains("--yes") || combined.contains("terminal"),
@@ -275,7 +261,7 @@ fn yes_flag_shows_progress_spinner() {
     for tool in &[
         "uv", "brew", "mise", "bun", "go", "pip", "npm", "yarn", "pnpm",
     ] {
-        install_fake_tool(&bin_dir, tool);
+        install_fake_tool(&bin_dir, tool, false);
     }
 
     let original_path = std::env::var("PATH").unwrap_or_default();
@@ -286,9 +272,8 @@ fn yes_flag_shows_progress_spinner() {
         .output()
         .unwrap();
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let combined = format!("{stdout}{stderr}");
+    let combined = combined_output(&output);
     // Must start with version
     assert!(
         stderr.starts_with(&format!("sasurahime v{VERSION}")),
@@ -314,7 +299,7 @@ fn yes_flag_shows_detect_progress() {
     for tool in &[
         "uv", "brew", "mise", "bun", "go", "pip", "npm", "yarn", "pnpm",
     ] {
-        install_fake_tool(&bin_dir, tool);
+        install_fake_tool(&bin_dir, tool, false);
     }
 
     let original_path = std::env::var("PATH").unwrap_or_default();
@@ -325,9 +310,7 @@ fn yes_flag_shows_detect_progress() {
         .output()
         .unwrap();
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let combined = format!("{stdout}{stderr}");
+    let combined = combined_output(&output);
     assert!(
         combined.contains("Scan complete"),
         "scan progress message must appear in --yes output, got combined: {combined}"
@@ -376,7 +359,7 @@ fn clean_uv_subcommand_shows_spinner() {
     let bin_dir = tmp.path().join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
 
-    install_fake_tool(&bin_dir, "uv");
+    install_fake_tool(&bin_dir, "uv", false);
 
     let original_path = std::env::var("PATH").unwrap_or_default();
     let output = sasurahime(tmp.path())
@@ -385,9 +368,7 @@ fn clean_uv_subcommand_shows_spinner() {
         .output()
         .unwrap();
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let combined = format!("{stdout}{stderr}");
+    let combined = combined_output(&output);
     assert!(combined.contains("Cleaning"), "combined: {combined}");
     assert!(combined.contains("uv"), "combined: {combined}");
 }
@@ -482,7 +463,7 @@ fn yes_permanent_abort_at_confirmation_exits_non_zero() {
     for tool in &[
         "uv", "brew", "mise", "bun", "go", "pip", "npm", "yarn", "pnpm",
     ] {
-        install_fake_tool(&bin_dir, tool);
+        install_fake_tool(&bin_dir, tool, false);
     }
 
     let original_path = std::env::var("PATH").unwrap_or_default();

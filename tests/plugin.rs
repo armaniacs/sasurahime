@@ -1,21 +1,8 @@
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
-use std::process::Command;
 use tempfile::TempDir;
 
-fn sasurahime(home: &std::path::Path, path: &str) -> Command {
-    let bin = env!("CARGO_BIN_EXE_sasurahime");
-    let mut cmd = Command::new(bin);
-    cmd.env("HOME", home);
-    cmd.env("PATH", path);
-    cmd
-}
-
-fn install_plugin(dir: &std::path::Path, name: &str, body: &str) {
-    let plugin = dir.join(name);
-    fs::write(&plugin, body).unwrap();
-    fs::set_permissions(&plugin, fs::Permissions::from_mode(0o755)).unwrap();
-}
+mod common;
+use common::{install_plugin, sasurahime_std_with_path as sasurahime};
 
 fn good_plugin_body() -> &'static str {
     "#!/bin/sh\nif [ \"$1\" = \"scan\" ]; then echo '{\"status\":\"pruneable\",\"bytes\":512}'; exit 0; fi\nexit 0\n"

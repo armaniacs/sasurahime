@@ -21,75 +21,14 @@
 // pinned by the RecordingRunner tests in src/hint/mod.rs.
 
 use std::fs;
-use std::process::Command;
 use tempfile::TempDir;
 
-fn sasurahime(home: &std::path::Path) -> Command {
-    let bin = env!("CARGO_BIN_EXE_sasurahime");
-    let mut cmd = Command::new(bin);
-    cmd.env("HOME", home);
-    cmd.env("PATH", "/usr/bin:/bin");
-    cmd
-}
-
-fn combined_output(output: &std::process::Output) -> String {
-    format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    )
-}
-
-/// 2 MB of debris in a KNOWN_ENTRIES directory, a multiple of the 4096-byte
-/// APFS page so `format::dir_size` (st_blocks × 512) measures it exactly —
-/// comfortably above the 1 MB log threshold.
-const DEBRIS_BYTES: usize = 2_097_152;
-
-/// Creates debris for the no-quit "Diagnostic Reports" hint entry
-/// (~/Library/Logs/DiagnosticReports, threshold 1 MB).
-fn make_diagnostic_reports(home: &std::path::Path) -> std::path::PathBuf {
-    let dir = home.join("Library/Logs/DiagnosticReports");
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("crash-report.ips"), vec![0u8; DEBRIS_BYTES]).unwrap();
-    dir
-}
-
-/// Creates debris for the no-quit "Crash Reporter logs" hint entry
-/// (~/Library/Logs/CrashReporter, threshold 1 MB).
-fn make_crash_reporter_logs(home: &std::path::Path) -> std::path::PathBuf {
-    let dir = home.join("Library/Logs/CrashReporter");
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("crash-reporter.log"), vec![0u8; DEBRIS_BYTES]).unwrap();
-    dir
-}
-
-/// Creates `size_bytes` of debris for the no-quit "Diagnostic Reports" hint
-/// entry (~/Library/Logs/DiagnosticReports, threshold 1 MB), a multiple of
-/// the 4096-byte APFS page so `format::dir_size` (st_blocks × 512) measures
-/// it exactly.
-fn make_diagnostic_reports_with_bytes(
-    home: &std::path::Path,
-    size_bytes: usize,
-) -> std::path::PathBuf {
-    let dir = home.join("Library/Logs/DiagnosticReports");
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("crash-report.ips"), vec![0u8; size_bytes]).unwrap();
-    dir
-}
-
-/// Creates `size_bytes` of debris in a KNOWN_ENTRIES log directory
-/// (~/Library/Logs/<log_dir>, threshold 1 MB), a multiple of the 4096-byte
-/// APFS page so `format::dir_size` (st_blocks × 512) measures it exactly.
-fn make_log_dir_debris(
-    home: &std::path::Path,
-    log_dir: &str,
-    size_bytes: usize,
-) -> std::path::PathBuf {
-    let dir = home.join("Library/Logs").join(log_dir);
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("debris.log"), vec![0u8; size_bytes]).unwrap();
-    dir
-}
+mod common;
+use common::{
+    combined_output, make_crash_reporter_logs, make_diagnostic_reports,
+    make_diagnostic_reports_with_bytes, make_log_dir_debris, sasurahime_std as sasurahime,
+    HINTS_DEBRIS_BYTES as DEBRIS_BYTES,
+};
 
 #[test]
 fn clean_hints_deletes_hint_debris_and_writes_one_history_row() {

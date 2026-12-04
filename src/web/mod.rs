@@ -10,7 +10,7 @@
 //! - `server`: tiny_http worker pool, SSE streaming, confirm dispatch.
 //! - `assets`: embedded frontend bundle and route table.
 //!
-//! `refresh_snapshot` (api.rs) is the only Web user of
+//! `refresh_snapshot` (api/snapshot.rs) is the only Web user of
 //! `scanner::scan_json_document`: the background thread rebuilds the
 //! snapshot through it, and the scan view/export handlers read the
 //! snapshot only.

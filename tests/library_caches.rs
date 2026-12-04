@@ -1,12 +1,8 @@
-use assert_cmd::Command;
 use std::fs;
 use tempfile::TempDir;
 
-fn sasurahime(home: &std::path::Path) -> Command {
-    let mut cmd = Command::cargo_bin("sasurahime").unwrap();
-    cmd.env("HOME", home).env("PATH", "/usr/bin:/bin");
-    cmd
-}
+mod common;
+use common::sasurahime;
 
 fn put(home: &std::path::Path, name: &str, bytes: usize) {
     let d = home.join("Library/Caches").join(name);

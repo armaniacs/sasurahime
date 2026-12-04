@@ -2,39 +2,12 @@ use assert_cmd::Command;
 use std::fs;
 use tempfile::TempDir;
 
-fn sasurahime(home: &std::path::Path) -> Command {
-    let mut cmd = Command::cargo_bin("sasurahime").unwrap();
-    cmd.env("HOME", home);
-    cmd.env("PATH", "/usr/bin:/bin");
-    cmd
-}
-
-/// Installs a fake tool that appends its args to `bin_dir/calls_<name>.txt`.
-fn install_fake_tool(bin_dir: &std::path::Path, name: &str) {
-    let calls_file = bin_dir.join(format!("calls_{name}.txt"));
-    let script = format!(
-        "#!/bin/sh\necho \"$@\" >> \"{}\"\nexit 0\n",
-        calls_file.display()
-    );
-    let path = bin_dir.join(name);
-    fs::write(&path, &script).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-}
-
-fn recorded_calls(bin_dir: &std::path::Path, name: &str) -> String {
-    fs::read_to_string(bin_dir.join(format!("calls_{name}.txt"))).unwrap_or_default()
-}
-
 #[test]
 fn clean_bun_calls_pm_cache_rm() {
     let tmp = TempDir::new().unwrap();
     let bin_dir = tmp.path().join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
-    install_fake_tool(&bin_dir, "bun");
+    install_fake_tool(&bin_dir, "bun", true);
 
     let original_path = std::env::var("PATH").unwrap_or_default();
     let output = sasurahime(tmp.path())
@@ -47,6 +20,9 @@ fn clean_bun_calls_pm_cache_rm() {
 }
 
 use rstest::rstest;
+
+mod common;
+use common::{combined_output, install_fake_tool, recorded_calls, sasurahime};
 
 #[rstest]
 #[case("bun", "/usr/bin:/bin", true)]
@@ -88,7 +64,7 @@ fn clean_go_calls_clean_cache() {
     let tmp = TempDir::new().unwrap();
     let bin_dir = tmp.path().join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
-    install_fake_tool(&bin_dir, "go");
+    install_fake_tool(&bin_dir, "go", true);
 
     let original_path = std::env::var("PATH").unwrap_or_default();
     let output = sasurahime(tmp.path())
@@ -110,7 +86,7 @@ fn clean_pip_calls_cache_purge() {
     let tmp = TempDir::new().unwrap();
     let bin_dir = tmp.path().join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
-    install_fake_tool(&bin_dir, "pip");
+    install_fake_tool(&bin_dir, "pip", true);
 
     let original_path = std::env::var("PATH").unwrap_or_default();
     let output = sasurahime(tmp.path())
@@ -149,7 +125,7 @@ fn clean_caches_continues_past_missing_tools() {
     let bin_dir = tmp.path().join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
     // Only install bun; go/pip/npm/yarn/pnpm are absent
-    install_fake_tool(&bin_dir, "bun");
+    install_fake_tool(&bin_dir, "bun", true);
 
     let original_path = std::env::var("PATH").unwrap_or_default();
     let output = sasurahime(tmp.path())
@@ -308,7 +284,7 @@ fn clean_bun_dry_run_does_not_invoke_tool() {
     let tmp = TempDir::new().unwrap();
     let bin_dir = tmp.path().join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
-    install_fake_tool(&bin_dir, "bun");
+    install_fake_tool(&bin_dir, "bun", true);
 
     let original_path = std::env::var("PATH").unwrap_or_default();
     let output = sasurahime(tmp.path())
@@ -358,7 +334,7 @@ fn clean_colima_calls_prune_all() {
     let tmp = TempDir::new().unwrap();
     let bin_dir = tmp.path().join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
-    install_fake_tool(&bin_dir, "colima");
+    install_fake_tool(&bin_dir, "colima", true);
     fs::create_dir_all(tmp.path().join(".colima/_lima/colima")).unwrap();
     fs::write(tmp.path().join(".colima/_lima/colima/dummy.img"), b"x").unwrap();
 
@@ -382,7 +358,7 @@ fn clean_colima_dry_run_does_not_invoke() {
     let tmp = TempDir::new().unwrap();
     let bin_dir = tmp.path().join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
-    install_fake_tool(&bin_dir, "colima");
+    install_fake_tool(&bin_dir, "colima", true);
     fs::create_dir_all(tmp.path().join(".colima/_lima/colima")).unwrap();
 
     let original_path = std::env::var("PATH").unwrap_or_default();
@@ -460,7 +436,7 @@ fn clean_gem_calls_cleanup() {
     let tmp = TempDir::new().unwrap();
     let bin_dir = tmp.path().join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
-    install_fake_tool(&bin_dir, "gem");
+    install_fake_tool(&bin_dir, "gem", true);
 
     let original_path = std::env::var("PATH").unwrap_or_default();
     let output = sasurahime(tmp.path())
@@ -482,7 +458,7 @@ fn clean_bundle_calls_clean() {
     let tmp = TempDir::new().unwrap();
     let bin_dir = tmp.path().join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
-    install_fake_tool(&bin_dir, "bundle");
+    install_fake_tool(&bin_dir, "bundle", true);
 
     let original_path = std::env::var("PATH").unwrap_or_default();
     let output = sasurahime(tmp.path())
@@ -501,7 +477,7 @@ fn clean_dotnet_calls_nuget_locals_clear() {
     let tmp = TempDir::new().unwrap();
     let bin_dir = tmp.path().join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
-    install_fake_tool(&bin_dir, "dotnet");
+    install_fake_tool(&bin_dir, "dotnet", true);
 
     let original_path = std::env::var("PATH").unwrap_or_default();
     let output = sasurahime(tmp.path())
@@ -523,7 +499,7 @@ fn clean_colima_runs_prune_then_fstrim() {
     let tmp = TempDir::new().unwrap();
     let bin_dir = tmp.path().join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
-    install_fake_tool(&bin_dir, "colima");
+    install_fake_tool(&bin_dir, "colima", true);
 
     let original_path = std::env::var("PATH").unwrap_or_default();
     let output = sasurahime(tmp.path())
@@ -596,11 +572,7 @@ fn clean_all_include_manual_refuses_colima_fallback_on_non_tty() {
         "a refusal is a skip, not a failure, exit code: {:?}",
         output.status.code()
     );
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let combined = combined_output(&output);
     assert!(
         combined.contains("[colima] not a terminal"),
         "colima must be refused with the standard remedy, got:\n{combined}"

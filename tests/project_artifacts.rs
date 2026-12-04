@@ -1,23 +1,8 @@
 use std::fs;
-use std::process::Command;
 use tempfile::TempDir;
 
-fn sasurahime(home: &std::path::Path) -> Command {
-    let bin = env!("CARGO_BIN_EXE_sasurahime");
-    let mut cmd = Command::new(bin);
-    cmd.env("HOME", home);
-    cmd.env("PATH", "/usr/bin:/bin");
-    cmd
-}
-
-fn make_old(path: &std::path::Path) {
-    let status = Command::new("touch")
-        .args(["-t", "202001010000"])
-        .arg(path)
-        .status()
-        .expect("touch available on macOS");
-    assert!(status.success());
-}
+mod common;
+use common::{combined_output, sasurahime_std as sasurahime, set_old_mtime as make_old};
 
 fn make_old_project(home: &std::path::Path, name: &str) -> std::path::PathBuf {
     let project = home.join("Playground").join(name);
@@ -72,11 +57,7 @@ fn clean_project_artifacts_dry_run_reports_without_deleting() {
         .output()
         .unwrap();
     assert!(output.status.success());
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let combined = combined_output(&output);
     assert!(
         combined.contains("[dry-run] would remove:"),
         "the dry-run plan must be shown, got:\n{combined}"
@@ -101,11 +82,7 @@ fn clean_project_artifacts_removes_stale_artifacts() {
         .output()
         .unwrap();
     assert!(output.status.success());
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let combined = combined_output(&output);
     assert!(
         !project.join("node_modules").exists(),
         "stale artifacts must be removed, got:\n{combined}"
@@ -132,11 +109,7 @@ fn recent_projects_are_excluded_with_a_reason() {
         .output()
         .unwrap();
     assert!(output.status.success());
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let combined = combined_output(&output);
     assert!(
         recent.join("node_modules").exists(),
         "recent projects must not be touched, got:\n{combined}"
@@ -186,11 +159,7 @@ fn yes_does_not_run_project_artifacts() {
         .output()
         .unwrap();
     assert!(output.status.success());
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let combined = combined_output(&output);
     assert!(
         combined.contains("project-artifacts (Manual)"),
         "--yes must list project-artifacts as skipped with its classification, got:\n{combined}"
@@ -225,11 +194,7 @@ fn config_roots_and_recency_are_honored() {
         .output()
         .unwrap();
     assert!(output.status.success());
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let combined = combined_output(&output);
     assert!(
         !project.join("node_modules").exists(),
         "the configured root must be scanned, got:\n{combined}"

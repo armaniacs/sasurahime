@@ -1,13 +1,8 @@
-use assert_cmd::Command;
 use std::fs;
 use tempfile::TempDir;
 
-fn sasurahime(home: &std::path::Path) -> Command {
-    let mut cmd = Command::cargo_bin("sasurahime").unwrap();
-    cmd.env("HOME", home);
-    cmd.env("PATH", "/usr/bin:/bin");
-    cmd
-}
+mod common;
+use common::sasurahime;
 
 /// Creates a fake `brew` script that prints a known "freed" message and exits 0.
 fn install_fake_brew(bin_dir: &std::path::Path, dry_run_output: &str) {

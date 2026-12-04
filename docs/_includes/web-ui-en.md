@@ -89,6 +89,15 @@ different browser, or use the CLI.
 
 ---
 
+## Cleanups are recorded the same way, whichever route you use
+
+Real deletions from the web UI — a confirmed job or a delete in the
+explore tab — are written to the same on-disk history the CLI records,
+so `sasurahime stats` and the history tab count both routes together.
+Dry-run previews and failed or cancelled jobs leave no history entry.
+
+---
+
 ## Try a policy before saving it
 
 The **policy preview** lets you test unattended-cleanup thresholds

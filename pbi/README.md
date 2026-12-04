@@ -129,6 +129,30 @@ pbi-backlog-prioritizer で起票した 2 PBI を worktree 隔離の並列クロ
 | 04 | scan-cache テストリセットの決定化 | lock なし swap 設計（get_or_init → Mutex 内 swap）。境界トリガー（グローバルを触るテスト 2 本目で lock 再判断）を doc に記録。`--lib scan_cache` 連続 10 回 green |
 | 05 | stage 3 統合 | report_single_target で表示 5 家族を 1 所有者化（BatchOptions 全面移行 + 小関数群移設）。round 7 契約文言を「統合機構 plus stage 3」に修正、#6 は意図的な非対称、stage-3 trap source pin 新設 |
 
+## 大局的コード改善 round 12（2026-12-03、全 7 PBI 完了・アーカイブ済み）
+
+継続ラウンド（差分スコープ: round 10 以降の追加コード + 発火済みトリガー）。web モジュール
+（約 2 万行・round 10 後に追加）を主対象に大局レビューを実施し、7 候補を RICE 採点。
+進行中 PBI `2026-12-02-02`（ai-agents 3 ツール追加）は前提整備（02）のみ今回実装と裁定。
+台帳: `2026-12-03-00-backlog-holistic-round12.md`。
+最終ゲート: cargo test **1632 passed**（1615 → 1632 単調増加）・clippy 0・fmt clean・build ok。
+最終全体レビュー: close after fixes（コード修正 0 件・Critical/Important 0 件）。
+C3 は「Web ジョブ記録ゼロ」が誤測定と判明したため、実残の explore 単一所有者化として着地（台帳経過記録参照）。
+
+| PBI | タイトル | RICE | 結果 |
+|:---:|---------|:----:|------|
+| 01 | web クリーン完了後処理の 1 所有者化 | 2.5 | ✅ `5052481`（api.rs +469/−320・finish_clean_outcome + run_with_heartbeat） |
+| 02 | ai_agents に agent テーブル seam | 5.0 | ✅ `a6bdec4`（AgentTarget/AgentShapes・age.rs 1 所有者・+8 テスト） |
+| 03 | tests/common 設立と fixture 統合 | 4.0 | ✅ `017245d`（44 ファイル +476/−1012・8 クラスタ統合） |
+| 04 | views.js 分割と監視ライフサイクル統合 | 1.1 | ✅ `5b780d8`（4240 → 192 行 + 13 モジュール・watch 1 ファクトリ） |
+| 05 | Web ジョブの履歴記録と explore 迂回解消 | 8.0 | ✅ `e8dbc5f`（前提訂正あり・explore 統合 + 記録 pin 6 件・+6 テスト） |
+| 06 | web/api.rs の責務分割 | 1.6 | ✅ `a2b74cc`（6214 → 858 行 + api/ 7 モジュール・TOML golden 3 件） |
+| 07 | graphify-out 再生成 | 2.0 | ✅ `graphify update .` 実行・ビルド元 = HEAD 一致（コミット不要） |
+
+実行順: Batch 1（01∥02∥03∥04 並列）→ Batch 2（05）→ Batch 3（06）→ Batch 4（07 + 最終ゲート）。
+次ラウンド繰り越し: `api/validation.rs` 分割・server.rs `pending_chunk` 統合（ともに低優先度・トリガー付き）、
+`build_snapshot` serialize→parse 往復、PBI 04 手動確認 5 項目（ユーザー作業）。
+
 ## 未着手のバックログ
 
 なし。2026-10-22 / 2026-10-23 の各一覧の PBI はすべて実装済みで

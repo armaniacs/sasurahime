@@ -1,6 +1,9 @@
 use assert_cmd::Command;
 use tempfile::TempDir;
 
+mod common;
+use common::combined_output;
+
 /// Minimal E2E test: the CLI entry point for apfs-snapshot parses correctly
 /// and exits without crashing, regardless of whether tmutil is available.
 #[test]
@@ -40,11 +43,7 @@ fn clean_apfs_snapshot_restricted_path_does_not_crash() {
         String::from_utf8_lossy(&output.stderr)
     );
     // Snapshot count decides the message: none -> stdout, some -> stderr
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let combined = combined_output(&output);
     assert!(
         combined.contains("not found")
             || combined.contains("not a terminal")
@@ -95,11 +94,7 @@ fn thin_dry_run_prints_the_plan_without_calling_tmutil() {
         .output()
         .unwrap();
     assert!(output.status.success());
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let combined = combined_output(&output);
     assert!(
         combined.contains("tmutil thinlocalsnapshots / 10000000000 2"),
         "the exact tmutil argument list must be in the plan, got:\n{combined}"
@@ -142,11 +137,7 @@ fn thin_urgency_4_never_runs_without_confirmation() {
         .output()
         .unwrap();
     assert!(output.status.success());
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let combined = combined_output(&output);
     assert!(
         combined.contains("Urgency 4 interrupts running backups"),
         "the backup-interruption warning must be shown, got:\n{combined}"
@@ -176,11 +167,7 @@ fn thin_rejects_unparseable_sizes() {
         !output.status.success(),
         "an unparseable size must fail with an error"
     );
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let combined = combined_output(&output);
     assert!(
         combined.contains("cannot parse size"),
         "the error must explain the expected format, got:\n{combined}"
@@ -213,11 +200,7 @@ fn all_and_thin_together_fail_loudly_without_running_tmutil() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let combined = combined_output(&output);
     assert!(
         combined.contains("mutually exclusive"),
         "the error must name the conflict, got:\n{combined}"
@@ -246,11 +229,7 @@ fn urgency_without_thin_fails_loudly() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let combined = combined_output(&output);
     assert!(
         combined.contains("--urgency requires --thin"),
         "the error must point at the missing flag, got:\n{combined}"

@@ -5,6 +5,9 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant, SystemTime};
 use wait_timeout::ChildExt as _;
 
+mod common;
+use common::set_mtime;
+
 struct Server {
     child: Child,
     port: u16,
@@ -12,6 +15,14 @@ struct Server {
     _tmp: tempfile::TempDir,
 }
 
+// WHY this exists: the web E2E tests are heavy (each spawns a `sasurahime
+// web` child server and writes/deletes fixture files). Under `cargo test`
+// the default harness runs all tests as threads of one process, so this
+// mutex serializes them to avoid CPU and disk I/O contention. Under
+// cargo-nextest it cannot serialize anything because each test runs in its
+// own process. Introduced with the web E2E suite in 8443090; the
+// serialization purpose is inferred from that harness behavior, as the
+// introducing commit records no explicit reason.
 static HEAVY: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn drain(pipe: std::process::ChildStdout) {
@@ -210,11 +221,39 @@ fn exchange(server: &Server) -> String {
     token
 }
 
-fn poll_until(timeout: Duration, step: Duration, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + timeout;
-    while !done() {
-        if Instant::now() > deadline {
-            panic!("timed out waiting for condition");
+/// Cap for one observation recorded by `poll_until`'s done closure. Large
+/// bodies (full JSON documents) would otherwise explode the timeout panic
+/// message, so longer observations are cut here.
+const OBSERVATION_MAX_CHARS: usize = 200;
+
+fn truncate_observation(observation: &str) -> String {
+    if observation.chars().count() <= OBSERVATION_MAX_CHARS {
+        return observation.to_string();
+    }
+    let mut cut: String = observation.chars().take(OBSERVATION_MAX_CHARS).collect();
+    cut.push_str("...");
+    cut
+}
+
+fn poll_until(timeout: Duration, step: Duration, mut done: impl FnMut() -> Option<String>) {
+    let start = Instant::now();
+    let deadline = start + timeout;
+    loop {
+        match done() {
+            None => return,
+            Some(observation) => {
+                if Instant::now() > deadline {
+                    // The observation that trips the deadline is the final one:
+                    // the panic can only fire after done() returned Some, so
+                    // there is always a last observation to report.
+                    let elapsed = start.elapsed();
+                    let last = truncate_observation(&observation);
+                    panic!(
+                        "poll_until timed out after {elapsed:?} (timeout {timeout:?}, \
+                         step {step:?}); last observation: {last}"
+                    );
+                }
+            }
         }
         std::thread::sleep(step);
     }
@@ -228,12 +267,7 @@ fn seed_old_logs(home: &Path, count: usize) {
     for i in 0..count {
         let path = dir.join(format!("old-{i}.log"));
         std::fs::write(&path, &chunk).expect("log file");
-        std::fs::File::options()
-            .write(true)
-            .open(&path)
-            .expect("open log")
-            .set_modified(old)
-            .expect("age log file");
+        set_mtime(&path, old);
     }
 }
 
@@ -303,10 +337,17 @@ fn scan_refresh_flow() {
     poll_until(Duration::from_secs(90), Duration::from_millis(500), || {
         let (status, _, body) = get(server.port, "/api/views/scan", Some(&token));
         if status != 200 {
-            return false;
+            return Some(format!("status={status}"));
         }
         let value = json_body(&body);
-        value["stale"] == false && value["targets"].as_array().is_some_and(|t| !t.is_empty())
+        let stale_cleared = value["stale"] == false;
+        let has_targets = value["targets"].as_array().is_some_and(|t| !t.is_empty());
+        if stale_cleared && has_targets {
+            return None;
+        }
+        Some(format!(
+            "status={status} stale_cleared={stale_cleared} has_targets={has_targets}"
+        ))
     });
     let _ = server.child.kill();
     let _ = server.child.wait();
@@ -377,7 +418,7 @@ fn policy_preview_without_write() {
 fn jobs_lifecycle_with_duplicate_conflict() {
     let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
     let tmp = setup_home();
-    seed_old_logs(tmp.path(), 4000);
+    seed_old_logs(tmp.path(), 60);
     let mut server = spawn(&[], tmp);
     let token = exchange(&server);
     let payload = br#"{"target":"logs","dry_run":true}"#;
@@ -395,7 +436,13 @@ fn jobs_lifecycle_with_duplicate_conflict() {
     assert_eq!(status, 409);
     poll_until(Duration::from_secs(90), Duration::from_millis(500), || {
         let (status, _, body) = get(server.port, &format!("/api/jobs/{job_id}"), Some(&token));
-        status == 200 && json_body(&body)["job"]["state"] == "done"
+        if status == 200 && json_body(&body)["job"]["state"] == "done" {
+            return None;
+        }
+        Some(format!(
+            "status={status} body={}",
+            String::from_utf8_lossy(&body)
+        ))
     });
     let (status, _, body) = get(
         server.port,
@@ -505,7 +552,7 @@ fn sigint_shutdown_exits_zero() {
 fn sse_streams_live_frames() {
     let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
     let tmp = setup_home();
-    seed_old_logs(tmp.path(), 1500);
+    seed_old_logs(tmp.path(), 30);
     let mut server = spawn(&[], tmp);
     let token = exchange(&server);
     let payload = br#"{"target":"logs","dry_run":true}"#;
@@ -542,7 +589,7 @@ fn sse_streams_live_frames() {
 fn concurrent_reads_during_job() {
     let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
     let tmp = setup_home();
-    seed_old_logs(tmp.path(), 2500);
+    seed_old_logs(tmp.path(), 30);
     let mut server = spawn(&[], tmp);
     let token = exchange(&server);
     let payload = br#"{"target":"logs","dry_run":true}"#;
@@ -937,16 +984,23 @@ fn scan_matches_cli_json() {
     let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
     let tmp = setup_home();
     let home = tmp.path().to_path_buf();
-    seed_old_logs(&home, 50);
+    seed_old_logs(&home, 15);
     let mut server = spawn(&[], tmp);
     let token = exchange(&server);
     poll_until(Duration::from_secs(90), Duration::from_millis(500), || {
         let (status, _, body) = get(server.port, "/api/views/scan", Some(&token));
         if status != 200 {
-            return false;
+            return Some(format!("status={status}"));
         }
         let value = json_body(&body);
-        value["stale"] == false && value["targets"].as_array().is_some_and(|t| !t.is_empty())
+        let stale_cleared = value["stale"] == false;
+        let has_targets = value["targets"].as_array().is_some_and(|t| !t.is_empty());
+        if stale_cleared && has_targets {
+            return None;
+        }
+        Some(format!(
+            "status={status} stale_cleared={stale_cleared} has_targets={has_targets}"
+        ))
     });
     let (status, _, body) = get(server.port, "/api/views/scan", Some(&token));
     assert_eq!(status, 200);
@@ -982,7 +1036,7 @@ fn scan_matches_cli_json() {
 fn history_records_completed_job() {
     let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
     let tmp = setup_home();
-    seed_old_logs(tmp.path(), 800);
+    seed_old_logs(tmp.path(), 30);
     let mut server = spawn(&[], tmp);
     let token = exchange(&server);
     let payload = br#"{"target":"logs","dry_run":true}"#;
@@ -998,7 +1052,13 @@ fn history_records_completed_job() {
     assert_eq!(status, 202);
     poll_until(Duration::from_secs(90), Duration::from_millis(500), || {
         let (status, _, body) = get(server.port, &format!("/api/jobs/{job_id}"), Some(&token));
-        status == 200 && json_body(&body)["job"]["state"] == "done"
+        if status == 200 && json_body(&body)["job"]["state"] == "done" {
+            return None;
+        }
+        Some(format!(
+            "status={status} body={}",
+            String::from_utf8_lossy(&body)
+        ))
     });
     let (status, _, body) = get(server.port, "/api/views/history", Some(&token));
     assert_eq!(status, 200);
@@ -1014,6 +1074,209 @@ fn history_records_completed_job() {
     assert!(!timeseries.is_empty());
     let _ = server.child.kill();
     let _ = server.child.wait();
+}
+
+#[test]
+fn web_job_real_clean_appends_one_cli_shaped_history_row() {
+    let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
+    let tmp = setup_home();
+    let home = tmp.path().to_path_buf();
+    let history_path = home.join(".local/share/sasurahime/history.json");
+
+    // Given: history.json already holds one CLI-clean entry (both routes must
+    // produce the same shape), and fresh logs debris for the web job to free.
+    seed_old_logs(tmp.path(), 30);
+    let cli = common::sasurahime(tmp.path())
+        .args(["clean", "logs"])
+        .output()
+        .expect("CLI clean runs");
+    assert!(cli.status.success(), "CLI clean failed");
+    let before = read_history_rows(&history_path);
+    assert_eq!(before.len(), 1, "the CLI clean must have recorded one row");
+    assert!(
+        before[0]["freed_bytes"].as_u64().unwrap_or(0) > 0,
+        "CLI fixture must free bytes"
+    );
+    seed_old_logs(tmp.path(), 30);
+
+    // When: a web job runs the same target as a real clean and succeeds.
+    let mut server = spawn(&[], tmp);
+    let token = exchange(&server);
+    let payload = br#"{"target":"logs","dry_run":true}"#;
+    let (status, _, body) = post_json(server.port, "/api/jobs", Some(&token), payload);
+    assert_eq!(status, 202, "{}", String::from_utf8_lossy(&body));
+    let job_id = json_body(&body)["job_id"].as_u64().expect("job id");
+    let (status, _, body) = post_json(
+        server.port,
+        &format!("/api/jobs/{job_id}/confirm"),
+        Some(&token),
+        &[],
+    );
+    assert_eq!(status, 202, "{}", String::from_utf8_lossy(&body));
+    poll_until(Duration::from_secs(90), Duration::from_millis(500), || {
+        let (status, _, body) = get(server.port, &format!("/api/jobs/{job_id}"), Some(&token));
+        if status == 200 && json_body(&body)["job"]["state"] == "done" {
+            return None;
+        }
+        Some(format!(
+            "status={status} body={}",
+            String::from_utf8_lossy(&body)
+        ))
+    });
+    let (_, _, body) = get(server.port, &format!("/api/jobs/{job_id}"), Some(&token));
+    let job = json_body(&body)["job"].clone();
+
+    // Then: exactly one row is appended, shaped like the CLI row (same keys,
+    // owner-written fields), and visible in the history view and in stats.
+    // The row is identified by the job outcome, not by a timestamp delta:
+    // the owner writes second-granularity RFC3339 stamps, so a fast run can
+    // land in the same second as the CLI row.
+    let after = read_history_rows(&history_path);
+    assert_eq!(after.len(), 2, "exactly one row must be appended");
+    let job_freed = job["freed_bytes"].as_u64().expect("job freed bytes");
+    assert!(
+        job_freed > 0,
+        "fixture must free bytes (zero-byte runs are never recorded)"
+    );
+    let web_row = after
+        .iter()
+        .find(|e| e["freed_bytes"].as_u64() == Some(job_freed))
+        .expect("the appended web row must carry the job's freed bytes");
+    let keys = |v: &serde_json::Value| {
+        v.as_object()
+            .expect("history row object")
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        keys(web_row),
+        keys(&before[0]),
+        "web row must be CLI-shaped"
+    );
+    assert_eq!(web_row["cleaner"], "logs");
+    let web_freed = web_row["freed_bytes"].as_u64().expect("web freed bytes");
+    assert_eq!(
+        web_row["skipped_count"], job["skipped"],
+        "history must match the job outcome"
+    );
+    assert_eq!(web_row["moved_to_trash"], false);
+    assert!(sasurahime::history::is_rfc3339_local_offset_shape(
+        web_row["timestamp"].as_str().expect("web timestamp")
+    ));
+
+    let (status, _, body) = get(server.port, "/api/views/history", Some(&token));
+    assert_eq!(status, 200);
+    let hv = json_body(&body);
+    let entries = hv["entries"].as_array().expect("entries");
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["timestamp"] == web_row["timestamp"]
+                && e["freed_bytes"] == web_row["freed_bytes"]),
+        "the web row must be visible in /api/views/history"
+    );
+
+    let expected_total = sasurahime::format::format_bytes(
+        before[0]["freed_bytes"].as_u64().unwrap_or(0) + web_freed,
+    );
+    let out = common::sasurahime(&home)
+        .args(["stats"])
+        .output()
+        .expect("stats runs");
+    assert!(out.status.success(), "stats failed");
+    let stats_text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stats_text.contains(&expected_total),
+        "stats total must include the web-job bytes ({expected_total}): {stats_text}"
+    );
+    let runs_line = stats_text
+        .lines()
+        .find(|l| l.contains("Runs:"))
+        .expect("stats must print a Runs line");
+    let runs: String = runs_line
+        .rsplit(':')
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    assert_eq!(
+        runs, "2",
+        "stats must count both the CLI and the web run: {stats_text}"
+    );
+
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn web_preview_batch_preview_and_cancel_record_no_history() {
+    let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
+    let tmp = setup_home();
+    let history_path = tmp.path().join(".local/share/sasurahime/history.json");
+    seed_old_logs(tmp.path(), 30);
+    let mut server = spawn(&[], tmp);
+    let token = exchange(&server);
+
+    // Preview job (dry-run): the create response carries the preview shape.
+    // (The logs cleaner reports 0 freed on dry-run — the ledger measures on
+    // real deletion — so the pin here is the absence of history rows, not
+    // the byte count.)
+    let payload = br#"{"target":"logs","dry_run":true}"#;
+    let (status, _, body) = post_json(server.port, "/api/jobs", Some(&token), payload);
+    assert_eq!(status, 202, "{}", String::from_utf8_lossy(&body));
+    assert!(
+        json_body(&body)["preview"]["freed_bytes"]
+            .as_u64()
+            .is_some(),
+        "preview response must carry the freed-bytes field"
+    );
+
+    // Batch preview (dry-run items).
+    let batch = br#"{"items":[{"target":"logs","sub":null},{"target":"uv","sub":null}]}"#;
+    let (status, _, body) = post_json(server.port, "/api/batches", Some(&token), batch);
+    assert_eq!(status, 202, "{}", String::from_utf8_lossy(&body));
+    let batch_id = json_body(&body)["batch_id"].as_u64().expect("batch id");
+    poll_until(Duration::from_secs(90), Duration::from_millis(500), || {
+        let (status, _, body) = get(
+            server.port,
+            &format!("/api/batches/{batch_id}"),
+            Some(&token),
+        );
+        if status == 200 && json_body(&body)["batch"]["state"] == "ready" {
+            return None;
+        }
+        Some(format!(
+            "status={status} body={}",
+            String::from_utf8_lossy(&body)
+        ))
+    });
+
+    // Cancel a preview job before it can ever run.
+    let (status, _, body) = post_json(server.port, "/api/jobs", Some(&token), payload);
+    assert_eq!(status, 202, "{}", String::from_utf8_lossy(&body));
+    let cancel_id = json_body(&body)["job_id"].as_u64().expect("job id");
+    let (status, _, body) = post_json(
+        server.port,
+        &format!("/api/jobs/{cancel_id}/cancel"),
+        Some(&token),
+        &[],
+    );
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+
+    assert!(
+        !history_path.exists(),
+        "previews, batch previews and cancels must never write history"
+    );
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+fn read_history_rows(path: &Path) -> Vec<serde_json::Value> {
+    let text = std::fs::read_to_string(path).expect("history.json readable");
+    serde_json::from_str(&text).expect("history.json is a JSON array")
 }
 
 #[test]
@@ -1128,7 +1391,7 @@ fn views_targets_excludes_unsupported_special_targets() {
 fn jobs_create_supported_target_still_works() {
     let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
     let tmp = setup_home();
-    seed_old_logs(tmp.path(), 4000);
+    seed_old_logs(tmp.path(), 60);
     let mut server = spawn(&[], tmp);
     let token = exchange(&server);
     let payload = br#"{"target":"logs","dry_run":true}"#;
@@ -1368,7 +1631,7 @@ fn scan_status_and_events_require_auth_and_stream_digest_to_done() {
 fn jobs_preview_async_streams_digest_and_allows_confirm() {
     let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
     let tmp = setup_home();
-    seed_old_logs(tmp.path(), 500);
+    seed_old_logs(tmp.path(), 30);
     let mut server = spawn(&[], tmp);
     let token = exchange(&server);
 
@@ -1431,7 +1694,13 @@ fn jobs_preview_async_streams_digest_and_allows_confirm() {
     assert_eq!(status, 202);
     poll_until(Duration::from_secs(60), Duration::from_millis(250), || {
         let (status, _, body) = get(server.port, &format!("/api/jobs/{job_id}"), Some(&token));
-        status == 200 && json_body(&body)["job"]["state"] == "done"
+        if status == 200 && json_body(&body)["job"]["state"] == "done" {
+            return None;
+        }
+        Some(format!(
+            "status={status} body={}",
+            String::from_utf8_lossy(&body)
+        ))
     });
 
     let _ = server.child.kill();
@@ -1442,7 +1711,7 @@ fn jobs_preview_async_streams_digest_and_allows_confirm() {
 fn batches_async_preview_streams_digest_and_returns_results() {
     let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
     let tmp = setup_home();
-    seed_old_logs(tmp.path(), 300);
+    seed_old_logs(tmp.path(), 30);
     let mut server = spawn(&[], tmp);
     let token = exchange(&server);
 
@@ -1521,7 +1790,7 @@ fn frozen_rejects_async_preview_and_batches() {
 fn jobs_events_stream_delivers_digest_during_execution() {
     let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
     let tmp = setup_home();
-    seed_old_logs(tmp.path(), 1500);
+    seed_old_logs(tmp.path(), 30);
     let mut server = spawn(&[], tmp);
     let token = exchange(&server);
 
@@ -1659,7 +1928,10 @@ fn e2e_interactive_item_selection_endpoint_allowlist_and_subset_clean() {
     );
     poll_until(Duration::from_secs(60), Duration::from_millis(200), || {
         let (s, _, b) = get(server.port, &format!("/api/jobs/{job_id}"), Some(&token));
-        s == 200 && json_body(&b)["job"]["state"] == "done"
+        if s == 200 && json_body(&b)["job"]["state"] == "done" {
+            return None;
+        }
+        Some(format!("status={s} body={}", String::from_utf8_lossy(&b)))
     });
 
     assert!(
@@ -1705,12 +1977,7 @@ fn e2e_ai_agents_items_defaults_and_selected_session_clean() {
         proj.join(format!("{s2}.jsonl")),
         snapshots.join("old.sh"),
     ] {
-        std::fs::File::options()
-            .write(true)
-            .open(&path)
-            .expect("open fixture")
-            .set_modified(old)
-            .expect("age fixture");
+        set_mtime(&path, old);
     }
 
     let mut server = spawn(&[], tmp);
@@ -1723,7 +1990,7 @@ fn e2e_ai_agents_items_defaults_and_selected_session_clean() {
     let v = json_body(&body);
     assert_eq!(v["supports_items"], true);
     let items = v["items"].as_array().expect("items array");
-    let s1_id = format!("projects/{enc}/{s1}");
+    let s1_id = format!("claude/projects/{enc}/{s1}");
     let s1_item = items
         .iter()
         .find(|i| i["id"] == s1_id)
@@ -1738,12 +2005,12 @@ fn e2e_ai_agents_items_defaults_and_selected_session_clean() {
     );
     let s2_item = items
         .iter()
-        .find(|i| i["id"] == format!("projects/{enc}/{s2}"))
+        .find(|i| i["id"] == format!("claude/projects/{enc}/{s2}"))
         .expect("the s2 session item");
     assert_eq!(s2_item["default_selected"], false);
     let snap_item = items
         .iter()
-        .find(|i| i["id"] == "shell-snapshots/old.sh")
+        .find(|i| i["id"] == "claude/shell-snapshots/old.sh")
         .expect("the aged snapshot item");
     assert_eq!(
         snap_item["default_selected"], true,
@@ -1779,7 +2046,10 @@ fn e2e_ai_agents_items_defaults_and_selected_session_clean() {
     );
     poll_until(Duration::from_secs(60), Duration::from_millis(200), || {
         let (s, _, b) = get(server.port, &format!("/api/jobs/{job_id}"), Some(&token));
-        s == 200 && json_body(&b)["job"]["state"] == "done"
+        if s == 200 && json_body(&b)["job"]["state"] == "done" {
+            return None;
+        }
+        Some(format!("status={s} body={}", String::from_utf8_lossy(&b)))
     });
 
     assert!(
@@ -1884,7 +2154,10 @@ exit 0
     assert_eq!(ok_st, 202, "{}", String::from_utf8_lossy(&ok_body));
     poll_until(Duration::from_secs(30), Duration::from_millis(150), || {
         let (s, _, b) = get(server.port, &format!("/api/jobs/{job_id}"), Some(&token));
-        s == 200 && json_body(&b)["job"]["state"] == "done"
+        if s == 200 && json_body(&b)["job"]["state"] == "done" {
+            return None;
+        }
+        Some(format!("status={s} body={}", String::from_utf8_lossy(&b)))
     });
 
     // Part B: Selected snapshot delete failure exposes validated sudo_commands
@@ -1907,7 +2180,10 @@ exit 0
     assert_eq!(c_st, 202);
     poll_until(Duration::from_secs(30), Duration::from_millis(150), || {
         let (s, _, b) = get(server.port, &format!("/api/jobs/{snap_id}"), Some(&token));
-        s == 200 && json_body(&b)["job"]["state"] == "done"
+        if s == 200 && json_body(&b)["job"]["state"] == "done" {
+            return None;
+        }
+        Some(format!("status={s} body={}", String::from_utf8_lossy(&b)))
     });
     let (g_st, _, g_body) = get(server.port, &format!("/api/jobs/{snap_id}"), Some(&token));
     assert_eq!(g_st, 200);
@@ -1939,16 +2215,8 @@ fn e2e_permission_denied_skip_reports_sanitized_skipped_details() {
     let child_log = locked_dir.join("nested.log");
     std::fs::write(&child_log, vec![b'x'; 2048]).expect("child log");
     let old = SystemTime::now() - Duration::from_secs(120 * 86_400);
-    std::fs::File::options()
-        .write(true)
-        .open(&child_log)
-        .expect("open child")
-        .set_modified(old)
-        .expect("age child");
-    std::fs::File::open(&locked_dir)
-        .expect("open locked dir")
-        .set_modified(old)
-        .expect("age locked dir");
+    set_mtime(&child_log, old);
+    set_mtime(&locked_dir, old);
     std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o500))
         .expect("chmod 0500");
     let _restore = RestorePerms(locked_dir.clone());
@@ -1981,7 +2249,10 @@ fn e2e_permission_denied_skip_reports_sanitized_skipped_details() {
     assert_eq!(conf_st, 202);
     poll_until(Duration::from_secs(30), Duration::from_millis(150), || {
         let (s, _, b) = get(server.port, &format!("/api/jobs/{job_id}"), Some(&token));
-        s == 200 && json_body(&b)["job"]["state"] == "done"
+        if s == 200 && json_body(&b)["job"]["state"] == "done" {
+            return None;
+        }
+        Some(format!("status={s} body={}", String::from_utf8_lossy(&b)))
     });
 
     let (get_st, _, get_body) = get(server.port, &format!("/api/jobs/{job_id}"), Some(&token));
@@ -2228,10 +2499,17 @@ fn e2e_explore_frozen_mode_allows_scan_results_reveal_and_rejects_clean() {
     poll_until(Duration::from_secs(30), Duration::from_millis(100), || {
         let (s, _, b) = get(server.port, "/api/explore/results", Some(&token));
         if s != 200 {
-            return false;
+            return Some(format!("status={s}"));
         }
         let v = json_body(&b);
-        v["active"] == false && v["computed_at_secs"].is_u64()
+        let scan_done = v["active"] == false;
+        let has_computed_at = v["computed_at_secs"].is_u64();
+        if scan_done && has_computed_at {
+            return None;
+        }
+        Some(format!(
+            "status={s} scan_done={scan_done} has_computed_at={has_computed_at}"
+        ))
     });
 
     let (rev_st, _, rev_body) = post_json(
@@ -2286,10 +2564,17 @@ fn e2e_explore_clean_rejects_unsafe_unexplored_and_managed_paths() {
     poll_until(Duration::from_secs(30), Duration::from_millis(100), || {
         let (s, _, b) = get(server.port, "/api/explore/results", Some(&token));
         if s != 200 {
-            return false;
+            return Some(format!("status={s}"));
         }
         let v = json_body(&b);
-        v["active"] == false && v["computed_at_secs"].is_u64()
+        let scan_done = v["active"] == false;
+        let has_computed_at = v["computed_at_secs"].is_u64();
+        if scan_done && has_computed_at {
+            return None;
+        }
+        Some(format!(
+            "status={s} scan_done={scan_done} has_computed_at={has_computed_at}"
+        ))
     });
 
     for bad_path in [

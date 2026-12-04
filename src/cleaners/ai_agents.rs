@@ -1,4 +1,7 @@
-//! `ai-agents` cleaner: Claude Code leftovers under `~/.claude`.
+//! `ai-agents` cleaner: AI coding agent leftovers, driven by the agent
+//! table below. The table carries four rows today — Claude Code under
+//! `~/.claude` (PBI 2026-12-02-01) plus OpenCode, Codex CLI and Gemini
+//! CLI (PBI 2026-12-02-02).
 //!
 //! Hybrid deletion policy (PBI 2026-12-02-01):
 //! - **Session candidates** (`~/.claude/projects/<encoded>/<uuid>.jsonl` plus
@@ -9,24 +12,33 @@
 //!   files, and the wholesale `cache/` `paste-cache/` `telemetry/` directories)
 //!   are age-based auto-candidates, pre-selected in the choice UI.
 //!
-//! Everything else under `~/.claude` (settings, credentials, skills, plugins,
-//! hooks, file-history, ide, statsig, ...) is outside the allowlist and fail-closed
-//! rejected: the allowlist below is the definition of deletable, not a
-//! blocklist. Symlinks are refused at every component (the
-//! `app_support::resolve_allowed` pattern); deletions ride the shared seam
-//! (`crate::trash::delete_entries`), so scope checks, `uchg` handling and the
-//! skip/fatal classification stay in `trash.rs`/`safety.rs`.
+//! Everything else under an agent root (settings, credentials, skills,
+//! plugins, hooks, file-history, ide, statsig, ...) is outside the
+//! allowlist and fail-closed rejected: the allowlist below is the
+//! definition of deletable, not a blocklist. Symlinks are refused at every
+//! component (the `app_support::resolve_allowed` pattern); deletions ride
+//! the shared seam (`crate::trash::delete_entries`), so scope checks,
+//! `uchg` handling and the skip/fatal classification stay in
+//! `trash.rs`/`safety.rs`.
+//!
+//! The agent dimension (PBI 2026-12-03-02): every candidate id is
+//! `<agent-id>/<root-relative path>` (`claude/shell-snapshots/old.sh`),
+//! so two agents with same-named subdirectories can never collide in the
+//! selection seam. Adding an agent is one [`AGENTS`] row — root, display
+//! name and allowlist shapes — plus nothing else (the classification,
+//! the not-installed gates and the config lookup are shared).
 
 use crate::cleaner::{
     CleanOptions, CleanResult, Cleaner, PerCleanerFilters, ScanResult, ScanStatus, SelectableItem,
 };
+use crate::cleaners::age::is_older_than;
 use crate::command::CommandRunner;
 use crate::format::{dir_size, format_bytes};
 use crate::progress::ProgressReporter;
 use anyhow::Result;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 const NAME: &str = "ai-agents";
 
@@ -35,37 +47,157 @@ const NAME: &str = "ai-agents";
 /// older_than_days` (the per-cleaner filter mechanism).
 pub const DEFAULT_KEEP_DAYS: u32 = 30;
 
-const SECONDS_PER_DAY: u64 = 86_400;
+// ── the agent table ──
 
-/// The only directory this cleaner may touch. Candidates are resolved from
-/// this root and the fail-closed gate re-walks every component.
-const CLAUDE_ROOT: &str = ".claude";
+/// The per-agent allowlist shapes: the names a relative path under the
+/// agent's root may take to become a deletion candidate. Pure string
+/// matching — no filesystem access — and the whole definition of
+/// deletable: a path matching no shape is refused before the filesystem
+/// is consulted (fail-closed, never a blocklist).
+#[derive(Debug, Clone, Copy)]
+pub struct AgentShapes {
+    /// Cache directories removed wholesale once their newest content is
+    /// older than keep_days. Claude Code regenerates all of them
+    /// automatically.
+    pub cache_dirs: &'static [&'static str],
+    /// Directories whose *files* are individually aged candidates, each
+    /// with the only file prefix that directory admits (`None` = any name
+    /// not starting with `.`). `~100KB` shell snapshots and
+    /// `.claude.json.backup.*` files accumulate per run.
+    pub aged_file_dirs: &'static [(&'static str, Option<&'static str>)],
+    /// The session recording tree: `<projects_dir>/<encoded>/<stem>.jsonl`
+    /// plus, when present, the same-named `<stem>/` sibling directory.
+    pub projects_dir: &'static str,
+    /// The session file suffix.
+    pub session_suffix: &'static str,
+}
 
-// ── allowlist ──
-//
-// The allowlist is the definition of what may become a deletion candidate.
-// Anything not matching one of the shapes in `classify_rel` below is
-// rejected before the filesystem is consulted (fail-closed): `.claude.json`,
-// `.credentials.json`, `settings.json`, `history.jsonl`, `CLAUDE.md` and
-// every other root file, the user-installed `skills/` `plugins/` `commands/`
-// `hooks/` `teams/` trees and the restore/runtime state trees
-// (`file-history/`, `ide/`, `jobs/`, `session-env/`, `sessions/`, `state/`,
-// `statusline/`, `downloads/`, `debug/`, `statsig/`, `.kilocode/`) match no shape.
+/// Claude Code's layout under `~/.claude` (PBI 2026-12-02-01).
+pub const CLAUDE_SHAPES: AgentShapes = AgentShapes {
+    cache_dirs: &["cache", "paste-cache", "telemetry"],
+    aged_file_dirs: &[
+        ("shell-snapshots", None),
+        ("backups", Some(".claude.json.backup.")),
+    ],
+    projects_dir: "projects",
+    session_suffix: ".jsonl",
+};
 
-/// Cache directories removed wholesale once their newest content is older
-/// than keep_days. Claude Code regenerates all of them automatically.
-const CACHE_DIRS: &[&str] = &["cache", "paste-cache", "telemetry"];
+/// OpenCode's layout under `~/.local/share/opencode` (PBI 2026-12-02-02,
+/// field-surveyed 2026-12-04). Only the three deposition directories are
+/// allowlisted — hash-named accumulations the tool regenerates on demand:
+///
+/// - `shell/` and `tool-output/`: one `<hash>/` directory per shell
+///   session / tool call.
+/// - `snapshot/`: `snapshot/<hash>/<hash>/` two-level restore points
+///   (the recursive [`newest_mtime`] judges the whole subtree, so the
+///   second hash level needs no special shape).
+///
+/// Everything else in the surveyed root is protected and matches no shape:
+/// `opencode.db` (+`-wal`/`-shm`, the single SQLite store — never partially
+/// deleted), `worktree/` (live working trees), `storage/` (migration
+/// markers), `project/` (config), `bin/` (the binary) and
+/// `auth.json`/`account.json` (credentials). `logs/` is owned by the
+/// `logs` cleaner (`log.rs` lists it as a builtin target), so it must
+/// never appear here — that would double-count one path in two targets.
+/// `~/.cache/opencode/` is out of scope entirely: its `bin/`/`npm/`/
+/// `packages/` content is plugin/runtime substance with no safely
+/// removable cache candidate (docs carry the manual guidance).
+pub const OPENCODE_SHAPES: AgentShapes = AgentShapes {
+    cache_dirs: &["shell", "tool-output", "snapshot"],
+    aged_file_dirs: &[],
+    // No session candidates in this PBI (the conversation-recording shape
+    // is ledgered for a later PBI): a name that cannot collide with
+    // OpenCode's real layout keeps the session scan fail-closed —
+    // `scan_sessions` finds no such directory and yields nothing.
+    projects_dir: "__unused__",
+    session_suffix: ".jsonl",
+};
 
-/// Directories whose *files* are individually aged candidates: `~100KB`
-/// shell snapshots and `.claude.json.backup.*` files accumulate per run.
-const CACHE_FILE_DIRS: &[&str] = &["shell-snapshots", "backups"];
+/// Codex CLI's layout under `~/.codex` (PBI 2026-12-02-02). Only `log/`
+/// is allowlisted. The tool was **not installed** on the survey machine
+/// (2026-12-04), so this allowlist is a design-time hypothesis, not a
+/// surveyed fact — re-verify it against a real installation before
+/// widening it. `sessions/` (the conversation recordings) is deliberately
+/// out of scope (ledgered for a later PBI), and `auth.json`/`config.toml`
+/// are protected: they match no shape.
+pub const CODEX_SHAPES: AgentShapes = AgentShapes {
+    cache_dirs: &["log"],
+    aged_file_dirs: &[],
+    // No session candidates in this PBI (see OPENCODE_SHAPES).
+    projects_dir: "__unused__",
+    session_suffix: ".jsonl",
+};
 
-/// Only files matching this prefix inside `backups/` are candidates; any
-/// other entry there is fail-closed rejected.
-const BACKUP_FILE_PREFIX: &str = ".claude.json.backup.";
+/// Gemini CLI's layout under `~/.gemini` (PBI 2026-12-02-02). `tmp/`
+/// holds the per-session `<hash>/` scratch directories the tool
+/// regenerates. The tool's state beyond `tmp/` was only thinly populated
+/// on the survey machine (2026-12-04), so re-verify the allowlist against
+/// a real installation before widening it. `settings.json`,
+/// `oauth_creds.json`, `google_accounts.json`, `state.json`, `user_id`,
+/// `installation_id`, `GEMINI.md`, `antigravity*/`, `config/` and
+/// `sandbox/` are protected: they match no shape.
+pub const GEMINI_SHAPES: AgentShapes = AgentShapes {
+    cache_dirs: &["tmp"],
+    aged_file_dirs: &[],
+    // No session candidates in this PBI (see OPENCODE_SHAPES).
+    projects_dir: "__unused__",
+    session_suffix: ".jsonl",
+};
 
-const PROJECTS_DIR: &str = "projects";
-const SESSION_SUFFIX: &str = ".jsonl";
+/// One row of the agent table: a single AI coding agent whose leftovers
+/// this cleaner may remove. Root, display name and allowlist shapes ride
+/// the row (the `AppSupportTarget` pattern), so a second agent is one
+/// more row and one shapes value — never a copy block.
+#[derive(Debug, Clone, Copy)]
+pub struct AgentTarget {
+    /// Stable agent id and candidate-id prefix: every candidate id this
+    /// row emits is `<id>/<root-relative path>`, which is what keeps two
+    /// agents with same-named subdirectories from colliding in the
+    /// selection seam.
+    pub id: &'static str,
+    /// Human-facing agent name (documentation today; the Web UI labels
+    /// remain cleaner-level until a multi-row release says otherwise).
+    pub display: &'static str,
+    /// The single directory under HOME the agent owns, e.g. `.claude`.
+    /// Candidates are resolved from this root and the fail-closed gate
+    /// re-walks every component.
+    pub root: &'static str,
+    /// The allowlist shapes under `root`.
+    pub shapes: &'static AgentShapes,
+}
+
+/// The agent table. One row per agent, walked everywhere (scan, detect,
+/// clean, selectable items); a row whose root does not exist under HOME
+/// is the not-installed case and is skipped silently. Row order is also
+/// the primary-target order for detect's verbose path (the first
+/// installed row's root is shown).
+pub const AGENTS: &[AgentTarget] = &[
+    AgentTarget {
+        id: "claude",
+        display: "Claude Code",
+        root: ".claude",
+        shapes: &CLAUDE_SHAPES,
+    },
+    AgentTarget {
+        id: "opencode",
+        display: "OpenCode",
+        root: ".local/share/opencode",
+        shapes: &OPENCODE_SHAPES,
+    },
+    AgentTarget {
+        id: "codex",
+        display: "Codex CLI",
+        root: ".codex",
+        shapes: &CODEX_SHAPES,
+    },
+    AgentTarget {
+        id: "gemini",
+        display: "Gemini CLI",
+        root: ".gemini",
+        shapes: &GEMINI_SHAPES,
+    },
+];
 
 // ── the fail-closed gate ──
 
@@ -90,7 +222,7 @@ impl std::fmt::Display for GuardError {
             GuardError::NotDirectory => "path is not a directory",
             GuardError::NotFile => "path is not a regular file",
             GuardError::Unreadable => "path is not readable",
-            GuardError::OutsideBase => "path resolves outside ~/.claude",
+            GuardError::OutsideBase => "path resolves outside the agent root",
         };
         f.write_str(s)
     }
@@ -113,26 +245,29 @@ enum AllowedKind {
     SessionJsonl,
 }
 
-fn classify_rel(rel: &Path) -> Option<AllowedKind> {
+fn classify_rel(rel: &Path, shapes: &AgentShapes) -> Option<AllowedKind> {
     let comps: Vec<&str> = rel
         .components()
         .map(|c| c.as_os_str().to_str())
         .collect::<Option<Vec<_>>>()?;
     match comps.as_slice() {
-        [dir] if CACHE_DIRS.contains(dir) => Some(AllowedKind::CacheDir),
-        [dir, file] if CACHE_FILE_DIRS.contains(dir) => {
-            if *dir == "backups" {
+        [dir] if shapes.cache_dirs.contains(dir) => Some(AllowedKind::CacheDir),
+        [dir, file] if shapes.aged_file_dirs.iter().any(|(name, _)| name == dir) => {
+            let (_, prefix) = shapes
+                .aged_file_dirs
+                .iter()
+                .find(|(name, _)| name == dir)
+                .unwrap();
+            match prefix {
                 // backup snapshots are dotfiles by design: the prefix rule
                 // is the only name gate here
-                file.starts_with(BACKUP_FILE_PREFIX)
-                    .then_some(AllowedKind::BackupFile)
-            } else {
-                (!file.starts_with('.')).then_some(AllowedKind::AgedFile)
+                Some(prefix) => file.starts_with(prefix).then_some(AllowedKind::BackupFile),
+                None => (!file.starts_with('.')).then_some(AllowedKind::AgedFile),
             }
         }
         [proj, _encoded, file]
-            if *proj == PROJECTS_DIR
-                && file.ends_with(SESSION_SUFFIX)
+            if *proj == shapes.projects_dir
+                && file.ends_with(shapes.session_suffix)
                 && !file.starts_with('.') =>
         {
             Some(AllowedKind::SessionJsonl)
@@ -141,20 +276,24 @@ fn classify_rel(rel: &Path) -> Option<AllowedKind> {
     }
 }
 
-/// The only way to obtain a deletable path under `~/.claude`. `rel` must
-/// match an allowlist shape (`classify_rel`) and no component below the
-/// root may be a symlink.
+/// The only way to obtain a deletable path under an agent root. `rel`
+/// must match that agent's allowlist shapes (`classify_rel`) and no
+/// component below the root may be a symlink.
 ///
 /// Mirrors `app_support::resolve_allowed`: this gate keeps its own
 /// per-component walk (the leaf-type allowance differs: this gate must
 /// also admit files), and the seam's HOME-anchored checks run behind it
 /// for every deletion, so the two inspections are a harmless fail-closed
 /// double gate, not drift.
-pub fn resolve_allowed(root: &Path, rel: &Path) -> Result<PathBuf, GuardError> {
+pub fn resolve_allowed(
+    agent: &AgentTarget,
+    root: &Path,
+    rel: &Path,
+) -> Result<PathBuf, GuardError> {
     if rel.as_os_str().is_empty() || rel.components().any(|c| !matches!(c, Component::Normal(_))) {
         return Err(GuardError::NotAllowed);
     }
-    let Some(kind) = classify_rel(rel) else {
+    let Some(kind) = classify_rel(rel, agent.shapes) else {
         return Err(GuardError::NotAllowed);
     };
     let (cur, leaf_is_dir) = walk_no_symlink(root, rel)?;
@@ -202,11 +341,11 @@ fn within_base(root: &Path, cur: &Path) -> Result<(), GuardError> {
     Ok(())
 }
 
-/// Resolves one of the fixed allowlist *directory* names (a `CACHE_DIRS`
-/// wholesale cache or a `CACHE_FILE_DIRS` parent). The bare name is not an
-/// allowlisted deletion shape on purpose — only aged *entries* inside the
-/// file dirs are candidates — so the listing resolver trusts the
-/// compile-time name and keeps the filesystem checks: every component
+/// Resolves one of the fixed allowlist *directory* names (a wholesale
+/// cache dir or an aged-file dir from the agent's shapes). The bare name
+/// is not an allowlisted deletion shape on purpose — only aged *entries*
+/// inside the file dirs are candidates — so the listing resolver trusts
+/// the compile-time name and keeps the filesystem checks: every component
 /// real, the leaf a directory, nothing outside the root.
 fn resolve_listed_dir(root: &Path, name: &str) -> Result<PathBuf, GuardError> {
     let rel = Path::new(name);
@@ -222,15 +361,11 @@ fn resolve_listed_dir(root: &Path, name: &str) -> Result<PathBuf, GuardError> {
 }
 
 // ── age gate ──
-
-/// Strictly older than `days` days as of `now`: an entry exactly
-/// `keep_days` old is NOT a candidate, and neither is a future mtime.
-fn is_older_than(mtime: SystemTime, now: SystemTime, days: u32) -> bool {
-    match now.duration_since(mtime) {
-        Ok(age) => age > Duration::from_secs(u64::from(days) * SECONDS_PER_DAY),
-        Err(_) => false,
-    }
-}
+//
+// The strict `>` judgment is owned by `crate::cleaners::age` (shared with
+// the log and generic cleaners, imported above). The app-support cleaner's
+// day-granular `>=` gate is an intentionally different contract and stays
+// in app_support.rs — never unify them.
 
 /// The newest mtime within `path` (recursive, symlinks never followed:
 /// `symlink_metadata` only). Content-decisive: a directory contributes its
@@ -238,6 +373,13 @@ fn is_older_than(mtime: SystemTime, now: SystemTime, days: u32) -> bool {
 /// moment it was emptied), so a cache directory whose *files* are stale
 /// stays a candidate even when a freshly created subdirectory sits beside
 /// them. None when the path vanished mid-walk.
+///
+/// Not the `app_support::newest_mtime` twin, despite the shared name: the
+/// app-support version is deliberately shallow (one `read_dir` level and
+/// the directory's own mtime always included) because a leftover app
+/// directory is judged by its top-level shape, while a wholesale cache
+/// directory must be judged by its whole subtree. The two share a name,
+/// not a contract — do not unify them (round-12 audit, C4).
 fn newest_mtime(path: &Path) -> Option<SystemTime> {
     let meta = fs::symlink_metadata(path).ok()?;
     if !meta.is_dir() {
@@ -261,7 +403,7 @@ fn newest_mtime(path: &Path) -> Option<SystemTime> {
 /// directory (`subagents/`, `tool-results/`).
 #[derive(Debug, Clone)]
 pub struct SessionCandidate {
-    /// Selectable-item id: `projects/<encoded>/<uuid>`.
+    /// Selectable-item id: `<agent-id>/projects/<encoded>/<uuid>`.
     pub id: String,
     /// The session stem (display label).
     pub uuid: String,
@@ -275,18 +417,31 @@ pub struct SessionCandidate {
 /// A cache candidate: age-gated, auto-selected in the choice UI.
 #[derive(Debug, Clone)]
 pub struct CacheCandidate {
-    /// Selectable-item id: the allowlisted relative path.
+    /// Selectable-item id: `<agent-id>/<allowlisted relative path>`.
     pub id: String,
     pub path: PathBuf,
     pub size: u64,
 }
 
-/// Scans `~/.claude/projects/<encoded>/` for aged `<uuid>.jsonl` session
-/// recordings. Every candidate is re-resolved through the fail-closed gate,
-/// so a symlinked `projects/`, a symlinked encoded dir or a symlinked leaf
-/// silently drops out instead of becoming a deletion candidate.
-pub fn scan_sessions(root: &Path, now: SystemTime, keep_days: u32) -> Vec<SessionCandidate> {
-    let projects = root.join(PROJECTS_DIR);
+/// The selectable-item id for a root-relative candidate path: the
+/// agent-prefixed form every id-consuming surface (scan, selectable
+/// items, clean_selected) agrees on.
+fn prefixed_id(agent: &AgentTarget, rel: &Path) -> String {
+    format!("{}/{}", agent.id, rel.to_string_lossy())
+}
+
+/// Scans `<agent root>/projects/<encoded>/` for aged `<uuid>.jsonl`
+/// session recordings. Every candidate is re-resolved through the
+/// fail-closed gate, so a symlinked `projects/`, a symlinked encoded dir
+/// or a symlinked leaf silently drops out instead of becoming a deletion
+/// candidate.
+pub fn scan_sessions(
+    agent: &AgentTarget,
+    root: &Path,
+    now: SystemTime,
+    keep_days: u32,
+) -> Vec<SessionCandidate> {
+    let projects = root.join(agent.shapes.projects_dir);
     let Ok(encoded_dirs) = fs::read_dir(&projects) else {
         return vec![];
     };
@@ -298,11 +453,13 @@ pub fn scan_sessions(root: &Path, now: SystemTime, keep_days: u32) -> Vec<Sessio
         };
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if !name.ends_with(SESSION_SUFFIX) || name.starts_with('.') {
+            if !name.ends_with(agent.shapes.session_suffix) || name.starts_with('.') {
                 continue;
             }
-            let rel = Path::new(PROJECTS_DIR).join(&encoded_name).join(&name);
-            let Ok(jsonl) = resolve_allowed(root, &rel) else {
+            let rel = Path::new(agent.shapes.projects_dir)
+                .join(&encoded_name)
+                .join(&name);
+            let Ok(jsonl) = resolve_allowed(agent, root, &rel) else {
                 continue;
             };
             let Some(mtime) = fs::metadata(&jsonl).ok().and_then(|m| m.modified().ok()) else {
@@ -311,8 +468,12 @@ pub fn scan_sessions(root: &Path, now: SystemTime, keep_days: u32) -> Vec<Sessio
             if !is_older_than(mtime, now, keep_days) {
                 continue;
             }
-            let uuid = name.trim_end_matches(SESSION_SUFFIX).to_string();
-            let sibling_rel = Path::new(PROJECTS_DIR).join(&encoded_name).join(&uuid);
+            let uuid = name
+                .trim_end_matches(agent.shapes.session_suffix)
+                .to_string();
+            let sibling_rel = Path::new(agent.shapes.projects_dir)
+                .join(&encoded_name)
+                .join(&uuid);
             // symlink_metadata never follows a link: a symlinked sibling is
             // excluded from the candidate (fail-closed), the jsonl still is one.
             let sibling_dir = fs::symlink_metadata(root.join(&sibling_rel))
@@ -321,7 +482,7 @@ pub fn scan_sessions(root: &Path, now: SystemTime, keep_days: u32) -> Vec<Sessio
                 .map(|_| root.join(&sibling_rel));
             let size = dir_size(&jsonl) + sibling_dir.as_deref().map(dir_size).unwrap_or(0);
             out.push(SessionCandidate {
-                id: sibling_rel.to_string_lossy().to_string(),
+                id: prefixed_id(agent, &sibling_rel),
                 uuid,
                 jsonl,
                 sibling_dir,
@@ -332,12 +493,18 @@ pub fn scan_sessions(root: &Path, now: SystemTime, keep_days: u32) -> Vec<Sessio
     out
 }
 
-/// Scans the cache candidates: the wholesale `CACHE_DIRS` directories and
-/// the individually aged files inside `CACHE_FILE_DIRS`. Every candidate is
-/// re-resolved through the fail-closed gate.
-pub fn scan_caches(root: &Path, now: SystemTime, keep_days: u32) -> Vec<CacheCandidate> {
+/// Scans the cache candidates: the wholesale cache directories and the
+/// individually aged files inside the aged-file dirs, all from the
+/// agent's shapes. Every candidate is re-resolved through the fail-closed
+/// gate.
+pub fn scan_caches(
+    agent: &AgentTarget,
+    root: &Path,
+    now: SystemTime,
+    keep_days: u32,
+) -> Vec<CacheCandidate> {
     let mut out = Vec::new();
-    for name in CACHE_DIRS {
+    for name in agent.shapes.cache_dirs {
         let Ok(path) = resolve_listed_dir(root, name) else {
             continue;
         };
@@ -348,12 +515,12 @@ pub fn scan_caches(root: &Path, now: SystemTime, keep_days: u32) -> Vec<CacheCan
             continue;
         }
         out.push(CacheCandidate {
-            id: (*name).to_string(),
+            id: prefixed_id(agent, Path::new(name)),
             size: dir_size(&path),
             path,
         });
     }
-    for dir_name in CACHE_FILE_DIRS {
+    for (dir_name, _) in agent.shapes.aged_file_dirs {
         let dir_rel = Path::new(dir_name);
         let Ok(dir_path) = resolve_listed_dir(root, dir_name) else {
             continue;
@@ -364,10 +531,10 @@ pub fn scan_caches(root: &Path, now: SystemTime, keep_days: u32) -> Vec<CacheCan
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
             let rel = dir_rel.join(&name);
-            if classify_rel(&rel).is_none() {
+            if classify_rel(&rel, agent.shapes).is_none() {
                 continue;
             }
-            let Ok(path) = resolve_allowed(root, &rel) else {
+            let Ok(path) = resolve_allowed(agent, root, &rel) else {
                 continue;
             };
             let Some(mtime) = fs::metadata(&path).ok().and_then(|m| m.modified().ok()) else {
@@ -377,7 +544,7 @@ pub fn scan_caches(root: &Path, now: SystemTime, keep_days: u32) -> Vec<CacheCan
                 continue;
             }
             out.push(CacheCandidate {
-                id: rel.to_string_lossy().to_string(),
+                id: prefixed_id(agent, &rel),
                 size: dir_size(&path),
                 path,
             });
@@ -426,6 +593,10 @@ pub struct AiAgentsCleaner {
     /// per-cleaner filter mechanism, the same lookup as
     /// `PathCleaner::with_config`).
     keep_days: u32,
+    /// The agent table this cleaner walks: [`AGENTS`] in production. The
+    /// field exists so tests can register a second, never-installed row
+    /// and pin the not-installed skip path (PBI 2026-12-03-02).
+    agents: &'static [AgentTarget],
 }
 
 impl AiAgentsCleaner {
@@ -434,13 +605,24 @@ impl AiAgentsCleaner {
             home: home.to_path_buf(),
             runner,
             keep_days: DEFAULT_KEEP_DAYS,
+            agents: AGENTS,
         }
+    }
+
+    /// Swaps the agent table (test-only): the two-row pin rides this.
+    #[cfg(test)]
+    fn with_agents(mut self, agents: &'static [AgentTarget]) -> Self {
+        self.agents = agents;
+        self
     }
 
     /// Applies the per-cleaner config filter `[cleaner.ai-agents]
     /// older_than_days`. The chosen configuration mechanism (reported for
     /// the docs task): the existing `PerCleanerFilters` machinery, not a
-    /// new `[ai_agents]` section.
+    /// new `[ai_agents]` section. The key is cleaner-level and covers
+    /// every row of the agent table — one keep_days for all installed
+    /// agents; per-agent keys are the follow-up PBI's call
+    /// (2026-12-02-02), not this seam's.
     pub fn with_config(mut self, config: &crate::config::Config) -> Self {
         if let Some(days) = config.per_cleaner.get(NAME).and_then(|p| p.older_than_days) {
             self.keep_days = days;
@@ -448,8 +630,18 @@ impl AiAgentsCleaner {
         self
     }
 
-    fn root(&self) -> PathBuf {
-        self.home.join(CLAUDE_ROOT)
+    /// The per-agent not-installed gate: a row whose root does not exist
+    /// under HOME contributes nothing anywhere (detect reports the cleaner
+    /// NotFound only when no row is installed; clean and item listing skip
+    /// the row silently — never an error).
+    fn available(&self) -> impl Iterator<Item = &AgentTarget> + '_ {
+        self.agents
+            .iter()
+            .filter(move |agent| self.home.join(agent.root).exists())
+    }
+
+    fn agent_root(&self, agent: &AgentTarget) -> PathBuf {
+        self.home.join(agent.root)
     }
 
     /// The stricter of the cleaner's own keep_days and the run's global
@@ -458,16 +650,21 @@ impl AiAgentsCleaner {
         self.keep_days.max(opts.older_than_days.unwrap_or(0))
     }
 
+    /// Scans every installed agent row; a not-installed row contributes
+    /// nothing (its scan finds no allowlisted candidates).
     fn scan_all(
         &self,
         now: SystemTime,
         keep_days: u32,
     ) -> (Vec<SessionCandidate>, Vec<CacheCandidate>) {
-        let root = self.root();
-        (
-            scan_sessions(&root, now, keep_days),
-            scan_caches(&root, now, keep_days),
-        )
+        let mut sessions = Vec::new();
+        let mut caches = Vec::new();
+        for agent in self.available() {
+            let root = self.agent_root(agent);
+            sessions.extend(scan_sessions(agent, &root, now, keep_days));
+            caches.extend(scan_caches(agent, &root, now, keep_days));
+        }
+        (sessions, caches)
     }
 
     /// The one delete loop: every deletion rides the shared seam, so the
@@ -485,8 +682,8 @@ impl AiAgentsCleaner {
     }
 
     /// The Web UI / selection-seam path: only ids the scan itself produced
-    /// can match (fail-closed against forged ids), `dry_run` sums without
-    /// touching anything.
+    /// can match (fail-closed against forged ids, including forged
+    /// agent-prefixed ids), `dry_run` sums without touching anything.
     fn clean_selected(
         &self,
         ids: &[String],
@@ -495,7 +692,7 @@ impl AiAgentsCleaner {
         mode: crate::trash::TrashMode,
         keep_days: u32,
     ) -> Result<CleanResult> {
-        if ids.is_empty() || !self.root().exists() {
+        if ids.is_empty() || self.available().next().is_none() {
             return Ok(CleanResult::empty(NAME));
         }
         let (sessions, caches) = self.scan_all(SystemTime::now(), keep_days);
@@ -531,7 +728,7 @@ impl AiAgentsCleaner {
         mode: crate::trash::TrashMode,
         keep_days: u32,
     ) -> Result<CleanResult> {
-        if !self.root().exists() {
+        if self.available().next().is_none() {
             return Ok(CleanResult::empty(NAME));
         }
         let (sessions, caches) = self.scan_all(SystemTime::now(), keep_days);
@@ -598,13 +795,14 @@ impl Cleaner for AiAgentsCleaner {
     }
 
     /// Read-only sum of both candidate families under the cleaner's own
-    /// keep_days: 1 byte of candidates is Pruneable, `~/.claude` missing is
-    /// NotFound, candidates zero is Clean.
+    /// keep_days: 1 byte of candidates is Pruneable, no agent row's root
+    /// existing is NotFound, candidates zero is Clean.
     fn detect(&self) -> ScanResult {
-        let root = self.root();
-        if !root.exists() {
+        // The not-installed gate is per agent row; NotFound only when no
+        // row's root exists under HOME.
+        let Some(primary) = self.available().next() else {
             return ScanResult::new(NAME, ScanStatus::NotFound);
-        }
+        };
         let (sessions, caches) = self.scan_all(SystemTime::now(), self.keep_days);
         let total: u64 = sessions.iter().map(|s| s.size).sum::<u64>()
             + caches.iter().map(|c| c.size).sum::<u64>();
@@ -617,7 +815,11 @@ impl Cleaner for AiAgentsCleaner {
             },
         );
         if crate::context::is_verbose() {
-            r = r.with_target(root.to_string_lossy().to_string());
+            // The first installed row's root: the table order makes Claude
+            // the primary target whenever it is installed. Several roots
+            // cannot be one path (the LogCleaner multi-target precedent),
+            // so the first row stays the primary target.
+            r = r.with_target(self.agent_root(primary).to_string_lossy().to_string());
         }
         r
     }
@@ -647,7 +849,7 @@ impl Cleaner for AiAgentsCleaner {
     /// Both candidate families, cache items pre-selected (age-based
     /// auto-candidates) and session items not (selection only).
     fn selectable_items(&self) -> Result<Vec<SelectableItem>> {
-        if !self.root().exists() {
+        if self.available().next().is_none() {
             return Ok(vec![]);
         }
         let (sessions, caches) = self.scan_all(SystemTime::now(), self.keep_days);
@@ -693,13 +895,21 @@ impl Cleaner for AiAgentsCleaner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cleaners::age::SECONDS_PER_DAY;
     use crate::progress::DeepSuppressReporter;
     use crate::test_helpers::{set_mtime, write_aged_file};
     use std::io::IsTerminal;
+    use std::time::Duration;
     use tempfile::TempDir;
 
     const ENC: &str = "-Users-yaar-Documents-proj";
     const UUID: &str = "a1b2c3d4-e5f6-7890-abcd-ef1234567890";
+
+    // The allowlist names live in the table row's shapes now; these
+    // aliases keep every fixture string below pointing at the table —
+    // the single owner of the names — instead of a module constant.
+    const PROJECTS_DIR: &str = CLAUDE_SHAPES.projects_dir;
+    const SESSION_SUFFIX: &str = CLAUDE_SHAPES.session_suffix;
 
     fn claude(tmp: &TempDir) -> PathBuf {
         let d = tmp.path().join(".claude");
@@ -779,7 +989,7 @@ mod tests {
         for rel in &rels {
             put(&root, rel, 8);
             assert_eq!(
-                resolve_allowed(&root, Path::new(rel)),
+                resolve_allowed(&AGENTS[0], &root, Path::new(rel)),
                 Err(GuardError::NotAllowed),
                 "rel = {rel}"
             );
@@ -803,7 +1013,7 @@ mod tests {
             "./shell-snapshots/snap.sh",
         ] {
             assert_eq!(
-                resolve_allowed(&root, Path::new(rel)),
+                resolve_allowed(&AGENTS[0], &root, Path::new(rel)),
                 Err(GuardError::NotAllowed),
                 "rel = {rel:?}"
             );
@@ -820,18 +1030,25 @@ mod tests {
         let jsonl = session_fixture(&root, 40);
         let rel_jsonl = format!("{PROJECTS_DIR}/{ENC}/{UUID}{SESSION_SUFFIX}");
         assert_eq!(
-            resolve_allowed(&root, Path::new("cache")),
+            resolve_allowed(&AGENTS[0], &root, Path::new("cache")),
             Ok(root.join("cache"))
         );
         assert_eq!(
-            resolve_allowed(&root, Path::new("shell-snapshots/snap-1.sh")),
+            resolve_allowed(&AGENTS[0], &root, Path::new("shell-snapshots/snap-1.sh")),
             Ok(snap)
         );
         assert_eq!(
-            resolve_allowed(&root, Path::new("backups/.claude.json.backup.20261201")),
+            resolve_allowed(
+                &AGENTS[0],
+                &root,
+                Path::new("backups/.claude.json.backup.20261201")
+            ),
             Ok(bak)
         );
-        assert_eq!(resolve_allowed(&root, Path::new(&rel_jsonl)), Ok(jsonl));
+        assert_eq!(
+            resolve_allowed(&AGENTS[0], &root, Path::new(&rel_jsonl)),
+            Ok(jsonl)
+        );
     }
 
     #[test]
@@ -840,7 +1057,7 @@ mod tests {
         let root = claude(&tmp);
         put(&root, "backups/other.json", 8);
         assert_eq!(
-            resolve_allowed(&root, Path::new("backups/other.json")),
+            resolve_allowed(&AGENTS[0], &root, Path::new("backups/other.json")),
             Err(GuardError::NotAllowed)
         );
     }
@@ -854,6 +1071,7 @@ mod tests {
         std::os::unix::fs::symlink(&outside, root.join(PROJECTS_DIR)).unwrap();
         assert_eq!(
             resolve_allowed(
+                &AGENTS[0],
                 &root,
                 Path::new(&format!("{PROJECTS_DIR}/{ENC}/{UUID}.jsonl"))
             ),
@@ -876,6 +1094,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             resolve_allowed(
+                &AGENTS[0],
                 &root,
                 Path::new(&format!("{PROJECTS_DIR}/{ENC}/{UUID}.jsonl"))
             ),
@@ -891,7 +1110,7 @@ mod tests {
         fs::create_dir_all(&outside).unwrap();
         std::os::unix::fs::symlink(&outside, root.join("cache")).unwrap();
         assert_eq!(
-            resolve_allowed(&root, Path::new("cache")),
+            resolve_allowed(&AGENTS[0], &root, Path::new("cache")),
             Err(GuardError::Symlink)
         );
     }
@@ -905,7 +1124,7 @@ mod tests {
         fs::create_dir_all(root.join("shell-snapshots")).unwrap();
         std::os::unix::fs::symlink(&outside, root.join("shell-snapshots/snap.sh")).unwrap();
         assert_eq!(
-            resolve_allowed(&root, Path::new("shell-snapshots/snap.sh")),
+            resolve_allowed(&AGENTS[0], &root, Path::new("shell-snapshots/snap.sh")),
             Err(GuardError::Symlink)
         );
     }
@@ -916,7 +1135,7 @@ mod tests {
         let root = claude(&tmp);
         put(&root, "cache", 8);
         assert_eq!(
-            resolve_allowed(&root, Path::new("cache")),
+            resolve_allowed(&AGENTS[0], &root, Path::new("cache")),
             Err(GuardError::NotDirectory)
         );
     }
@@ -927,7 +1146,7 @@ mod tests {
         let root = claude(&tmp);
         put(&root, "shell-snapshots/snap.sh/data", 8);
         assert_eq!(
-            resolve_allowed(&root, Path::new("shell-snapshots/snap.sh")),
+            resolve_allowed(&AGENTS[0], &root, Path::new("shell-snapshots/snap.sh")),
             Err(GuardError::NotFile)
         );
     }
@@ -951,12 +1170,12 @@ mod tests {
         fs::write(&future, b"x").unwrap();
         set_mtime(&future, now + Duration::from_secs(3600));
 
-        let ids: Vec<String> = scan_sessions(&root, now, 30)
+        let ids: Vec<String> = scan_sessions(&AGENTS[0], &root, now, 30)
             .into_iter()
             .map(|s| s.id)
             .collect();
         assert!(
-            ids.contains(&format!("{PROJECTS_DIR}/{ENC}/older")),
+            ids.contains(&format!("claude/{PROJECTS_DIR}/{ENC}/older")),
             "one second past the boundary is a candidate: {ids:?}"
         );
         assert!(
@@ -983,12 +1202,12 @@ mod tests {
         fs::write(&older, b"x").unwrap();
         set_mtime(&older, now - Duration::from_secs(30 * SECONDS_PER_DAY + 1));
 
-        let ids: Vec<String> = scan_caches(&root, now, 30)
+        let ids: Vec<String> = scan_caches(&AGENTS[0], &root, now, 30)
             .into_iter()
             .map(|c| c.id)
             .collect();
         assert!(
-            ids.contains(&"shell-snapshots/older.sh".to_string()),
+            ids.contains(&"claude/shell-snapshots/older.sh".to_string()),
             "{ids:?}"
         );
         assert!(
@@ -1010,10 +1229,10 @@ mod tests {
         fs::create_dir_all(sibling.join("tool-results")).unwrap();
         fs::write(sibling.join("tool-results/b.json"), b"x").unwrap();
 
-        let sessions = scan_sessions(&root, SystemTime::now(), 30);
+        let sessions = scan_sessions(&AGENTS[0], &root, SystemTime::now(), 30);
         assert_eq!(sessions.len(), 1, "{sessions:?}");
         let s = &sessions[0];
-        assert_eq!(s.id, format!("{PROJECTS_DIR}/{ENC}/{UUID}"));
+        assert_eq!(s.id, format!("claude/{PROJECTS_DIR}/{ENC}/{UUID}"));
         assert_eq!(s.uuid, UUID);
         assert_eq!(s.jsonl, jsonl);
         assert_eq!(s.sibling_dir, Some(sibling.clone()));
@@ -1040,7 +1259,7 @@ mod tests {
         // a non-jsonl file in the encoded dir
         put_aged(&root, &format!("{PROJECTS_DIR}/{ENC}/notes.txt"), 40, 64);
 
-        let sessions = scan_sessions(&root, SystemTime::now(), 30);
+        let sessions = scan_sessions(&AGENTS[0], &root, SystemTime::now(), 30);
         assert!(sessions.is_empty(), "{sessions:?}");
     }
 
@@ -1054,7 +1273,7 @@ mod tests {
         fs::create_dir_all(&outside).unwrap();
         std::os::unix::fs::symlink(&outside, &sibling).unwrap();
 
-        let sessions = scan_sessions(&root, SystemTime::now(), 30);
+        let sessions = scan_sessions(&AGENTS[0], &root, SystemTime::now(), 30);
         assert_eq!(sessions.len(), 1);
         assert_eq!(
             sessions[0].sibling_dir, None,
@@ -1075,16 +1294,16 @@ mod tests {
         put_aged(&root, "telemetry/t/1", 3, 256); // fresh dir: not a candidate
         put_aged(&root, "skills/old-thing", 40, 4096); // outside allowlist
 
-        let caches = scan_caches(&root, SystemTime::now(), 30);
+        let caches = scan_caches(&AGENTS[0], &root, SystemTime::now(), 30);
         let mut ids: Vec<&str> = caches.iter().map(|c| c.id.as_str()).collect();
         ids.sort();
         assert_eq!(
             ids,
             vec![
-                "backups/.claude.json.backup.20261101",
-                "cache",
-                "paste-cache",
-                "shell-snapshots/old.sh",
+                "claude/backups/.claude.json.backup.20261101",
+                "claude/cache",
+                "claude/paste-cache",
+                "claude/shell-snapshots/old.sh",
             ],
             "{ids:?}"
         );
@@ -1098,9 +1317,9 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let root = claude(&tmp);
         put_aged(&root, "cache/model-catalog/x.json", 40, 2048);
-        let caches = scan_caches(&root, SystemTime::now(), 30);
+        let caches = scan_caches(&AGENTS[0], &root, SystemTime::now(), 30);
         assert_eq!(caches.len(), 1, "{caches:?}");
-        assert_eq!(caches[0].id, "cache");
+        assert_eq!(caches[0].id, "claude/cache");
         assert_eq!(caches[0].path, root.join("cache"));
         assert_eq!(caches[0].size, dir_size(&root.join("cache")));
     }
@@ -1202,9 +1421,9 @@ mod tests {
         fs::write(sibling.join("a"), b"x").unwrap();
         let snap = put_aged(&root, "shell-snapshots/snap.sh", 40, 1024);
         let cl = cleaner(&tmp);
-        let id = format!("{PROJECTS_DIR}/{ENC}/{UUID}");
+        let id = format!("claude/{PROJECTS_DIR}/{ENC}/{UUID}");
         let opts = CleanOptions {
-            selected_items: Some(vec![id, "shell-snapshots/snap.sh".into()]),
+            selected_items: Some(vec![id, "claude/shell-snapshots/snap.sh".into()]),
             ..Default::default()
         };
         let r = cl.clean(true, &DeepSuppressReporter, &opts).unwrap();
@@ -1231,7 +1450,7 @@ mod tests {
             Box::new(crate::test_helpers::MockRunner::new().with_success("chflags")),
         );
         cl.keep_days = DEFAULT_KEEP_DAYS;
-        let session_id = format!("{PROJECTS_DIR}/{ENC}/{UUID}");
+        let session_id = format!("claude/{PROJECTS_DIR}/{ENC}/{UUID}");
 
         // Selecting ONLY the session deletes the jsonl AND its sibling dir,
         // keeps every cache entry.
@@ -1251,7 +1470,7 @@ mod tests {
 
         // Selecting ONLY the cache dir deletes it and nothing else.
         let opts = CleanOptions {
-            selected_items: Some(vec!["cache".into()]),
+            selected_items: Some(vec!["claude/cache".into()]),
             trash_mode: crate::trash::TrashMode::Permanent,
             ..Default::default()
         };
@@ -1264,13 +1483,23 @@ mod tests {
     #[test]
     fn selected_clean_refuses_forged_ids() {
         // Fail-closed: only ids the scan itself produced can match. A forged
-        // id (a non-candidate path, a traversal) deletes nothing.
+        // id (a non-candidate path, a traversal, an agent-prefixed
+        // non-candidate, the jsonl-with-suffix spelling the scan never
+        // emits) deletes nothing.
         let tmp = TempDir::new().unwrap();
         let root = claude(&tmp);
         let jsonl = session_fixture(&root, 40);
         put(&root, "settings.json", 64);
         let cl = cleaner(&tmp);
-        for forged in ["settings.json", "../settings.json", "projects", ""] {
+        for forged in [
+            "settings.json",
+            "../settings.json",
+            "projects",
+            "",
+            "claude/settings.json",
+            "claude/../settings.json",
+            &format!("claude/{PROJECTS_DIR}/{ENC}/{UUID}{SESSION_SUFFIX}"),
+        ] {
             let opts = CleanOptions {
                 selected_items: Some(vec![forged.to_string()]),
                 trash_mode: crate::trash::TrashMode::Permanent,
@@ -1307,7 +1536,7 @@ mod tests {
         let root = claude(&tmp);
         let jsonl = session_fixture(&root, 40);
         let cl = cleaner(&tmp);
-        let id = format!("{PROJECTS_DIR}/{ENC}/{UUID}");
+        let id = format!("claude/{PROJECTS_DIR}/{ENC}/{UUID}");
         let opts = CleanOptions {
             selected_items: Some(vec![id]),
             ..Default::default() // trash_mode: Trash (the default)
@@ -1329,7 +1558,7 @@ mod tests {
         let snap = put_aged(&root, "shell-snapshots/snap.sh", 40, 1024);
         let cl = cleaner(&tmp);
         let opts = CleanOptions {
-            selected_items: Some(vec!["shell-snapshots/snap.sh".into()]),
+            selected_items: Some(vec!["claude/shell-snapshots/snap.sh".into()]),
             ..Default::default()
         };
         let r = cl.clean(false, &DeepSuppressReporter, &opts).unwrap();
@@ -1373,7 +1602,7 @@ mod tests {
         // The run's global filter (999 days) is stricter: the candidate
         // disappears from the selection, so a selected clean of its id
         // matches nothing and deletes nothing.
-        let id = format!("{PROJECTS_DIR}/{ENC}/{UUID}");
+        let id = format!("claude/{PROJECTS_DIR}/{ENC}/{UUID}");
         let opts = CleanOptions {
             selected_items: Some(vec![id]),
             older_than_days: Some(999),
@@ -1400,7 +1629,7 @@ mod tests {
         let items = cl.selectable_items().unwrap();
         let snap = items
             .iter()
-            .find(|i| i.id == "shell-snapshots/snap.sh")
+            .find(|i| i.id == "claude/shell-snapshots/snap.sh")
             .expect("the aged snapshot is an item");
         assert!(snap.default_selected, "cache candidates are pre-selected");
         assert_eq!(
@@ -1411,7 +1640,7 @@ mod tests {
 
         let session = items
             .iter()
-            .find(|i| i.id == format!("{PROJECTS_DIR}/{ENC}/{UUID}"))
+            .find(|i| i.id == format!("claude/{PROJECTS_DIR}/{ENC}/{UUID}"))
             .expect("the old session is an item");
         assert!(!session.default_selected, "sessions are never pre-selected");
         assert_eq!(session.size_bytes, Some(dir_size(&jsonl)));
@@ -1438,5 +1667,430 @@ mod tests {
             PerCleanerFilters::OlderThanDays,
             "keep_days comes from older_than_days; larger_than_mb is not honoured"
         );
+    }
+
+    // ── the agent table seam (PBI 2026-12-03-02) ──
+
+    /// A two-row table: the production Claude row plus a dummy row whose
+    /// root must never exist under a test HOME (nor on a real machine).
+    /// Registering it is the "テーブルの 2 行目" BDD scenario of the seam
+    /// PBI.
+    const TWO_ROWS: &[AgentTarget] = &[
+        AgentTarget {
+            id: "claude",
+            display: "Claude Code",
+            root: ".claude",
+            shapes: &CLAUDE_SHAPES,
+        },
+        AgentTarget {
+            id: "dummy",
+            display: "Not installed dummy",
+            root: ".sasurahime-dummy-agent",
+            shapes: &CLAUDE_SHAPES,
+        },
+    ];
+
+    #[test]
+    fn candidate_ids_carry_the_agent_prefix() {
+        // The id contract of the seam: every candidate id is
+        // `<agent-id>/<root-relative path>`. This is the externally
+        // visible change the refactor allows, pinned here so the scan,
+        // selectable_items and clean_selected surfaces cannot disagree.
+        let tmp = TempDir::new().unwrap();
+        let root = claude(&tmp);
+        session_fixture(&root, 40);
+        put_aged(&root, "shell-snapshots/old.sh", 40, 1024);
+        put_aged(&root, "cache/x.json", 40, 64);
+
+        let sessions = scan_sessions(&AGENTS[0], &root, SystemTime::now(), 30);
+        assert_eq!(
+            sessions[0].id,
+            format!("claude/{PROJECTS_DIR}/{ENC}/{UUID}"),
+            "session ids are agent-prefixed"
+        );
+        let mut caches: Vec<String> = scan_caches(&AGENTS[0], &root, SystemTime::now(), 30)
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        caches.sort();
+        assert_eq!(
+            caches,
+            vec!["claude/cache", "claude/shell-snapshots/old.sh"],
+            "cache ids are agent-prefixed"
+        );
+    }
+
+    #[test]
+    fn selectable_item_ids_round_trip_through_clean_selected() {
+        // scan 出力・selectable_items・clean_selected の整合 pin: every id
+        // selectable_items emits is accepted by clean_selected (dry run
+        // sums it), every id carries the agent prefix, and deleting for
+        // real through the same ids removes exactly those units.
+        let tmp = TempDir::new().unwrap();
+        let root = claude(&tmp);
+        let jsonl = session_fixture(&root, 40);
+        let snap = put_aged(&root, "shell-snapshots/snap.sh", 40, 1024);
+        let cl = cleaner(&tmp);
+        let items = cl.selectable_items().unwrap();
+        assert!(
+            items.iter().all(|i| i.id.starts_with("claude/")),
+            "every selectable id is agent-prefixed: {:?}",
+            items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>()
+        );
+        let opts = CleanOptions {
+            selected_items: Some(items.iter().map(|i| i.id.clone()).collect()),
+            ..Default::default()
+        };
+        let r = cl.clean(true, &DeepSuppressReporter, &opts).unwrap();
+        assert_eq!(
+            r.bytes_freed,
+            dir_size(&jsonl) + dir_size(&snap),
+            "the ids emitted by selectable_items are the ids clean_selected accepts"
+        );
+        assert!(jsonl.exists() && snap.exists(), "dry run deletes nothing");
+    }
+
+    #[test]
+    fn second_table_row_missing_root_is_skipped_silently() {
+        // BDD scenario 2: a second table row whose root does not exist
+        // (the not-installed case) is skipped without an error and without
+        // changing the Claude row's detect/items/clean behavior.
+        let tmp = TempDir::new().unwrap();
+        let root = claude(&tmp);
+        let jsonl = session_fixture(&root, 40);
+        let snap = put_aged(&root, "shell-snapshots/snap.sh", 40, 1024);
+
+        let one = cleaner(&tmp);
+        let two = cleaner(&tmp).with_agents(TWO_ROWS);
+
+        // detect: the dummy row changes neither status nor bytes.
+        let a = one.detect();
+        let b = two.detect();
+        assert!(matches!(b.status, ScanStatus::Pruneable(_)), "{b:?}");
+        assert_eq!(a.bytes_for_test(), b.bytes_for_test());
+
+        // selectable items: identical id sets with the dummy row present.
+        let mut ia: Vec<String> = one
+            .selectable_items()
+            .unwrap()
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        let mut ib: Vec<String> = two
+            .selectable_items()
+            .unwrap()
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        ia.sort();
+        ib.sort();
+        assert_eq!(ia, ib, "the not-installed row emits no items");
+        assert!(!ib.iter().any(|id| id.contains("dummy")));
+
+        // clean: the Claude row's ids still select and delete exactly
+        // their units with the dummy row registered.
+        let opts = CleanOptions {
+            selected_items: Some(vec![
+                format!("claude/{PROJECTS_DIR}/{ENC}/{UUID}"),
+                "claude/shell-snapshots/snap.sh".into(),
+            ]),
+            trash_mode: crate::trash::TrashMode::Permanent,
+            ..Default::default()
+        };
+        let r = two.clean(false, &DeepSuppressReporter, &opts).unwrap();
+        assert!(r.skipped.is_empty(), "{:?}", r.skipped);
+        assert!(r.bytes_freed > 0);
+        assert!(!jsonl.exists() && !snap.exists());
+    }
+
+    // ── the 2026-12-02-02 rows: OpenCode / Codex CLI / Gemini CLI ──────
+
+    /// A three-row table with only the new agents: the `with_agents` seam
+    /// keeps these unit tests independent of the production table's row
+    /// set and order (the TWO_ROWS pattern above).
+    const NEW_ROWS: &[AgentTarget] = &[
+        AgentTarget {
+            id: "opencode",
+            display: "OpenCode",
+            root: ".local/share/opencode",
+            shapes: &OPENCODE_SHAPES,
+        },
+        AgentTarget {
+            id: "codex",
+            display: "Codex CLI",
+            root: ".codex",
+            shapes: &CODEX_SHAPES,
+        },
+        AgentTarget {
+            id: "gemini",
+            display: "Gemini CLI",
+            root: ".gemini",
+            shapes: &GEMINI_SHAPES,
+        },
+    ];
+
+    fn agent_row(id: &str) -> &'static AgentTarget {
+        AGENTS
+            .iter()
+            .find(|a| a.id == id)
+            .expect("the agent row must exist in the table")
+    }
+
+    #[test]
+    fn agents_table_carries_the_four_rows() {
+        // The table is the SSOT for ids/roots/display names; pin its
+        // content so an accidental row edit surfaces here first.
+        let ids: Vec<&str> = AGENTS.iter().map(|a| a.id).collect();
+        assert_eq!(ids, vec!["claude", "opencode", "codex", "gemini"]);
+        let opencode = agent_row("opencode");
+        assert_eq!(opencode.display, "OpenCode");
+        assert_eq!(opencode.root, ".local/share/opencode");
+        let codex = agent_row("codex");
+        assert_eq!(codex.display, "Codex CLI");
+        assert_eq!(codex.root, ".codex");
+        let gemini = agent_row("gemini");
+        assert_eq!(gemini.display, "Gemini CLI");
+        assert_eq!(gemini.root, ".gemini");
+    }
+
+    #[test]
+    fn new_rows_reject_protected_paths_fail_closed() {
+        // The surveyed protected content of each root, written as real
+        // files: the gate must refuse every one of them *by shape* (the
+        // allowlist is the definition of deletable — never a blocklist).
+        // This doubles as proof the AgentShapes structure is untouched:
+        // the refusals ride the unchanged classify_rel.
+        let tmp = TempDir::new().unwrap();
+        let cases: &[(&str, &Path, &[&str])] = &[
+            (
+                "opencode",
+                &tmp.path().join(".local/share/opencode"),
+                &[
+                    "opencode.db",
+                    "opencode.db-wal",
+                    "opencode.db-shm",
+                    "auth.json",
+                    "account.json",
+                    "log/run.log",
+                    "logs/run.log",
+                    "worktree/d563dc/tree.file",
+                    "storage/migration",
+                    "project/config.json",
+                    "bin/opencode",
+                    // cache dirs are wholesale-only shapes: a file or a
+                    // deeper level inside one is never a candidate
+                    "shell/snap.json",
+                    "snapshot/a/b/payload",
+                ],
+            ),
+            (
+                "codex",
+                &tmp.path().join(".codex"),
+                &[
+                    "auth.json",
+                    "config.toml",
+                    "sessions/conv.jsonl",
+                    "log/2026/run.log",
+                ],
+            ),
+            (
+                "gemini",
+                &tmp.path().join(".gemini"),
+                &[
+                    "settings.json",
+                    "oauth_creds.json",
+                    "google_accounts.json",
+                    "state.json",
+                    "user_id",
+                    "installation_id",
+                    "GEMINI.md",
+                    "antigravity/a",
+                    "config/settings",
+                    "sandbox/s",
+                    "tmp/a/b",
+                ],
+            ),
+        ];
+        for (id, root, rels) in cases {
+            fs::create_dir_all(root).unwrap();
+            for rel in *rels {
+                put(root, rel, 8);
+                assert_eq!(
+                    resolve_allowed(agent_row(id), root, Path::new(rel)),
+                    Err(GuardError::NotAllowed),
+                    "agent {id}: protected {rel} must never be a candidate"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn new_rows_allow_only_their_own_cache_dir_names() {
+        // Each agent's cache dirs resolve as wholesale-dir shapes, and the
+        // same bare name is NOT a shape for a different agent (per-row
+        // allowlists, never a shared one).
+        let tmp = TempDir::new().unwrap();
+        let oc = tmp.path().join(".local/share/opencode");
+        let cx = tmp.path().join(".codex");
+        let gm = tmp.path().join(".gemini");
+        fs::create_dir_all(oc.join("shell")).unwrap();
+        fs::create_dir_all(cx.join("log")).unwrap();
+        fs::create_dir_all(gm.join("tmp")).unwrap();
+        assert_eq!(
+            resolve_allowed(agent_row("opencode"), &oc, Path::new("shell")),
+            Ok(oc.join("shell"))
+        );
+        assert_eq!(
+            resolve_allowed(agent_row("codex"), &cx, Path::new("log")),
+            Ok(cx.join("log"))
+        );
+        assert_eq!(
+            resolve_allowed(agent_row("gemini"), &gm, Path::new("tmp")),
+            Ok(gm.join("tmp"))
+        );
+        // cross-agent names are refused by shape before the filesystem
+        assert_eq!(
+            resolve_allowed(agent_row("opencode"), &oc, Path::new("tmp")),
+            Err(GuardError::NotAllowed)
+        );
+        assert_eq!(
+            resolve_allowed(agent_row("codex"), &cx, Path::new("shell")),
+            Err(GuardError::NotAllowed)
+        );
+        assert_eq!(
+            resolve_allowed(agent_row("gemini"), &gm, Path::new("log")),
+            Err(GuardError::NotAllowed)
+        );
+    }
+
+    #[test]
+    fn opencode_snapshot_two_level_dir_is_judged_recursively_and_strictly() {
+        // The age gate reuses newest_mtime (recursive) + age::is_older_than
+        // (strict >): no per-agent age logic exists or may appear. The
+        // snapshot's two hash levels are judged from the inner file's
+        // mtime alone — the freshly created dir mtimes are ignored because
+        // the subtree below each holds files.
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join(".local/share/opencode");
+        let now = SystemTime::now();
+        let inner = root.join("snapshot/abc123/abc123def/payload.bin");
+        fs::create_dir_all(inner.parent().unwrap()).unwrap();
+        fs::write(&inner, b"x").unwrap();
+
+        set_mtime(&inner, now - Duration::from_secs(30 * SECONDS_PER_DAY));
+        assert!(
+            scan_caches(agent_row("opencode"), &root, now, 30).is_empty(),
+            "exactly keep_days old is NOT a candidate (strict >)"
+        );
+
+        set_mtime(&inner, now - Duration::from_secs(30 * SECONDS_PER_DAY + 1));
+        let caches = scan_caches(agent_row("opencode"), &root, now, 30);
+        assert_eq!(caches.len(), 1, "{caches:?}");
+        assert_eq!(caches[0].id, "opencode/snapshot");
+        assert_eq!(caches[0].path, root.join("snapshot"));
+    }
+
+    #[test]
+    fn gemini_tmp_boundary_is_strictly_older() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join(".gemini");
+        let now = SystemTime::now();
+        let inner = root.join("tmp/abc123/session.json");
+        fs::create_dir_all(inner.parent().unwrap()).unwrap();
+        fs::write(&inner, b"x").unwrap();
+
+        set_mtime(&inner, now - Duration::from_secs(30 * SECONDS_PER_DAY));
+        assert!(
+            scan_caches(agent_row("gemini"), &root, now, 30).is_empty(),
+            "exactly keep_days old is NOT a candidate (strict >)"
+        );
+
+        set_mtime(&inner, now - Duration::from_secs(30 * SECONDS_PER_DAY + 1));
+        let caches = scan_caches(agent_row("gemini"), &root, now, 30);
+        assert_eq!(caches.len(), 1, "{caches:?}");
+        assert_eq!(caches[0].id, "gemini/tmp");
+    }
+
+    #[test]
+    fn opencode_log_dir_is_never_a_cache_candidate() {
+        // Structural double-count guard: the logs cleaner owns
+        // `~/.local/share/opencode/logs` (log.rs builtin target); the
+        // opencode row's cache_dirs must not cover it — aged log content
+        // yields no ai-agents candidate at all.
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join(".local/share/opencode");
+        let log = put_aged(&root, "logs/run-2026.log", 40, 1024);
+        put_aged(&root, "log/run.log", 40, 1024);
+
+        let caches = scan_caches(agent_row("opencode"), &root, SystemTime::now(), 30);
+        assert!(caches.is_empty(), "{caches:?}");
+        assert!(log.exists(), "the unit scan never deletes anything");
+    }
+
+    #[test]
+    fn with_agents_three_new_rows_yield_exactly_their_five_ids() {
+        // The seam test: a table of exactly the new rows (no Claude row)
+        // scans all three roots and emits precisely the five cache ids —
+        // prefixed, sorted, and accepted by clean_selected.
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let oc_root = home.join(".local/share/opencode");
+        put_aged(&oc_root, "shell/def456/snap.json", 40, 1024);
+        put_aged(&oc_root, "tool-output/tool_1/out.txt", 40, 1024);
+        put_aged(&oc_root, "snapshot/abc123/abc123def/payload.bin", 40, 1024);
+        put_aged(&home.join(".codex"), "log/agent.log", 40, 1024);
+        put_aged(&home.join(".gemini"), "tmp/abc123/session.json", 40, 1024);
+
+        let cl = cleaner(&tmp).with_agents(NEW_ROWS);
+        assert!(matches!(cl.detect().status, ScanStatus::Pruneable(_)));
+        let mut ids: Vec<String> = cl
+            .selectable_items()
+            .unwrap()
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        ids.sort();
+        assert_eq!(
+            ids,
+            vec![
+                "codex/log",
+                "gemini/tmp",
+                "opencode/shell",
+                "opencode/snapshot",
+                "opencode/tool-output",
+            ],
+            "the five cache ids are agent-prefixed and nothing else"
+        );
+
+        // A selected deletion may cross agents: picking codex/log and
+        // gemini/tmp deletes exactly those units and nothing else.
+        let cl = cleaner(&tmp).with_agents(NEW_ROWS);
+        let opts = CleanOptions {
+            selected_items: Some(vec!["codex/log".into(), "gemini/tmp".into()]),
+            trash_mode: crate::trash::TrashMode::Permanent,
+            ..Default::default()
+        };
+        let r = cl.clean(false, &DeepSuppressReporter, &opts).unwrap();
+        assert!(r.skipped.is_empty(), "{:?}", r.skipped);
+        assert!(r.bytes_freed > 0);
+        assert!(!home.join(".codex/log").exists());
+        assert!(!home.join(".gemini/tmp").exists());
+        assert!(oc_root.join("shell").exists(), "unselected units survive");
+    }
+
+    #[test]
+    fn with_agents_codex_only_row_without_root_is_not_found() {
+        // The not-installed gate is per row: a table carrying only the
+        // codex row over a HOME without ~/.codex is NotFound, never an
+        // error — the E2E not-found pin, redone at the seam level.
+        let tmp = TempDir::new().unwrap();
+        let cl = cleaner(&tmp).with_agents(&NEW_ROWS[1..2]);
+        assert!(matches!(cl.detect().status, ScanStatus::NotFound));
+        assert!(cl.selectable_items().unwrap().is_empty());
+        let r = cl
+            .clean(false, &DeepSuppressReporter, &CleanOptions::default())
+            .unwrap();
+        assert_eq!(r.bytes_freed, 0);
+        assert_eq!(r.exit_code(), 0);
     }
 }

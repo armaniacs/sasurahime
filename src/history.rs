@@ -624,26 +624,57 @@ mod tests {
 
     #[test]
     fn append_history_truncates_to_max_entries() {
+        // Truncate is a stateless invariant: a file holding more than
+        // MAX_HISTORY_ENTRIES entries plus one append must yield a file with
+        // at most MAX_HISTORY_ENTRIES entries, keeping the newest at the head.
+        // Seeding the file once and appending a single entry exercises the
+        // same load -> push -> sort -> truncate code path as the old
+        // endurance loop, without paying fsync per call.
         let tmp = TempDir::new().unwrap();
         let history_dir = tmp.path().join(".local/share/sasurahime");
-        // Push more entries than MAX_HISTORY_ENTRIES
-        for i in 0..MAX_HISTORY_ENTRIES + 10 {
-            let ts = format!("2026-05-25T{:02}:00:00+09:00", i % 24);
-            append_history(
-                &HistoryEntry {
-                    timestamp: ts,
-                    cleaner: "uv".to_string(),
-                    freed_bytes: 100,
-                    skipped_count: 0,
-                    moved_to_trash: false,
-                },
-                &history_dir,
-            )
-            .unwrap();
-        }
-        let history_path = history_dir.join("history.json");
-        let loaded = load_history(&history_path);
+        std::fs::create_dir_all(&history_dir).unwrap();
+        // Seed timestamps must be unique and strictly ascending so the seed
+        // order is unambiguous. With one fixed UTC offset, zero-padded
+        // ISO-8601 fields make lexicographic order equal chronological
+        // order; the day field carries the overflow past 24h.
+        let timestamp_for = |i: usize| {
+            let day = 1 + i / (24 * 60);
+            let hour = (i / 60) % 24;
+            let minute = i % 60;
+            format!("2026-05-{day:02}T{hour:02}:{minute:02}:00+09:00")
+        };
+        let seed_count = MAX_HISTORY_ENTRIES + 1;
+        let seed_entries: Vec<HistoryEntry> = (0..seed_count)
+            .map(|i| HistoryEntry {
+                timestamp: timestamp_for(i),
+                cleaner: "uv".to_string(),
+                freed_bytes: 100,
+                skipped_count: 0,
+                moved_to_trash: false,
+            })
+            .collect();
+        // Write the seed through the exact serializer append_history uses, so
+        // the file is shape-identical to one produced by real appends.
+        let seed_json = serde_json::to_string_pretty(&seed_entries).unwrap();
+        std::fs::write(history_dir.join("history.json"), seed_json).unwrap();
+        // One real append. Index seed_count maps to a timestamp strictly
+        // newer than every seed by construction, and 424_242 does not collide
+        // with any seed freed_bytes, so the survivor at the head is the
+        // appended entry.
+        let appended = HistoryEntry {
+            timestamp: timestamp_for(seed_count),
+            cleaner: "uv".to_string(),
+            freed_bytes: 424_242,
+            skipped_count: 0,
+            moved_to_trash: false,
+        };
+        append_history(&appended, &history_dir).unwrap();
+        let loaded = load_history(&history_dir.join("history.json"));
         assert_eq!(loaded.len(), MAX_HISTORY_ENTRIES);
+        assert_eq!(
+            loaded[0].freed_bytes, 424_242,
+            "sort + truncate composition must keep the newest entry first"
+        );
     }
 
     #[test]

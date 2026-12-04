@@ -1,31 +1,14 @@
-use assert_cmd::Command;
 use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
 
-fn sasurahime(home: &Path) -> Command {
-    let mut cmd = Command::cargo_bin("sasurahime").unwrap();
-    cmd.env("HOME", home).env("PATH", "/usr/bin:/bin");
-    cmd
-}
+mod common;
+use common::{sasurahime, set_mtime};
 
 fn put(home: &Path, rel: &str, bytes: usize) {
     let p = home.join("Library/Application Support").join(rel);
     fs::create_dir_all(p.parent().unwrap()).unwrap();
     fs::write(p, vec![1u8; bytes]).unwrap();
-}
-
-fn set_mtime(path: &Path, mtime: std::time::SystemTime) {
-    // std::fs::set_times requires an open fd, and write-open is impossible
-    // for directories, so dirs open read-only (futimens accepts that).
-    let f = if path.is_dir() {
-        fs::File::open(path)
-    } else {
-        fs::File::options().write(true).open(path)
-    }
-    .unwrap();
-    f.set_times(fs::FileTimes::new().set_modified(mtime))
-        .unwrap();
 }
 
 const OVER_THRESHOLD: usize = 65 * 1024 * 1024;
