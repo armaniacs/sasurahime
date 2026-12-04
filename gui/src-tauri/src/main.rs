@@ -154,6 +154,11 @@ struct SelectableItemDto {
 struct CleanResultDto {
     name: String,
     bytes_freed: u64,
+    /// The deletion mode the row shows. Clean path: the seam's own record of
+    /// what actually happened (authoritative). Preview path: the mode the
+    /// run WOULD use, per-call resolved (`display_uses_trash`) — the dry-run
+    /// result's own value is hardcoded `false` and would mislabel every
+    /// preview 「完全削除」.
     uses_trash: bool,
     dry_run: bool,
     skipped: Vec<SkippedDto>,
@@ -518,20 +523,40 @@ fn to_selectable_item_dto(item: &SelectableItem) -> SelectableItemDto {
     }
 }
 
+/// The `uses_trash` a DTO shows. WHY two sources: a REAL clean's value is
+/// the seam's own record of what actually happened (authoritative — the
+/// seam contract pins `uses_trash` to the actual deletion), while a
+/// PREVIEW's value must NOT come from the result: the CLI-era dry-run
+/// convention returns `CleanResult::empty()`, whose `uses_trash` is
+/// hardcoded `false` (src/cleaner.rs), which rendered 「完全削除」 for every
+/// preview regardless of the trash-mode setting (smoke-test bug). The
+/// preview therefore shows the mode the run WOULD use, resolved from the
+/// same freshly-loaded config the run resolves (`resolve_trash_mode`,
+/// per-call reload) — never a config-file mutation, never a faked result.
+fn display_uses_trash(result: &CleanResult, dry_run: bool, config: &Config) -> bool {
+    if dry_run {
+        resolve_trash_mode(config) == sasurahime::trash::TrashMode::Trash
+    } else {
+        result.uses_trash
+    }
+}
+
 /// Maps a seam `CleanResult` onto the IPC DTO. `confirmations` and
 /// `selectable_items` are the preview path's pending requirements and item
 /// checklist (web parity: what the web preview job surfaces); the clean path
-/// passes empty lists.
+/// passes empty lists. `config` is the freshly-loaded config the run used —
+/// it decides the preview's `uses_trash` (see `display_uses_trash`).
 fn to_dto(
     result: &CleanResult,
     dry_run: bool,
+    config: &Config,
     confirmations: Vec<ConfirmationDto>,
     selectable_items: Vec<SelectableItemDto>,
 ) -> CleanResultDto {
     CleanResultDto {
         name: result.name.to_string(),
         bytes_freed: result.bytes_freed,
-        uses_trash: result.uses_trash,
+        uses_trash: display_uses_trash(result, dry_run, config),
         dry_run,
         skipped: result
             .skipped
@@ -1176,13 +1201,13 @@ async fn run_clean_command(
         } else {
             (Vec::new(), Vec::new())
         };
-        Ok((result, confirmations, selectable_items))
+        Ok((result, config, confirmations, selectable_items))
     })
     .await
     .map_err(|e| format_gui_error(&anyhow::anyhow!(e)))?;
     outcome
-        .map(|(result, confirmations, selectable_items)| {
-            to_dto(&result, dry_run, confirmations, selectable_items)
+        .map(|(result, config, confirmations, selectable_items)| {
+            to_dto(&result, dry_run, &config, confirmations, selectable_items)
         })
         .map_err(|e| format_gui_error(&e))
 }
@@ -1644,7 +1669,7 @@ mod tests {
     #[test]
     fn to_dto_maps_freed_result_and_dry_run_flag() {
         let result = CleanResult::freed("uv", 4096, true);
-        let dto = to_dto(&result, false, Vec::new(), Vec::new());
+        let dto = to_dto(&result, false, &Config::default(), Vec::new(), Vec::new());
         assert_eq!(dto.name, "uv");
         assert_eq!(dto.bytes_freed, 4096);
         assert!(dto.uses_trash);
@@ -1661,11 +1686,65 @@ mod tests {
             path: PathBuf::from("/tmp/a b/log.txt"),
             reason: SkipCause::Reason("使用中".to_string()),
         });
-        let dto = to_dto(&result, true, Vec::new(), Vec::new());
+        let dto = to_dto(&result, true, &Config::default(), Vec::new(), Vec::new());
         assert!(dto.dry_run);
         assert_eq!(dto.skipped.len(), 1);
         assert_eq!(dto.skipped[0].path, "/tmp/a b/log.txt");
         assert_eq!(dto.skipped[0].reason, "使用中");
+    }
+
+    #[test]
+    fn preview_dto_uses_trash_follows_the_resolved_trash_mode() {
+        // スモーク修正波 pin: the preview showed 「完全削除」 even in trash
+        // mode because the seam's dry-run result is `CleanResult::empty()`,
+        // whose `uses_trash` is hardcoded false. The preview DTO must carry
+        // the mode the RUN would resolve from the same per-call config
+        // (trash_mode on → uses_trash true, off → false); the dry-run
+        // result's own (always false) value never wins.
+        let dry_run_result = CleanResult::empty("cargo");
+        let (_on, on_path) = temp_config("trash_mode = true\n");
+        let on = to_dto(
+            &dry_run_result,
+            true,
+            &load_config_for_run(&on_path, &Config::default()),
+            Vec::new(),
+            Vec::new(),
+        );
+        assert!(on.uses_trash);
+        let (_off, off_path) = temp_config("trash_mode = false\n");
+        let off = to_dto(
+            &dry_run_result,
+            true,
+            &load_config_for_run(&off_path, &Config::default()),
+            Vec::new(),
+            Vec::new(),
+        );
+        assert!(!off.uses_trash);
+        // The seam's bytes stay the seam's bytes (0 here): the fix never
+        // fakes anything but the deletion-mode display.
+        assert_eq!(on.bytes_freed, 0);
+        assert!(on.dry_run);
+    }
+
+    #[test]
+    fn clean_dto_keeps_the_seam_result_uses_trash_over_the_config() {
+        // The real run's `uses_trash` is the seam's authoritative record of
+        // what actually happened: it passes through even when it contradicts
+        // the config snapshot (a seam-contract pin, not a config echo).
+        let config = Config {
+            trash_mode: true,
+            ..Default::default()
+        };
+        let dto = to_dto(
+            &CleanResult::freed("cargo", 4096, false),
+            false,
+            &config,
+            Vec::new(),
+            Vec::new(),
+        );
+        assert!(!dto.uses_trash);
+        assert_eq!(dto.bytes_freed, 4096);
+        assert!(!dto.dry_run);
     }
 
     // --- target list ----------------------------------------------------------
@@ -1879,7 +1958,13 @@ mod tests {
         let ids: Vec<&str> = pending.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, vec!["apfs_snapshot_urgency_4"]);
         let dtos = pending.iter().map(to_confirmation_dto).collect();
-        let dto = to_dto(&CleanResult::freed("uv", 0, true), true, dtos, Vec::new());
+        let dto = to_dto(
+            &CleanResult::freed("uv", 0, true),
+            true,
+            &Config::default(),
+            dtos,
+            Vec::new(),
+        );
         assert_eq!(dto.confirmations.len(), 1);
         assert_eq!(dto.confirmations[0].id, "apfs_snapshot_urgency_4");
         assert!(!dto.confirmations[0].title.is_empty());
@@ -1997,6 +2082,7 @@ mod tests {
         let preview = to_dto(
             &CleanResult::freed("library-logs", 0, true),
             true,
+            &Config::default(),
             Vec::new(),
             vec![to_selectable_item_dto(&item)],
         );
@@ -2008,6 +2094,7 @@ mod tests {
         let clean = to_dto(
             &CleanResult::freed("library-logs", 4096, false),
             false,
+            &Config::default(),
             Vec::new(),
             Vec::new(),
         );

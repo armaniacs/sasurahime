@@ -8,6 +8,9 @@ import {
   missingConfirmationTitles,
   runGateDecision,
 } from "./run-gate.js";
+// The preview summary's byte-source decision is pure too (no DOM) so
+// scripts/check-gui-preview-summary.mjs can pin it under plain node.
+import { previewSummaryDecision } from "./preview-summary.js";
 
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
@@ -238,7 +241,11 @@ function openTargetDetail(name) {
   // late preview for A must never pass the stale guard and enable a run
   // of B on A's result (the close handler uses the same idiom).
   detailState.seq += 1;
-  detailState.target = { name };
+  // The scan row's size feeds the preview summary's honest fallback
+  // (preview-summary.js): the freshest estimate the user just saw for this
+  // target. A target opened without a scan (explore view) simply has none.
+  const scanRow = scanState.rows.find((row) => row.name === name) || null;
+  detailState.target = { name, scanSizeBytes: scanRow ? scanRow.size_bytes : null };
   detailState.previewed = false;
   detailState.selected.clear();
   detailState.approved.clear();
@@ -532,11 +539,35 @@ function updateRunGate() {
   );
 }
 
+// The preview summary's not-estimated note, shown with the scan-time
+// fallback only (web i18n vocabulary spirit: scannedSize + previewNotEstimated,
+// GUI wording).
+const PREVIEW_SCAN_ESTIMATE_NOTE = "スキャン時の試算値です（実行時に再計測されます）";
+
+// The 解放見込み part of the PREVIEW summary, decided by the pure
+// preview-summary decision (pinned by scripts/check-gui-preview-summary.mjs):
+// a real dry-run estimate keeps 「解放見込み」, a 0 B estimate falls back to
+// the scan row's size labeled as a scan-time estimate, and 0/0 shows no
+// number at all. The RUN result (解放済み) never goes through this.
+function previewBytesPart(dto) {
+  const decision = previewSummaryDecision({
+    bytesFreed: dto.bytesFreed,
+    scanSizeBytes: detailState.target && detailState.target.scanSizeBytes,
+  });
+  if (decision.kind === "preview") {
+    return `解放見込み: ${formatBytes(decision.bytes)}`;
+  }
+  if (decision.kind === "scan-estimate") {
+    return `解放見込み (スキャン値): ${formatBytes(decision.bytes)} ― ${PREVIEW_SCAN_ESTIMATE_NOTE}`;
+  }
+  return "解放見込み: 試算なし";
+}
+
 function renderResult(boxId, summaryId, listId, dto, isPreview) {
   const summary = document.getElementById(summaryId);
   const parts = [`対象: ${dto.name || "-"}`];
   parts.push(
-    isPreview ? `解放見込み: ${formatBytes(dto.bytesFreed)}` : `解放済み: ${formatBytes(dto.bytesFreed)}`,
+    isPreview ? previewBytesPart(dto) : `解放済み: ${formatBytes(dto.bytesFreed)}`,
   );
   parts.push(dto.usesTrash ? "ごみ箱へ移動" : "完全削除");
   summary.textContent = parts.join(" / ");
