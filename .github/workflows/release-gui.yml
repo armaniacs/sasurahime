@@ -1,0 +1,98 @@
+name: Release GUI
+
+# Attaches the unsigned macOS .app to the release `make release` already
+# created (gh release create). Triggering on the release event — not on tag
+# push — is what avoids double-creating the release: Makefile's release-github
+# step publishes first, this workflow only appends assets to it.
+
+on:
+  release:
+    types: [published]
+  # Dry-run entry point: builds the bundle and uploads it as a workflow
+  # artifact without touching any release.
+  workflow_dispatch:
+
+# Least privilege: read-only by default; only the publish job elevates.
+permissions:
+  contents: read
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: |
+          # Same pin as ci.yml so the released .app comes from the tested
+          # toolchain (bump both PINNED values together). No rustdoc repair
+          # dance here: a release build never runs doctests, so rust-docs
+          # is not needed.
+          PINNED=1.99.1
+          rustup toolchain install "$PINNED" --profile minimal --no-self-update
+          rustup default "$PINNED"
+
+      - name: Cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-release-gui-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Build .app bundle
+        run: ./scripts/build-macos-app.sh
+
+      - name: Package .app
+        run: |
+          # ditto, not zip: plain zip drops macOS resource forks and
+          # Gatekeeper then reports the app as "damaged".
+          mkdir -p release-assets
+          ditto -c -k --sequesterRsrc --keepParent dist/sasurahime.app \
+            release-assets/sasurahime-gui-macos-arm64.app.zip
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: release-assets/*
+
+  # Only a real release publication reaches this job; workflow_dispatch runs
+  # stop after the artifact upload above.
+  publish-gui-assets:
+    if: github.event_name == 'release'
+    needs: build-macos
+    runs-on: macos-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-macos
+          path: release-assets
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          LC_ALL=C shasum -a 256 *.zip | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          # Attestation binds to the zip (the subject users download and
+          # verify), not to individual binaries.
+          subject-path: release-assets/*.zip
+
+      - name: Attach assets to the existing release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.release.tag_name }}
+          # Explicit false: the release notes were written by make release
+          # from CHANGELOG.md; regenerating them here would overwrite them.
+          generate_release_notes: false
+          files: release-assets/*

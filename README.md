@@ -52,6 +52,50 @@ brew tap armaniacs/sasurahime
 brew install sasurahime
 ```
 
+## GUI app (macOS)
+
+A native macOS app wraps the same engine. It reads the cleaner registry, so
+every target you can clean from the CLI is cleanable from the GUI too — new
+targets appear in the GUI automatically.
+
+Download from
+[Releases](https://github.com/armaniacs/sasurahime/releases/latest):
+`sasurahime-gui-macos-arm64.app.zip` (Apple Silicon) plus `SHA256SUMS.txt`.
+The release bundle is arm64-only; Intel Macs, build from source (`make app`).
+
+Build it yourself (npm is not required):
+
+```bash
+make app          # assemble dist/sasurahime.app (release build, ad-hoc codesign)
+make run-gui      # run the GUI straight from cargo during development
+make install-app  # copy dist/sasurahime.app to /Applications
+```
+
+### First launch (unsigned app)
+
+Release builds are unsigned and unnotarized, so Gatekeeper intervenes on the
+first launch. On macOS 15 (Sequoia) and later:
+
+1. Double-click `sasurahime.app` and dismiss the warning dialog.
+2. Open **System Settings → Privacy & Security**, scroll to the Security
+   section, click **Open Anyway** next to sasurahime, authenticate, then
+   click **Open**.
+
+If macOS instead reports the app as "damaged and can't be opened", clear the
+quarantine attribute and launch again:
+
+```bash
+xattr -dr com.apple.quarantine /Applications/sasurahime.app
+```
+
+Verify the download before opening it (every release ships checksums and a
+build-provenance attestation):
+
+```bash
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+gh attestation verify sasurahime-gui-macos-arm64.app.zip --repo armaniacs/sasurahime
+```
+
 ## Usage
 
 ```bash
@@ -310,6 +354,50 @@ Homebrew で入れる場合:
 ```bash
 brew tap armaniacs/sasurahime
 brew install sasurahime
+```
+
+## GUI アプリ（macOS）
+
+ネイティブの macOS アプリも同じエンジンを使います。クリーナーレジストリを
+読むため、CLI で掃除できるターゲットはすべて GUI からも掃除できます。新しい
+ターゲットは GUI にも自動で反映されます。
+
+[Releases](https://github.com/armaniacs/sasurahime/releases/latest) から
+`sasurahime-gui-macos-arm64.app.zip`（Apple Silicon）と `SHA256SUMS.txt` を
+ダウンロードしてください。リリースの .app は arm64 専用です。Intel Mac は
+ソースからビルドしてください（`make app`）。
+
+自分でビルドする場合（npm 不要）:
+
+```bash
+make app          # dist/sasurahime.app を組み立て（release ビルド + ad-hoc 署名）
+make run-gui      # 開発中は cargo から直接起動
+make install-app  # dist/sasurahime.app を /Applications へコピー
+```
+
+### 未署名アプリの初回起動
+
+リリース版は未署名・未公証のため、初回起動時は Gatekeeper が介入します。
+macOS 15（Sequoia）以降では:
+
+1. `sasurahime.app` をダブルクリックし、警告ダイアログは一旦閉じます。
+2. **システム設定 → プライバシーとセキュリティ** を開き、セキュリティ欄の
+   sasurahime の横にある **このまま開く** をクリックして認証し、
+   **開く** を押します。
+
+「壊れているため開けません」と表示される場合は、検疫属性を外してから
+もう一度起動します:
+
+```bash
+xattr -dr com.apple.quarantine /Applications/sasurahime.app
+```
+
+起動する前にダウンロードを検証できます（各リリースにチェックサムと
+build provenance の attestation を添付しています）:
+
+```bash
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+gh attestation verify sasurahime-gui-macos-arm64.app.zip --repo armaniacs/sasurahime
 ```
 
 ## 使い方

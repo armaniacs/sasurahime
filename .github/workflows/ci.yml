@@ -43,10 +43,10 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
 
       - name: fmt
-        run: cargo fmt --check
+        run: cargo fmt --all -- --check
 
       - name: clippy
-        run: cargo clippy -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: test
         run: |
@@ -64,7 +64,7 @@ jobs:
           ) &
           WATCHER_PID=$!
           set +e
-          cargo test
+          cargo test --workspace
           STATUS=$?
           set -e
           kill "$WATCHER_PID" 2>/dev/null || true
@@ -86,3 +86,14 @@ jobs:
           echo "=== auto_policy with nocapture ==="
           RUSTDOC_PATH="$RUSTDOC_PATH" cargo test --test auto_policy -- --nocapture || true
           exit $STATUS
+
+      - name: Frontend syntax (node --check)
+        run: |
+          node --check gui/dist/app.js
+          node --check gui/dist/run-gate.js
+
+      - name: Shell script syntax (bash -n)
+        run: bash -n scripts/*.sh
+
+      - name: GUI e2e (frontend checks + tests + .app bundle)
+        run: ./scripts/e2e-gui.sh

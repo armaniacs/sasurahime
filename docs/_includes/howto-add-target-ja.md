@@ -42,7 +42,7 @@ pub fn my_cache(home: &Path, runner: Box<dyn CommandRunner>) -> Self {
 ```
 
 ```rust
-// src/main.rs の define_cleaners! ブロック内：
+// src/registry.rs の define_cleaners! ブロック内：
 MyTool : "my-tool" => "MyTool パッケージキャッシュ";
 (|_home, _config| cleaners::generic::CliCleaner::my_tool(Box::new(SystemCommandRunner))),
 ```
@@ -51,14 +51,14 @@ CLI への委譲とパスの削除の分岐は 2 つの型の中で完結して�
 
 ### パス A：標準クリーナー（推奨）
 
-ほとんどのクリーナー（シンプルな `{ dry_run: bool }` 型で単一のファクトリ関数を持つもの）は `src/main.rs` の `define_cleaners!` マクロを使用します。追加には **3 箇所** の変更が必要です：
+ほとんどのクリーナー（シンプルな `{ dry_run: bool }` 型で単一のファクトリ関数を持つもの）は `src/registry.rs` の `define_cleaners!` マクロを使用します。追加には **3 箇所** の変更が必要です：
 
 1. `Cleaner` トレイトを実装した `src/cleaners/<name>.rs` を作成する
 2. `src/cleaners/mod.rs` に `pub mod <name>;` を登録する
-3. `src/main.rs` の `define_cleaners!` 呼び出しに 1 行追加する
+3. `src/registry.rs` の `define_cleaners!` 呼び出しに 1 行追加する
 
 ```rust
-// src/main.rs の define_cleaners! ブロック内：
+// src/registry.rs の define_cleaners! ブロック内：
 MyNewTarget : "my-new-target" => "このクリーナーの説明";
 (|home, _config| cleaners::my_new_target::MyNewTargetCleaner::new(home, Box::new(SystemCommandRunner))),
 ```
@@ -84,12 +84,12 @@ MyNewTarget : "my-new-target" => "このクリーナーの説明";
 | クリーン前の事前チェック | `Xcode`（実行中プロセスの検出） |
 | 完全に異なる動作 | `Trash`（スキャンのみ、クリーン時に警告） |
 
-これらの場合は、`define_cleaners!` の表に **special 行** を 1 行追加し、`src/main.rs` に **手動ディスパッチ** を追加します：
+これらの場合は、`define_cleaners!` の表（`src/registry.rs`）に **special 行** を 1 行追加し、`src/main.rs` に **手動ディスパッチ** を追加します：
 
 1. 表に special 行を 1 行追加します。行ヘッダが列挙子、CLI 名、clap 用の説明、`special` マーカー、`targets` 一覧の説明、`dry_run` マーカーを持ち、フィールドはそのまま書き写します：
 
 ```rust
-// src/main.rs の define_cleaners! 表の special 行セクション内：
+// src/registry.rs の define_cleaners! 表の special 行セクション内：
 MySpecialTarget : "my-target"
     => "このクリーナーの説明" ;
 special ;
@@ -125,10 +125,12 @@ special クリーナーでは `impl CleanTarget`、`SUPPORTED_TARGETS`、`matche
 5. 品質ゲートを通過させます：
 
 ```bash
-cargo fmt --check && cargo clippy --tests -- -D warnings && cargo test
+cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 ```
 
 参考として、既存のクリーナー（標準クリーナーは `uv.rs`、特別ディスパッチクリーナーは `library_logs.rs`）を参照してください。
+
+登録はレジストリ 1 拠点だけです: ネイティブ GUI（`gui/src-tauri`）は同じ `ALL_TARGETS` 表（`sasurahime::registry`）を読むため、登録したターゲットは GUI にも自動で反映されます。GUI 側の登録作業は不要です。
 
 
 </div>
