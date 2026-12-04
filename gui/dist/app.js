@@ -203,10 +203,34 @@ function buildScanRow(target) {
 // Target detail: preview (dry-run) -> confirm -> clean, two-stage gate
 // ---------------------------------------------------------------------------
 
+// Web vocabulary (src/web/assets/flow.js): targets whose whole-clean run the
+// web UI refuses while no individual item is picked. The SSOT for this set is
+// web's flow.js; the GUI mirrors it because its item checklist lives in the
+// preview detail panel instead of a scan-table drawer.
+const MULTI_SELECT_REQUIRED_TARGETS = new Set([
+  "library-caches",
+  "library-logs",
+  "app-support",
+  "orphan-containers",
+  "ios-backup",
+  "ollama",
+  "apfs-snapshot",
+]);
+
+// Web's exact wording (src/web/assets/i18n.js): the empty-selection refusal
+// for a selection target, and the all-confirmed hint of the confirm box.
+const ITEMS_REQUIRED_HINT = "この対象は削除する個別項目にチェックを入れてから試算してください。";
+const CONFIRM_REQUIRED_HINT =
+  "上記の必須確認項目すべてにチェックを入れると実行ボタンが有効になります。";
+
 const detailState = {
   target: null,
   previewed: false,
   seq: 0, // race guard: only the latest preview/clean may render
+  selected: new Set(), // checked selectable-item ids (the preview's selection)
+  approved: new Set(), // checked confirmation ids (approved_confirmations)
+  items: [], // the preview's selectable-item checklist rows
+  confirmations: [], // the preview's pending confirmation requirements
 };
 
 function openTargetDetail(name) {
@@ -216,6 +240,10 @@ function openTargetDetail(name) {
   detailState.seq += 1;
   detailState.target = { name };
   detailState.previewed = false;
+  detailState.selected.clear();
+  detailState.approved.clear();
+  detailState.items = [];
+  detailState.confirmations = [];
 
   document.getElementById("detail-name").textContent = name;
   document.getElementById("detail-desc").textContent = descriptionFor(name);
@@ -224,6 +252,7 @@ function openTargetDetail(name) {
   setHidden(document.getElementById("clean-result"), true);
   setHidden(document.getElementById("detail-error"), true);
   setHidden(document.getElementById("detail-progress"), true);
+  setHidden(document.getElementById("run-gate-hint"), true);
   document.getElementById("clean-button").disabled = true;
   document.getElementById("detail-hint").textContent =
     "削除は「プレビュー」で試算を確認した後のみ実行できます。実行はごみ箱への移動が既定です。";
@@ -248,14 +277,27 @@ async function runPreview() {
   progress.textContent = "試算 (プレビュー) を実行しています...";
   setHidden(progress, false);
   try {
-    const dto = await invoke("preview_target", { name: detailState.target.name });
+    // Web parity: the preview is per-selection. Nothing checked means no
+    // items field (a whole-target preview, exactly web's optional-target
+    // semantics) — an empty array never leaves the frontend.
+    const args = { name: detailState.target.name };
+    if (detailState.selected.size > 0) {
+      args.selectedItems = Array.from(detailState.selected);
+    }
+    const dto = await invoke("preview_target", args);
     if (seq !== detailState.seq) {
       return;
     }
     detailState.previewed = true;
+    // Approvals belong to the preview they were checked on (web clears
+    // confirmedWarningIds when a preview starts).
+    detailState.approved.clear();
+    detailState.items = Array.isArray(dto.selectableItems) ? dto.selectableItems : [];
+    detailState.confirmations = Array.isArray(dto.confirmations) ? dto.confirmations : [];
     renderResult("preview-result", "preview-summary", "preview-skips", dto, true);
-    renderPendingConfirmations(dto);
-    cleanButton.disabled = false;
+    renderSelectableItems();
+    renderPendingConfirmations();
+    updateRunGate();
     document.getElementById("detail-hint").textContent =
       "試算を確認しました。「実行する」で削除を実行します (ごみ箱モードの設定に従います)。";
   } catch (err) {
@@ -275,6 +317,12 @@ async function runClean() {
   if (!detailState.target || !detailState.previewed) {
     return; // two-stage gate: never clean without a confirmed preview
   }
+  if (
+    (detailState.confirmations.length > 0 && !allConfirmationsApproved()) ||
+    emptySelectionRefused()
+  ) {
+    return; // the run button is disabled for both; this is the belt to it
+  }
   const seq = ++detailState.seq;
   const cleanButton = document.getElementById("clean-button");
   const previewButton = document.getElementById("preview-button");
@@ -287,16 +335,25 @@ async function runClean() {
   progress.textContent = "削除を実行しています...";
   setHidden(progress, false);
   try {
-    const dto = await invoke("clean_target", {
+    const args = {
       name: detailState.target.name,
-      approvedConfirmations: [],
-    });
+      approvedConfirmations: Array.from(detailState.approved),
+    };
+    if (detailState.selected.size > 0) {
+      args.selectedItems = Array.from(detailState.selected);
+    }
+    const dto = await invoke("clean_target", args);
     if (seq !== detailState.seq) {
       return;
     }
     renderResult("clean-result", "clean-summary", "clean-skips", dto, dto.dryRun);
     // A finished run invalidates the preview: re-preview before another run.
+    // The selection is dropped with it — the deleted items no longer
+    // enumerate, so a stale id would only preview into nothing (web's flow
+    // re-enters at step 1, where re-selection happens).
     detailState.previewed = false;
+    detailState.selected.clear();
+    renderSelectableItems();
     document.getElementById("detail-hint").textContent =
       "実行が完了しました。もう一度実行する場合は「プレビュー」からやり直してください。";
   } catch (err) {
@@ -306,29 +363,179 @@ async function runClean() {
     }
   } finally {
     if (seq === detailState.seq) {
-      cleanButton.disabled = !detailState.previewed;
       previewButton.disabled = false;
+      updateRunGate();
       setHidden(progress, true);
     }
   }
 }
 
-// Web parity: the preview surfaces the confirmation requirements a real
-// clean must have approved. The backend refuses the clean without them
-// (「確認が必要です: …」, the same decision web's confirm endpoint makes);
-// item-level approval UI is a later PBI, so until then this list explains
-// WHY a run is refused instead of offering checkboxes.
-function renderPendingConfirmations(dto) {
+// --- the preview's selectable-item checklist (web item-drawer parity) ------
+
+// Renders from detailState.items; checkbox states come from
+// detailState.selected so a re-preview keeps the user's selection.
+function renderSelectableItems() {
+  const box = document.getElementById("preview-items");
+  const list = document.getElementById("preview-item-list");
+  while (list.firstChild) {
+    list.removeChild(list.firstChild);
+  }
+  for (const item of detailState.items) {
+    list.appendChild(buildSelectableItemRow(item));
+  }
+  setHidden(box, detailState.items.length === 0);
+  document.getElementById("preview-items-count").textContent =
+    detailState.selected.size > 0
+      ? `選択項目 ${detailState.selected.size} 件`
+      : "";
+}
+
+function buildSelectableItemRow(item) {
+  const li = document.createElement("li");
+  const label = el("label", null, "item-row");
+  const checkbox = document.createElement("input");
+  checkbox.type = "checkbox";
+  checkbox.checked = detailState.selected.has(item.id);
+  checkbox.addEventListener("change", () => {
+    if (checkbox.checked) {
+      detailState.selected.add(item.id);
+    } else {
+      detailState.selected.delete(item.id);
+    }
+    onSelectionMutated();
+  });
+  label.appendChild(checkbox);
+
+  const nameWrap = el("span", null, "item-name");
+  nameWrap.appendChild(el("span", item.label || item.id));
+  if (item.detail && item.detail !== item.label) {
+    nameWrap.appendChild(el("span", item.detail, "item-detail"));
+  }
+  if (item.running) {
+    nameWrap.appendChild(el("span", "実行中", "status status-warn"));
+  }
+  if (item.warning) {
+    nameWrap.appendChild(el("span", item.warning, "item-detail"));
+  }
+  label.appendChild(nameWrap);
+
+  label.appendChild(
+    el(
+      "span",
+      item.sizeBytes !== null && item.sizeBytes !== undefined
+        ? formatBytes(item.sizeBytes)
+        : "-",
+      "item-size",
+    ),
+  );
+  li.appendChild(label);
+  return li;
+}
+
+// Any selection change makes the previewed estimate and confirmations stale
+// (web previews per selection: web returns to step 1 and re-previews), so
+// the run needs a fresh preview — approvals are dropped with the preview.
+function onSelectionMutated() {
+  if (detailState.previewed) {
+    detailState.previewed = false;
+    detailState.approved.clear();
+    setHidden(document.getElementById("preview-confirms"), true);
+    document.getElementById("detail-hint").textContent =
+      "選択を変更しました。再度「プレビュー (試算)」で試算してから実行してください。";
+  }
+  renderSelectableItems();
+  updateRunGate();
+}
+
+// --- the preview's pending confirmations (web step-2 confirm-box parity) ---
+
+// One checkbox per requirement; the run button enables only when ALL are
+// approved. The backend keeps its own gate (「確認が必要です: …」) as the
+// safety net — the UI fills approved_confirmations so the gate passes.
+function renderPendingConfirmations() {
   const box = document.getElementById("preview-confirms");
   const list = document.getElementById("preview-confirm-list");
   while (list.firstChild) {
     list.removeChild(list.firstChild);
   }
-  const pending = Array.isArray(dto.confirmations) ? dto.confirmations : [];
-  for (const req of pending) {
-    list.appendChild(el("li", `${req.title} — ${req.message}`));
+  for (const req of detailState.confirmations) {
+    list.appendChild(buildConfirmationRow(req));
   }
-  setHidden(box, pending.length === 0);
+  setHidden(box, detailState.confirmations.length === 0);
+  setHidden(
+    document.getElementById("confirm-required-hint"),
+    detailState.confirmations.length === 0,
+  );
+}
+
+function buildConfirmationRow(req) {
+  const li = document.createElement("li");
+  const label = el("label", null, "confirm-item");
+  const checkbox = document.createElement("input");
+  checkbox.type = "checkbox";
+  checkbox.checked = detailState.approved.has(req.id);
+  checkbox.addEventListener("change", () => {
+    if (checkbox.checked) {
+      detailState.approved.add(req.id);
+    } else {
+      detailState.approved.delete(req.id);
+    }
+    updateRunGate();
+  });
+  label.appendChild(checkbox);
+
+  const content = el("span", null, "confirm-body");
+  const titleRow = el("span", null, "confirm-title");
+  titleRow.appendChild(el("strong", req.title));
+  if (req.target) {
+    titleRow.appendChild(el("span", req.target, "status status-info"));
+  }
+  content.appendChild(titleRow);
+  if (req.message) {
+    content.appendChild(el("span", req.message, "confirm-message"));
+  }
+  label.appendChild(content);
+  li.appendChild(label);
+  return li;
+}
+
+// --- the run button's gate (web step-2 parity) ------------------------------
+
+function allConfirmationsApproved() {
+  return detailState.confirmations.every((req) => detailState.approved.has(req.id));
+}
+
+// Web flow.js's MULTI_SELECT_REQUIRED_TARGETS rule: a selection target with
+// a standing checklist refuses a run with nothing checked. Web refuses the
+// PREVIEW in that state; the GUI needs the preview to render the checklist
+// at all, so the refusal lands on the run — same UX outcome, web's wording.
+function emptySelectionRefused() {
+  const name = detailState.target && detailState.target.name;
+  return (
+    MULTI_SELECT_REQUIRED_TARGETS.has(name) &&
+    detailState.items.length > 0 &&
+    detailState.selected.size === 0
+  );
+}
+
+function updateRunGate() {
+  const runButton = document.getElementById("clean-button");
+  const hint = document.getElementById("run-gate-hint");
+  let reason = "";
+  if (detailState.previewed) {
+    if (detailState.confirmations.length > 0 && !allConfirmationsApproved()) {
+      reason = CONFIRM_REQUIRED_HINT;
+    } else if (emptySelectionRefused()) {
+      reason = ITEMS_REQUIRED_HINT;
+    }
+  }
+  runButton.disabled = !detailState.previewed || reason !== "";
+  hint.textContent = reason;
+  setHidden(hint, reason === "");
+  setHidden(
+    document.getElementById("confirm-required-hint"),
+    detailState.confirmations.length === 0 || allConfirmationsApproved(),
+  );
 }
 
 function renderResult(boxId, summaryId, listId, dto, isPreview) {
@@ -934,6 +1141,16 @@ async function boot() {
   document.getElementById("scan-button").addEventListener("click", () => runScan());
   document.getElementById("preview-button").addEventListener("click", () => runPreview());
   document.getElementById("clean-button").addEventListener("click", () => runClean());
+  document.getElementById("preview-items-select-all").addEventListener("click", () => {
+    for (const item of detailState.items) {
+      detailState.selected.add(item.id);
+    }
+    onSelectionMutated();
+  });
+  document.getElementById("preview-items-clear").addEventListener("click", () => {
+    detailState.selected.clear();
+    onSelectionMutated();
+  });
   document.getElementById("detail-close").addEventListener("click", () => {
     detailState.seq += 1; // invalidate in-flight renders
     setHidden(document.getElementById("target-detail"), true);

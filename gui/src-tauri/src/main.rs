@@ -10,7 +10,9 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use sasurahime::cleaner::{CancelClassified, CleanResult, ConfirmationRequirement};
+use sasurahime::cleaner::{
+    CancelClassified, CleanResult, Cleaner, ConfirmationRequirement, SelectableItem,
+};
 use sasurahime::config::Config;
 use sasurahime::progress::ProgressReporter;
 use sasurahime::registry::{all_cleaners, clean_by_name_with_thin, ALL_TARGETS};
@@ -124,10 +126,29 @@ struct ConfirmationDto {
     message: String,
 }
 
+/// One row of the preview's selectable-item checklist (web's item drawer).
+/// A verbatim mapping of the seam's `SelectableItem` — note that item ids
+/// live in the CLEANER's own item namespace (`old-a.log`, `DerivedData`,
+/// `Library/Caches/Foo`), which is a DIFFERENT namespace from the
+/// confirmation ids (`colima_full_delete`, `app_support_quit:Slack`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SelectableItemDto {
+    id: String,
+    label: String,
+    detail: Option<String>,
+    size_bytes: Option<u64>,
+    default_selected: bool,
+    running: bool,
+    warning: Option<String>,
+}
+
 /// The seam's `CleanResult`, translated for the frontend. `dryRun` tells the
 /// preview/clean cases apart without a second field on the JS side.
-/// `confirmations` is the preview path's pending requirements (empty on the
-/// clean path — the command-side gate already refused unapproved runs).
+/// `confirmations` is the preview path's pending requirements and
+/// `selectableItems` its item checklist (both empty on the clean path — the
+/// command-side gate already refused unapproved runs, and the run replays
+/// the selection the preview was made with).
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CleanResultDto {
@@ -137,6 +158,7 @@ struct CleanResultDto {
     dry_run: bool,
     skipped: Vec<SkippedDto>,
     confirmations: Vec<ConfirmationDto>,
+    selectable_items: Vec<SelectableItemDto>,
 }
 
 /// The `sasurahime://progress` event payload. `stage` discriminates
@@ -357,6 +379,19 @@ fn unapproved_titles(requirements: &[ConfirmationRequirement], approved: &[Strin
         .collect()
 }
 
+/// The deps-free core of the requirement resolution — the SAME helper the
+/// web flow uses, over an already-built cleaner list (the preview path builds
+/// `all_cleaners` once for both this and the selectable-item checklist).
+fn required_confirmations_with(
+    cleaners: &[Box<dyn Cleaner>],
+    name: &str,
+    sub: Option<&str>,
+    selected_items: Option<&[String]>,
+    apfs_thin: Option<(u64, u32)>,
+) -> Vec<ConfirmationRequirement> {
+    sasurahime::web::api::confirmation_requirements(cleaners, name, sub, selected_items, apfs_thin)
+}
+
 /// The required confirmations for one target run, resolved by the SAME
 /// helper the web flow uses (`web::api::confirmation_requirements` over the
 /// standard `all_cleaners` construction). The gate is a seam-parity
@@ -371,7 +406,23 @@ fn required_confirmations(
     apfs_thin: Option<(u64, u32)>,
 ) -> Vec<ConfirmationRequirement> {
     let cleaners = all_cleaners(home, config);
-    sasurahime::web::api::confirmation_requirements(&cleaners, name, sub, selected_items, apfs_thin)
+    required_confirmations_with(&cleaners, name, sub, selected_items, apfs_thin)
+}
+
+/// The target's selectable items for the preview checklist: the SAME source
+/// web's `GET /api/targets/:name/items` serves (the cleaner's own
+/// `selectable_items()`, gated by `supports_item_selection`). An enumeration
+/// error degrades to an empty list instead of failing the preview: web's
+/// preview path never walks items either (its /items endpoint 500s alone),
+/// so a broken item walk must not take the whole preview down — the
+/// checklist just does not render.
+fn selectable_items_for(cleaners: &[Box<dyn Cleaner>], name: &str) -> Vec<SelectableItem> {
+    cleaners
+        .iter()
+        .find(|c| c.name() == name)
+        .filter(|c| c.supports_item_selection())
+        .map(|c| c.selectable_items().unwrap_or_default())
+        .unwrap_or_default()
 }
 
 /// Runs one target through the shared registry seam. This is the whole clean
@@ -453,13 +504,29 @@ fn to_confirmation_dto(req: &ConfirmationRequirement) -> ConfirmationDto {
     }
 }
 
-/// Maps a seam `CleanResult` onto the IPC DTO. `confirmations` is the
-/// preview path's pending requirements (web parity: what the web preview
-/// job surfaces); the clean path passes an empty list.
+/// Maps a seam `SelectableItem` onto the IPC DTO (camelCase over IPC; core
+/// types stay untouched).
+fn to_selectable_item_dto(item: &SelectableItem) -> SelectableItemDto {
+    SelectableItemDto {
+        id: item.id.clone(),
+        label: item.label.clone(),
+        detail: item.detail.clone(),
+        size_bytes: item.size_bytes,
+        default_selected: item.default_selected,
+        running: item.running,
+        warning: item.warning.clone(),
+    }
+}
+
+/// Maps a seam `CleanResult` onto the IPC DTO. `confirmations` and
+/// `selectable_items` are the preview path's pending requirements and item
+/// checklist (web parity: what the web preview job surfaces); the clean path
+/// passes empty lists.
 fn to_dto(
     result: &CleanResult,
     dry_run: bool,
     confirmations: Vec<ConfirmationDto>,
+    selectable_items: Vec<SelectableItemDto>,
 ) -> CleanResultDto {
     CleanResultDto {
         name: result.name.to_string(),
@@ -475,6 +542,7 @@ fn to_dto(
             })
             .collect(),
         confirmations,
+        selectable_items,
     }
 }
 
@@ -1082,31 +1150,40 @@ async fn run_clean_command(
             approved_confirmations,
             &reporter,
         )?;
-        // Web parity: the PREVIEW response surfaces the pending
-        // confirmation requirements (web stores them on the preview job
-        // state); a real clean already passed the command-side gate in
-        // `execute_clean`, so its DTO carries no pending list.
-        let confirmations = if dry_run {
-            required_confirmations(
-                &home,
-                &config,
-                &name,
-                sub.as_deref(),
-                selected_items.as_deref(),
-                thin,
+        // Web parity: the PREVIEW response surfaces the pending confirmation
+        // requirements AND the selectable-item checklist (web item-drawer
+        // parity), both resolved against the SAME cleaner list the web flow
+        // builds; a real clean already passed the command-side gate in
+        // `execute_clean`, so its DTO carries neither.
+        let (confirmations, selectable_items) = if dry_run {
+            let cleaners = all_cleaners(&home, &config);
+            (
+                required_confirmations_with(
+                    &cleaners,
+                    &name,
+                    sub.as_deref(),
+                    selected_items.as_deref(),
+                    thin,
+                )
+                .iter()
+                .map(to_confirmation_dto)
+                .collect(),
+                selectable_items_for(&cleaners, &name)
+                    .iter()
+                    .map(to_selectable_item_dto)
+                    .collect(),
             )
-            .iter()
-            .map(to_confirmation_dto)
-            .collect()
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
-        Ok((result, confirmations))
+        Ok((result, confirmations, selectable_items))
     })
     .await
     .map_err(|e| format_gui_error(&anyhow::anyhow!(e)))?;
     outcome
-        .map(|(result, confirmations)| to_dto(&result, dry_run, confirmations))
+        .map(|(result, confirmations, selectable_items)| {
+            to_dto(&result, dry_run, confirmations, selectable_items)
+        })
         .map_err(|e| format_gui_error(&e))
 }
 
@@ -1567,13 +1644,14 @@ mod tests {
     #[test]
     fn to_dto_maps_freed_result_and_dry_run_flag() {
         let result = CleanResult::freed("uv", 4096, true);
-        let dto = to_dto(&result, false, Vec::new());
+        let dto = to_dto(&result, false, Vec::new(), Vec::new());
         assert_eq!(dto.name, "uv");
         assert_eq!(dto.bytes_freed, 4096);
         assert!(dto.uses_trash);
         assert!(!dto.dry_run);
         assert!(dto.skipped.is_empty());
         assert!(dto.confirmations.is_empty());
+        assert!(dto.selectable_items.is_empty());
     }
 
     #[test]
@@ -1583,7 +1661,7 @@ mod tests {
             path: PathBuf::from("/tmp/a b/log.txt"),
             reason: SkipCause::Reason("使用中".to_string()),
         });
-        let dto = to_dto(&result, true, Vec::new());
+        let dto = to_dto(&result, true, Vec::new(), Vec::new());
         assert!(dto.dry_run);
         assert_eq!(dto.skipped.len(), 1);
         assert_eq!(dto.skipped[0].path, "/tmp/a b/log.txt");
@@ -1801,11 +1879,191 @@ mod tests {
         let ids: Vec<&str> = pending.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, vec!["apfs_snapshot_urgency_4"]);
         let dtos = pending.iter().map(to_confirmation_dto).collect();
-        let dto = to_dto(&CleanResult::freed("uv", 0, true), true, dtos);
+        let dto = to_dto(&CleanResult::freed("uv", 0, true), true, dtos, Vec::new());
         assert_eq!(dto.confirmations.len(), 1);
         assert_eq!(dto.confirmations[0].id, "apfs_snapshot_urgency_4");
         assert!(!dto.confirmations[0].title.is_empty());
         assert!(!dto.confirmations[0].message.is_empty());
+    }
+
+    #[test]
+    fn unapproved_titles_reports_only_the_partially_approved_requirements() {
+        // The gate decision's boundary (全部承認 / 一部承認 / 空): a
+        // requirement counts as missing only when its id is absent from the
+        // approved list. app-support's per-running-app requirements are the
+        // real-world shape (one per selected running app).
+        let reqs = vec![
+            ConfirmationRequirement {
+                id: "app_support_quit:Slack".to_string(),
+                target: "app-support".to_string(),
+                title: "Slack の自動終了確認".to_string(),
+                message: "Slack が現在実行中です。".to_string(),
+            },
+            ConfirmationRequirement {
+                id: "app_support_quit:Chrome".to_string(),
+                target: "app-support".to_string(),
+                title: "Chrome の自動終了確認".to_string(),
+                message: "Chrome が現在実行中です。".to_string(),
+            },
+        ];
+        // 空: everything is missing (the existing colima refusal pins this
+        // end-to-end; here the count is pinned on a multi-requirement run).
+        assert_eq!(unapproved_titles(&reqs, &[]).len(), 2);
+        // 一部承認: only the unapproved requirement is named.
+        assert_eq!(
+            unapproved_titles(&reqs, &["app_support_quit:Slack".to_string()]),
+            vec!["Chrome の自動終了確認".to_string()]
+        );
+        // 全部承認: nothing is missing — the gate would pass.
+        let all: Vec<String> = reqs.iter().map(|r| r.id.clone()).collect();
+        assert!(unapproved_titles(&reqs, &all).is_empty());
+    }
+
+    // --- selectable-item checklist (web item-drawer parity) ------------------
+
+    /// library-logs fixture: two stale logs under `<home>/Library/Logs`. The
+    /// seam's item ids for this target are the file names (its own item
+    /// namespace — nothing like `colima_full_delete`).
+    fn stale_log_fixture(home: &Path) -> (PathBuf, PathBuf) {
+        let logs = home.join("Library/Logs");
+        fs::create_dir_all(&logs).expect("mkdir Library/Logs");
+        let a = logs.join("old-a.log");
+        let b = logs.join("old-b.log");
+        fs::write(&a, vec![1u8; 1024]).expect("write a");
+        fs::write(&b, vec![2u8; 2048]).expect("write b");
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(200 * 86400);
+        for file in [&a, &b] {
+            fs::File::options()
+                .write(true)
+                .open(file)
+                .expect("open fixture")
+                .set_times(std::fs::FileTimes::new().set_modified(past))
+                .expect("backdate fixture mtime");
+        }
+        (a, b)
+    }
+
+    #[test]
+    fn selectable_items_for_maps_the_seam_items_for_selection_targets() {
+        // Web parity: the checklist source is the cleaner's own
+        // `selectable_items()` behind `supports_item_selection()` — the same
+        // gate web's GET /api/targets/:name/items applies.
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        stale_log_fixture(tmp.path());
+        let cleaners = all_cleaners(tmp.path(), &Config::default());
+        let items = selectable_items_for(&cleaners, "library-logs");
+        let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+        assert!(ids.contains(&"old-a.log"), "{ids:?}");
+        assert!(ids.contains(&"old-b.log"), "{ids:?}");
+        assert!(items.iter().all(|i| i.size_bytes.unwrap_or(0) > 0));
+        // A target without item selection (uv) has no checklist rows, and
+        // neither has an unknown target.
+        assert!(selectable_items_for(&cleaners, "uv").is_empty());
+        assert!(selectable_items_for(&cleaners, "no-such-target").is_empty());
+    }
+
+    #[test]
+    fn selectable_item_dto_maps_the_camel_case_shape() {
+        let item = SelectableItem {
+            id: "DerivedData".to_string(),
+            label: "DerivedData".to_string(),
+            detail: Some("~/Library/Developer/Xcode/DerivedData".to_string()),
+            size_bytes: Some(4096),
+            default_selected: true,
+            running: true,
+            warning: Some("Xcode が実行中です".to_string()),
+        };
+        let value = serde_json::to_value(to_selectable_item_dto(&item)).unwrap();
+        assert_eq!(value["id"], "DerivedData");
+        assert_eq!(value["label"], "DerivedData");
+        assert_eq!(value["detail"], "~/Library/Developer/Xcode/DerivedData");
+        assert_eq!(value["sizeBytes"], 4096);
+        assert_eq!(value["defaultSelected"], true);
+        assert_eq!(value["running"], true);
+        assert_eq!(value["warning"], "Xcode が実行中です");
+    }
+
+    #[test]
+    fn to_dto_carries_selectable_items_on_the_preview_path_only() {
+        let item = SelectableItem {
+            id: "old-a.log".to_string(),
+            label: "old-a.log".to_string(),
+            detail: None,
+            size_bytes: Some(1024),
+            default_selected: false,
+            running: false,
+            warning: None,
+        };
+        let preview = to_dto(
+            &CleanResult::freed("library-logs", 0, true),
+            true,
+            Vec::new(),
+            vec![to_selectable_item_dto(&item)],
+        );
+        assert!(preview.dry_run);
+        assert_eq!(preview.selectable_items.len(), 1);
+        assert_eq!(preview.selectable_items[0].id, "old-a.log");
+        // The clean path replays the previewed selection and carries neither
+        // the checklist nor a pending list.
+        let clean = to_dto(
+            &CleanResult::freed("library-logs", 4096, false),
+            false,
+            Vec::new(),
+            Vec::new(),
+        );
+        assert!(!clean.dry_run);
+        assert!(clean.selectable_items.is_empty());
+        assert!(clean.confirmations.is_empty());
+    }
+
+    #[test]
+    fn execute_clean_passes_selected_items_through_to_the_seam() {
+        // BDD: 選択可能項目を絞って実行する — the GUI path
+        // (execute_clean → clean_by_name_with_thin) hands `selected_items`
+        // to the seam untouched: the preview with a selection reports only
+        // the selection's bytes and deletes nothing, the real run deletes
+        // only the selected item. HOME is pointed at the sandbox because a
+        // real run with freed bytes records history (the seam's own guard).
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let home = dir.path().canonicalize().expect("canonicalize");
+        let (a, b) = stale_log_fixture(&home);
+        let _guard = HomeGuard::set(&home);
+        let config = Config {
+            trash_mode: false,
+            ..Default::default()
+        };
+        let reporter = NullProgressReporter;
+
+        let preview = execute_clean(
+            &home,
+            &config,
+            "library-logs",
+            None,
+            Some(vec!["old-a.log".to_string()]),
+            None,
+            true,
+            Vec::new(),
+            &reporter,
+        )
+        .expect("a preview with a selection must not fail");
+        assert_eq!(preview.bytes_freed, sasurahime::format::dir_size(&a));
+        assert!(a.exists() && b.exists(), "a preview never deletes");
+
+        let run = execute_clean(
+            &home,
+            &config,
+            "library-logs",
+            None,
+            Some(vec!["old-a.log".to_string()]),
+            None,
+            false,
+            Vec::new(),
+            &reporter,
+        )
+        .expect("the selected run must pass the gate (library-logs has no confirmations)");
+        assert!(!a.exists(), "the selected item is deleted");
+        assert!(b.exists(), "the unselected item survives");
+        assert!(run.bytes_freed > 0);
     }
 
     // --- launchd PATH augmentation -------------------------------------------

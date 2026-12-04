@@ -361,6 +361,97 @@ body {
   border-top: 1px dashed var(--border);
 }
 
+/* スキャン詳細: 選択可能項目チェックリスト + 実行前確認 (web の語彙・token 流用) */
+.item-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.list-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.item-list,
+.confirm-list {
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.item-row,
+.confirm-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 6px 0;
+  border-top: 1px dashed var(--border);
+  cursor: pointer;
+}
+
+.item-row input[type="checkbox"],
+.confirm-item input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  margin-top: 3px;
+  accent-color: var(--accent);
+}
+
+.item-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex: 1;
+  font-weight: 600;
+}
+
+.item-detail {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.item-size {
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.confirm-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+}
+
+.confirm-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.confirm-message {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.warn-line {
+  margin: 8px 0 0;
+  padding: 8px 12px;
+  border: 1px solid var(--warn);
+  border-radius: 8px;
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+
 /* 設定ビュー: 明示保存フォーム */
 .config-form {
   border: 1px solid var(--border);
