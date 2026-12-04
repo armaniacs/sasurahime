@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="ja">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover"
+    />
+    <title>さすらひめ</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <header class="app-header">
+      <div class="app-title-wrap">
+        <h1 class="app-title">さすらひめ</h1>
+        <span id="app-version" class="version-badge"></span>
+      </div>
+      <nav class="tabs" aria-label="ビュー切替">
+        <button id="tab-scan" class="tab is-active" type="button">スキャン・掃除</button>
+        <button id="tab-config" class="tab" type="button">設定</button>
+        <button id="tab-history" class="tab" type="button">履歴</button>
+        <button id="tab-explore" class="tab" type="button">探索</button>
+      </nav>
+    </header>
+
+    <main class="app-main">
+      <!-- スキャン・掃除 -->
+      <section id="view-scan" class="view">
+        <div class="scan-toolbar">
+          <button id="scan-button" class="btn btn-primary" type="button">再スキャン</button>
+          <div class="total-readout">
+            <span class="total-label">回収見込み合計</span>
+            <span id="scan-total" class="total-value">-</span>
+          </div>
+        </div>
+        <p id="scan-progress" class="progress-line" role="status" hidden></p>
+        <p id="scan-error" class="error-line" role="alert" hidden></p>
+        <p id="scan-empty" class="muted-line" hidden>スキャン結果がありません。</p>
+
+        <div class="table-wrap">
+          <table class="scan-table" aria-label="スキャン結果">
+            <thead>
+              <tr>
+                <th scope="col">名前</th>
+                <th scope="col" class="num">サイズ</th>
+                <th scope="col">状態</th>
+                <th scope="col">リスク</th>
+                <th scope="col">操作</th>
+              </tr>
+            </thead>
+            <tbody id="scan-tbody"></tbody>
+          </table>
+        </div>
+
+        <!-- 対象詳細: プレビュー → 結果確認 → 実行の 2 段構え -->
+        <section id="target-detail" class="target-detail" hidden>
+          <div class="detail-head">
+            <h2 id="detail-name" class="detail-name"></h2>
+            <p id="detail-desc" class="detail-desc"></p>
+            <button id="detail-close" class="btn btn-ghost" type="button">閉じる</button>
+          </div>
+          <div class="detail-actions">
+            <button id="preview-button" class="btn" type="button">プレビュー (試算)</button>
+            <button id="clean-button" class="btn btn-danger" type="button" disabled>実行する</button>
+          </div>
+          <p id="detail-hint" class="muted-line">
+            削除は「プレビュー」で試算を確認した後のみ実行できます。実行はごみ箱への移動が既定です。
+          </p>
+          <p id="detail-progress" class="progress-line" role="status" hidden></p>
+          <p id="detail-error" class="error-line" role="alert" hidden></p>
+          <section id="preview-result" class="result-box" hidden>
+            <h3 class="result-title">試算結果 (プレビュー・削除は未実行)</h3>
+            <p id="preview-summary" class="result-summary"></p>
+            <ul id="preview-skips" class="skip-list"></ul>
+          </section>
+          <section id="clean-result" class="result-box" hidden>
+            <h3 class="result-title">実行結果</h3>
+            <p id="clean-summary" class="result-summary"></p>
+            <ul id="clean-skips" class="skip-list"></ul>
+          </section>
+        </section>
+      </section>
+
+      <!-- 設定 / 履歴 / 探索: 後続 PBI で中身を実装 -->
+      <section id="view-config" class="view" hidden>
+        <p class="muted-line">設定ビューは準備中です (config.toml の trash_mode などは次のリリースで GUI から変更できます)。</p>
+      </section>
+      <section id="view-history" class="view" hidden>
+        <p class="muted-line">履歴ビューは準備中です。</p>
+      </section>
+      <section id="view-explore" class="view" hidden>
+        <p class="muted-line">探索ビューは準備中です。</p>
+      </section>
+    </main>
+
+    <script type="module" src="app.js"></script>
+  </body>
+</html>

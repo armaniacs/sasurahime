@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "gui/src-tauri"]
+resolver = "2"
+
 [package]
 name = "sasurahime"
 version = "0.5.1"
@@ -27,6 +31,9 @@ exclude = [
     "tests/CLAUDE.md",
     "graphify-out",
     ".checking-team-tmp",
+    # The GUI is a workspace member with its own package; keep it out of the
+    # root tarball (cargo package must not mix gui/ into the CLI package).
+    "gui",
 ]
 
 [[bin]]
