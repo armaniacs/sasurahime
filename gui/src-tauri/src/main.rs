@@ -2190,21 +2190,43 @@ mod tests {
 
     // --- explore view: preset gate, DTO mapping, the shared deletion path ---
 
+    /// Serializes every env-HOME swap in this module. `cargo test` runs the
+    /// suite in parallel threads of one process, and unsynchronized
+    /// save/restore chains break under interleaving: test A sets HOME=A
+    /// (prev=real HOME), test B sets HOME=B (prev=A), A restores first and
+    /// HOME ends up pointing at the deleted tempdir A after B drops. While
+    /// HOME is wrong, a sibling's `write_history_entry_if_needed` (the
+    /// history owner resolves env HOME itself) appends an "explore" entry to
+    /// the REAL user's history.json. Holding the lock across each guard's
+    /// construction→drop keeps every restore paired with the value it saved.
+    /// Poison recovery follows the repo's HOME_LOCK convention
+    /// (`src/main.rs` bin tests): a panicking test still restores HOME on
+    /// unwind, so the lock needs no poisoning semantics.
+    static HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// HOME swapped onto a path for the duration of a test (restored on
     /// drop). The shared seam's safety checks (`is_safe_delete_target`,
-    /// `symlink_scope`) resolve env HOME fail-closed, so the explore tests
-    /// point it at their tempdir sandbox — the web suite's EnvGuard
-    /// convention. The other GUI tests pass explicit paths and never read
-    /// env HOME, so the swap window stays local to these tests.
+    /// `symlink_scope`) resolve env HOME fail-closed at call time, so the
+    /// explore tests point it at their tempdir sandbox — the web suite's
+    /// EnvGuard convention, serialized by HOME_LOCK (see above) so the swap
+    /// windows never overlap. The other GUI tests pass explicit paths and
+    /// never read env HOME, so they need no guard.
     struct HomeGuard {
         previous: Option<String>,
+        /// Held for the whole lifetime: `drop` restores HOME before the
+        /// field drop releases the lock.
+        _lock: std::sync::MutexGuard<'static, ()>,
     }
 
     impl HomeGuard {
         fn set(home: &Path) -> Self {
+            let lock = HOME_LOCK.lock().unwrap_or_else(|p| p.into_inner());
             let previous = std::env::var("HOME").ok();
             std::env::set_var("HOME", home);
-            Self { previous }
+            Self {
+                previous,
+                _lock: lock,
+            }
         }
     }
 
