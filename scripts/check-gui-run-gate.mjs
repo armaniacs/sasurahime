@@ -11,8 +11,11 @@ import {
   runGateDecision,
 } from "../gui/dist/run-gate.js";
 
-// --- SSOT pin: the GUI mirror must equal web's flow.js set -------------------
-// (src/web/assets/flow.js MULTI_SELECT_REQUIRED_TARGETS; xcode/hints are
+// --- Pin: freeze the GUI mirror — this does NOT watch web's flow.js ----------
+// (The assert compares gui/dist/run-gate.js's MULTI_SELECT_REQUIRED_TARGETS
+// to this frozen literal list, a mirror of src/web/assets/flow.js's set. A
+// web-side flow.js change alone is NOT detected here; only an edit to the
+// mirror trips the pin, forcing a conscious test update. xcode/hints are
 // deliberately absent — whole-target semantics.)
 assert.deepEqual(
   [...MULTI_SELECT_REQUIRED_TARGETS].sort(),

@@ -1339,9 +1339,10 @@ mod tests {
     #[test]
     fn excluded_targets_are_registered_clean_targets() {
         // Correspondence table test: every cache dir in EXCLUDED_NAMES maps to
-        // a registered clean target (single source of truth: the main.rs macro
-        // table plus extra_targets). EXCLUDED_PREFIXES also carries the
-        // "os-managed" marker, which is never dispatched and checked separately.
+        // a registered clean target (single source of truth: the define_cleaners!
+        // macro table in this file, which generates ALL_TARGETS).
+        // EXCLUDED_PREFIXES also carries the "os-managed" marker, which is never
+        // dispatched and checked separately.
         let registered: std::collections::HashSet<&str> =
             ALL_TARGETS.iter().map(|(n, _)| *n).collect();
         for (_, target) in cleaners::library_caches::EXCLUDED_NAMES {
