@@ -5,6 +5,8 @@
 
 <p class="wip-note">🚧 <strong>開発中</strong>: sasurahime web はまだ開発中の機能です。画面・フラグ・挙動はリリース間で予告なく変わることがあります。気づいた点があれば <a href="https://github.com/armaniacs/sasurahime/issues">GitHub Issues</a> で教えてください。</p>
 
+> **非推奨:** `sasurahime web` は将来のリリースで削除予定です — Tauri GUI アプリまたは CLI (`sasurahime scan` / `sasurahime clean`) をご利用ください。
+
 **sasurahime web** はコマンドラインツールの操作をそのままブラウザに映した
 ローカル UI です。スキャン・ターゲット・履歴・診断といった TUI と同じ機能に、グラフ、
 アプリ別の内訳、自動方針の試算など、画面で見るほうが分かりやすいものを

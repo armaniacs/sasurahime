@@ -89,6 +89,8 @@ sasurahime --version
 
 See [Web UI](docs/WEB-UI.md) for details.
 
+> **Deprecated:** `sasurahime web` will be removed in a future release — please use the Tauri GUI app or the CLI instead.
+
 ## Unattended policy
 
 Write a `[policy]` section in `~/.config/sasurahime/config.toml`, then run
@@ -348,6 +350,8 @@ sasurahime --version
 ```
 
 詳しくは [Web UI](docs/ja/WEB-UI.md) を参照してください。
+
+> **非推奨:** `sasurahime web` は将来のリリースで削除予定です — Tauri GUI アプリまたは CLI をご利用ください。
 
 ## ポリシーによる無人実行
 
