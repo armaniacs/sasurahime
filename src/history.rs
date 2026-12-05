@@ -91,7 +91,77 @@ fn table_row(i: usize, ts: &str, cleaner: &str, size: &str, method: &str) -> Str
     )
 }
 
+/// Whether this build refuses to write the account's real history file.
+#[doc(hidden)]
+pub const HISTORY_GUARD_ENABLED: bool = cfg!(any(test, feature = "history-guard"));
+
+#[cfg(any(test, feature = "history-guard"))]
+mod real_home_guard {
+    use std::ffi::{CStr, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
+
+    #[cfg(test)]
+    thread_local! {
+        // Lets the refusal be exercised against a tempdir, so a broken guard
+        // cannot damage the real file while its own test runs.
+        pub(super) static PROTECTED_HOME_OVERRIDE: std::cell::RefCell<Option<PathBuf>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// The passwd entry's home. `HOME` and `dirs::home_dir()` are unusable
+    /// here: tests swap them, and the guard must not move with them.
+    pub(super) fn passwd_home() -> Option<PathBuf> {
+        let mut buf = vec![0 as libc::c_char; 16 * 1024];
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut found: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: every pointer is valid for the call and `buf` outlives the
+        // borrow of `pw_dir` below.
+        let rc = unsafe {
+            libc::getpwuid_r(
+                libc::getuid(),
+                &mut pwd,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut found,
+            )
+        };
+        if rc != 0 || found.is_null() || pwd.pw_dir.is_null() {
+            return None;
+        }
+        // SAFETY: a successful lookup leaves `pw_dir` NUL-terminated in `buf`.
+        let dir = unsafe { CStr::from_ptr(pwd.pw_dir) };
+        Some(PathBuf::from(OsStr::from_bytes(dir.to_bytes())))
+    }
+
+    fn protected_home() -> Option<PathBuf> {
+        #[cfg(test)]
+        if let Some(home) = PROTECTED_HOME_OVERRIDE.with(|h| h.borrow().clone()) {
+            return Some(home);
+        }
+        passwd_home()
+    }
+
+    pub(super) fn is_protected(history_dir: &Path) -> bool {
+        let resolve = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        protected_home()
+            .is_some_and(|home| resolve(history_dir) == resolve(&super::default_history_dir(&home)))
+    }
+
+    /// Panics instead of returning `Err`: the best-effort writer only logs
+    /// errors, which would let a leaking test stay green.
+    pub(super) fn refuse(history_dir: &Path) {
+        assert!(
+            !is_protected(history_dir),
+            "test build refused to write the real user history under {}: point HOME at a tempdir",
+            history_dir.display()
+        );
+    }
+}
+
 pub fn append_history(entry: &HistoryEntry, history_dir: &Path) -> anyhow::Result<()> {
+    #[cfg(any(test, feature = "history-guard"))]
+    real_home_guard::refuse(history_dir);
     let history_path = history_dir.join("history.json");
     fs::create_dir_all(history_dir)?;
     // The exclusive lock must live on a file the rename never replaces: a lock
@@ -683,11 +753,51 @@ mod tests {
         // (fs2 lock errors on non-flock filesystems, permission errors, disk
         // full), but write_history_entry must never panic or propagate the
         // error. The failure is logged instead of silently dropped.
-        assert!(
-            dirs::home_dir().is_some(),
-            "HOME must resolve in the test environment"
-        );
+        let tmp = TempDir::new().unwrap();
+        let _lock = crate::context::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let _guard = crate::test_helpers::EnvGuard::set("HOME", &tmp.path().to_string_lossy());
         write_history_entry("probe", 1024, 0, false);
+        let entries = load_history(&default_history_dir(tmp.path()).join("history.json"));
+        assert_eq!(entries.len(), 1, "the row lands under the swapped HOME");
+    }
+
+    #[test]
+    fn the_guard_protects_the_passwd_home_whatever_home_says() {
+        // Predicate only: nothing here can write to the real file.
+        let tmp = TempDir::new().unwrap();
+        let _lock = crate::context::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let real = real_home_guard::passwd_home().expect("test host must have a passwd home");
+        let _guard = crate::test_helpers::EnvGuard::set("HOME", &tmp.path().to_string_lossy());
+        assert!(real_home_guard::is_protected(&default_history_dir(&real)));
+        assert!(!real_home_guard::is_protected(&default_history_dir(
+            tmp.path()
+        )));
+    }
+
+    #[test]
+    fn append_history_refuses_the_protected_home_without_touching_it() {
+        let tmp = TempDir::new().unwrap();
+        let history_dir = default_history_dir(tmp.path());
+        let entry = HistoryEntry {
+            timestamp: "2026-05-25T10:30:00+09:00".to_string(),
+            cleaner: "uv".to_string(),
+            freed_bytes: 100,
+            skipped_count: 0,
+            moved_to_trash: false,
+        };
+        real_home_guard::PROTECTED_HOME_OVERRIDE
+            .with(|h| *h.borrow_mut() = Some(tmp.path().to_path_buf()));
+        let outcome = std::panic::catch_unwind(|| append_history(&entry, &history_dir));
+        real_home_guard::PROTECTED_HOME_OVERRIDE.with(|h| *h.borrow_mut() = None);
+        assert!(
+            outcome.is_err(),
+            "the protected history dir must be refused"
+        );
+        assert!(!history_dir.exists(), "refusal must happen before any I/O");
     }
 
     #[test]

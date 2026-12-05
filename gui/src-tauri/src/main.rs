@@ -2616,6 +2616,11 @@ mod tests {
 
     // --- explore view: preset gate, DTO mapping, the shared deletion path ---
 
+    #[test]
+    fn test_builds_link_the_library_with_the_history_guard() {
+        const { assert!(sasurahime::history::HISTORY_GUARD_ENABLED) }
+    }
+
     /// Serializes every env-HOME swap in this module. `cargo test` runs the
     /// suite in parallel threads of one process, and unsynchronized
     /// save/restore chains break under interleaving: test A sets HOME=A

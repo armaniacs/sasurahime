@@ -20,6 +20,12 @@ Cache directories are resolved **once, in the cleaner's constructor**. Every env
 - The resolver's env-value → result matrix (unsafe / root / unset / escaping / joined) is pinned at the unit level in `src/safety.rs` using a test-only var name; production env behaviour is pinned by the E2E spawn pins (`.env()` on the child process).
 - A new env-dependent cleaner follows the generic constructor-resolution shape (`let cache = resolve_env_dir(...);` in its constructor), never a per-call resolver closure.
 
+## History isolation
+
+A real (non-dry) clean records a history row under env `HOME`. A test that reaches that path swaps `HOME` to a tempdir under the test binary's one HOME lock (`context::TEST_LOCK` + `EnvGuard` in lib tests, `HomeGuard` in bin and GUI tests), or passes `.env("HOME", ..)` to the spawned binary.
+
+Test builds carry the `history-guard` feature (self dev-dependency): `history::append_history` panics when the target is the history directory under the account's passwd home. It cannot see a leak into a temporary launch `HOME`; to find those, run the suite with an empty temporary `HOME` (`CARGO_HOME` / `RUSTUP_HOME` pointing at the real ones) and check that no `.local/share/sasurahime/history.json` appears directly under it.
+
 ## Source pins (include_str! greps)
 
 A pin greps `include_str!` source for a structural property; reach for one only as the last resort, when the guarded drift cannot surface as behaviour and a behavior test would not catch it. When a pin is justified:

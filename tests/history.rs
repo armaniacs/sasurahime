@@ -16,6 +16,13 @@ const THREE_ENTRIES: &str = r#"[
     {"timestamp":"2026-05-23T18:00:00+09:00","cleaner":"xcode","freed_bytes":3500000000,"skipped_count":0}
 ]"#;
 
+#[test]
+fn test_builds_link_the_library_with_the_history_guard() {
+    // Without the self dev-dependency this crate would link an unguarded lib
+    // and a test that forgets to swap HOME would write the real history.
+    const { assert!(sasurahime::history::HISTORY_GUARD_ENABLED) }
+}
+
 fn write_history(home: &std::path::Path, entries: &str) {
     let dir = home.join(".local/share/sasurahime");
     fs::create_dir_all(&dir).unwrap();

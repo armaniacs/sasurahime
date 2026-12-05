@@ -3019,6 +3019,7 @@ dependencies = [
  "log",
  "rayon",
  "rstest",
+ "sasurahime",
  "serde",
  "serde_json",
  "tempfile",

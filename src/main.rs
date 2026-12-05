@@ -1246,25 +1246,49 @@ mod tests {
     use sasurahime::cleaner::CleanCancelled;
     use sasurahime::registry::xcode_subcategory;
 
+    /// Serializes every HOME swap in this test binary. One lock for all of
+    /// them: with separate locks the save/restore pairs interleave, and a
+    /// history row lands under whatever HOME another test left behind.
+    static HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// sasurahime::test_helpers is lib-test-only, hence the local guard.
+    struct HomeGuard {
+        previous: Option<std::ffi::OsString>,
+        /// Released after `drop` has restored HOME.
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl HomeGuard {
+        fn set(home: impl AsRef<std::ffi::OsStr>) -> Self {
+            let lock = HOME_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            let previous = std::env::var_os("HOME");
+            std::env::set_var("HOME", home);
+            Self {
+                previous,
+                _lock: lock,
+            }
+        }
+    }
+
+    impl Drop for HomeGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => std::env::set_var("HOME", value),
+                None => std::env::remove_var("HOME"),
+            }
+        }
+    }
+
     #[test]
     fn home_filters_an_empty_home_var() {
         // HOME="" must be filtered exactly like the tripwire's empty filter:
         // fall back to dirs::home_dir(), never a CWD-relative empty path
         // (cache and history would silently land in the process CWD).
-        // sasurahime::test_helpers is lib-test-only, so the bin test swaps
-        // and restores HOME by hand, serialized with a local lock: no other
-        // bin test reads HOME, and lib tests run in a separate process.
-        static HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _lock = HOME_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _home = HomeGuard::set("");
+        // Read while HOME is empty: dirs::home_dir() honours a non-empty HOME,
+        // so only now does it name the passwd fallback.
         let expected = dirs::home_dir().expect("test host must have a home dir");
-        let previous = std::env::var("HOME").ok();
-        std::env::set_var("HOME", "");
         let got = home();
-        // Restored while the lock is still held, then the lock is released.
-        match previous {
-            Some(v) => std::env::set_var("HOME", v),
-            None => std::env::remove_var("HOME"),
-        }
         assert_eq!(
             got, expected,
             "an empty HOME must fall back to dirs::home_dir(), got {:?}",
@@ -1324,6 +1348,8 @@ mod tests {
 
     #[test]
     fn run_clean_target_skipped_entries_do_not_panic() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let _home = HomeGuard::set(tmp.path());
         let reporter = sasurahime::progress::VerboseProgress::new();
         let result = run_clean_target(
             "skipped-test",
@@ -1731,11 +1757,6 @@ mod tests {
 
     // ── PBI-50: the in-process clean seam ──────────────────────────────────
 
-    /// Serializes the tests that touch process-global state: HOME (history
-    /// writes resolve HOME inside `history::write_history_entry`) and the
-    /// trash mode flag. Same pattern as `home_filters_an_empty_home_var`.
-    static SEAM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn seam_maps_the_tui_display_name_to_the_xcode_subcategory() {
         // The TUI passes display names from `sub_targets()`; the old
@@ -1774,7 +1795,6 @@ mod tests {
         std::fs::create_dir_all(archives.join("MyApp-2026")).unwrap();
         std::fs::write(archives.join("MyApp-2026/f"), vec![0u8; 4096]).unwrap();
 
-        let _lock = SEAM_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         // The trash backend is TCC-blocked in this sandbox: pin permanent
         // deletion so the seam's real clean actually deletes. History writes
         // resolve HOME internally: point it at the tempdir so the row lands
@@ -1783,8 +1803,7 @@ mod tests {
             trash_mode: sasurahime::trash::TrashMode::Permanent,
             ..Default::default()
         };
-        let previous_home = std::env::var("HOME").ok();
-        std::env::set_var("HOME", tmp.path());
+        let home_guard = HomeGuard::set(tmp.path());
         let result = clean_by_name(
             tmp.path(),
             &config::Config::default(),
@@ -1794,10 +1813,7 @@ mod tests {
             &sasurahime::progress::DeepSuppressReporter,
             &opts,
         );
-        match previous_home {
-            Some(v) => std::env::set_var("HOME", v),
-            None => std::env::remove_var("HOME"),
-        }
+        drop(home_guard);
         let result = result.expect("the seam must resolve xcode + Archives");
         assert_eq!(result.name, "xcode");
         assert!(
@@ -1850,7 +1866,6 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("crash-report.ips"), vec![0u8; 2_097_152]).unwrap();
 
-        let _lock = SEAM_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         // The trash backend is TCC-blocked in this sandbox: pin permanent
         // deletion so the seam's real clean actually deletes. History
         // writes resolve HOME internally: point it at the tempdir so the
@@ -1859,8 +1874,7 @@ mod tests {
             trash_mode: sasurahime::trash::TrashMode::Permanent,
             ..Default::default()
         };
-        let previous_home = std::env::var("HOME").ok();
-        std::env::set_var("HOME", tmp.path());
+        let home_guard = HomeGuard::set(tmp.path());
         let result = clean_by_name(
             tmp.path(),
             &config::Config::default(),
@@ -1870,10 +1884,7 @@ mod tests {
             &sasurahime::progress::DeepSuppressReporter,
             &opts,
         );
-        match previous_home {
-            Some(v) => std::env::set_var("HOME", v),
-            None => std::env::remove_var("HOME"),
-        }
+        drop(home_guard);
         let result = result.expect("the seam must resolve hints + Diagnostic Reports");
         assert_eq!(result.name, "hints");
         assert!(
