@@ -74,11 +74,14 @@ panic          = "abort"  # Abort on panic removes unwinding code
 # Test builds only (enabled through dev-dependencies): refuse to write the
 # history file under the account's real home directory.
 history-guard = []
+# Test builds only: let spawned-binary tests point the system app folders at a
+# fixture. Inert without debug assertions.
+test-system-root = []
 
 [dev-dependencies]
 # The self dev-dependency is how the lib linked into bin, integration and
 # spawned-binary tests gets the guard; `cfg(test)` only covers lib unit tests.
-sasurahime = { path = ".", features = ["history-guard"] }
+sasurahime = { path = ".", features = ["history-guard", "test-system-root"] }
 assert_cmd = "2"
 tempfile   = "3"
 rstest     = "0.29"

@@ -26,6 +26,10 @@ A real (non-dry) clean records a history row under env `HOME`. A test that reach
 
 Test builds carry the `history-guard` feature (self dev-dependency): `history::append_history` panics when the target is the history directory under the account's passwd home. It cannot see a leak into a temporary launch `HOME`; to find those, run the suite with an empty temporary `HOME` (`CARGO_HOME` / `RUSTUP_HOME` pointing at the real ones) and check that no `.local/share/sasurahime/history.json` appears directly under it.
 
+## App-root isolation
+
+`default_app_roots` never depends on `CI` or any other variable a user may have set. Test builds carry the `test-system-root` feature: `SASURAHIME_TEST_SYSTEM_ROOT` replaces `/` for the system app folders, and the `common` spawn builders set it so spawned tests never walk the host's apps. In-process tests inject roots (`with_app_dirs` / `with_app_roots`).
+
 ## Source pins (include_str! greps)
 
 A pin greps `include_str!` source for a structural property; reach for one only as the last resort, when the guarded drift cannot surface as behaviour and a behavior test would not catch it. When a pin is justified:

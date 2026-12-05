@@ -1143,7 +1143,8 @@ Time Machine スナップショット（`<date>` は `YYYY-MM-DD-HHMMSS`）。
 **detect の動作:**
 1. `/Applications`、`~/Applications`、`/System/Applications` の直下と、その 1 段下の
    サブフォルダ（例 `/Applications/Utilities`）にある `*.app` の `CFBundleIdentifier`
-   を集めます。`Info.plist` を読めない .app は無視します。`Group Containers` のフォルダを
+   を集めます。検索するフォルダはどの環境でも同じで、環境変数によって狭まることはありません。
+   `Info.plist` を読めない .app は無視します。`Group Containers` のフォルダを
    報告する可能性がある場合は、これらの .app と、その中に含まれるすべての `.app`、`.appex`、
    `.xpc`、`.systemextension` の `com.apple.security.application-groups` entitlement も
    `codesign -d --entitlements - --xml` で読み取ります（読み取り専用。数秒かかります）。

@@ -379,22 +379,28 @@ pub fn collect_declared_groups(code: &CodeInventory, runner: &dyn CommandRunner)
 
 /// The canonical install roots, shared by `orphan-containers` and
 /// `app-support`, so the README read-scope promise and the installed set
-/// agree. The real system roots (`/Applications`, `/System/Applications`,
-/// ...) cost minutes of cold metadata I/O on a fresh CI runner, so there the
-/// default collection limits itself to the HOME-derived root, where fixtures
-/// put their apps. An injected root set (tests, config) is never trimmed.
+/// agree. The list must not depend on the environment: a dropped root turns the
+/// data of the apps in it into leftovers that can be deleted.
 pub fn default_app_roots(home: &Path) -> Vec<PathBuf> {
-    if crate::config::is_ci() {
-        vec![home.join("Applications")]
-    } else {
-        vec![
-            PathBuf::from("/Applications"),
-            PathBuf::from("/Applications/Utilities"),
-            PathBuf::from("/System/Applications"),
-            PathBuf::from("/System/Applications/Utilities"),
-            home.join("Applications"),
-        ]
+    let system = system_root();
+    vec![
+        system.join("Applications"),
+        system.join("Applications/Utilities"),
+        system.join("System/Applications"),
+        system.join("System/Applications/Utilities"),
+        home.join("Applications"),
+    ]
+}
+
+/// Test builds may move the system folders under a fixture directory: walking
+/// the real ones costs minutes of cold metadata I/O on a fresh CI runner. The
+/// override is compiled out of every build without debug assertions.
+fn system_root() -> PathBuf {
+    #[cfg(all(debug_assertions, any(test, feature = "test-system-root")))]
+    if let Some(dir) = std::env::var_os("SASURAHIME_TEST_SYSTEM_ROOT").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
     }
+    PathBuf::from("/")
 }
 
 #[cfg(test)]
@@ -877,39 +883,25 @@ mod tests {
     }
 
     #[test]
-    fn default_app_roots_lists_the_canonical_five_roots() {
-        // The production default. On CI the gate trims it to the
-        // HOME-derived root, so pin CI=false for this assertion. Exhaustive
-        // on purpose: README promises this read scope and the orphan
+    fn default_app_roots_lists_the_canonical_five_roots_even_on_ci() {
+        // Exhaustive on purpose: README promises this read scope and the orphan
         // cleaner consumes the same list, so a drift must fail here.
         let _lock = crate::context::TEST_LOCK
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let _guard = EnvGuard::set("CI", "false");
-        let dirs = default_app_roots(Path::new("/Users/x"));
+        let _ci = EnvGuard::set("CI", "true");
+        let _root = EnvGuard::unset("SASURAHIME_TEST_SYSTEM_ROOT");
         assert_eq!(
-            dirs,
-            vec![
-                PathBuf::from("/Applications"),
-                PathBuf::from("/Applications/Utilities"),
-                PathBuf::from("/System/Applications"),
-                PathBuf::from("/System/Applications/Utilities"),
-                PathBuf::from("/Users/x/Applications"),
+            default_app_roots(Path::new("/Users/x")),
+            [
+                "/Applications",
+                "/Applications/Utilities",
+                "/System/Applications",
+                "/System/Applications/Utilities",
+                "/Users/x/Applications",
             ]
+            .map(PathBuf::from)
         );
-    }
-
-    #[test]
-    fn default_app_roots_trims_to_home_on_ci() {
-        // The CI gate: fresh runners cannot afford the cold metadata I/O of
-        // the real system roots, so the default collection limits itself to
-        // the HOME-derived root. An injected set is never trimmed.
-        let _lock = crate::context::TEST_LOCK
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let _guard = EnvGuard::set("CI", "true");
-        let dirs = default_app_roots(Path::new("/Users/x"));
-        assert_eq!(dirs, vec![PathBuf::from("/Users/x/Applications")]);
     }
 
     #[test]

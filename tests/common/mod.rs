@@ -28,6 +28,14 @@ use sasurahime::trash::TrashMode;
 
 // ── E2E spawn builders ──────────────────────────────────────────────────────
 
+/// Stand-in for `/` when a test build of the binary looks up the system app
+/// folders, so spawned tests never walk the apps installed on this machine.
+pub const SYSTEM_ROOT_VAR: &str = "SASURAHIME_TEST_SYSTEM_ROOT";
+
+pub fn system_root(home: &Path) -> PathBuf {
+    home.join("test-system-root")
+}
+
 /// Spawns the crate binary with `home` as HOME and PATH pinned to
 /// `/usr/bin:/bin`. The assert_cmd variant used by most E2E tests; the
 /// raw-std variant is [`sasurahime_std`].
@@ -35,6 +43,7 @@ pub fn sasurahime(home: &Path) -> assert_cmd::Command {
     let mut cmd = assert_cmd::Command::cargo_bin("sasurahime").unwrap();
     cmd.env("HOME", home);
     cmd.env("PATH", "/usr/bin:/bin");
+    cmd.env(SYSTEM_ROOT_VAR, system_root(home));
     cmd
 }
 
@@ -51,6 +60,7 @@ pub fn sasurahime_std(home: &Path) -> std::process::Command {
     let mut cmd = std::process::Command::new(bin);
     cmd.env("HOME", home);
     cmd.env("PATH", "/usr/bin:/bin");
+    cmd.env(SYSTEM_ROOT_VAR, system_root(home));
     cmd
 }
 
@@ -61,6 +71,7 @@ pub fn sasurahime_std_with_path(home: &Path, path: &str) -> std::process::Comman
     let mut cmd = std::process::Command::new(bin);
     cmd.env("HOME", home);
     cmd.env("PATH", path);
+    cmd.env(SYSTEM_ROOT_VAR, system_root(home));
     cmd
 }
 

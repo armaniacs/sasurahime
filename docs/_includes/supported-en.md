@@ -1273,7 +1273,8 @@ moved to the Trash (use `--permanent` to delete them instead).
 **How detect works:**
 1. Collects the `CFBundleIdentifier` of every `*.app` directly under
    `/Applications`, `~/Applications` and `/System/Applications`, plus one level
-   of sub-folders (for example `/Applications/Utilities`). Bundles whose
+   of sub-folders (for example `/Applications/Utilities`). These folders are
+   searched in every environment; no environment variable narrows them. Bundles whose
    `Info.plist` cannot be read are ignored. When a `Group Containers` folder
    would otherwise be reported, it also reads the
    `com.apple.security.application-groups` entitlement of those apps and of every
