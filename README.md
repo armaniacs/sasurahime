@@ -52,6 +52,50 @@ brew tap armaniacs/sasurahime
 brew install sasurahime
 ```
 
+## GUI app (macOS)
+
+A native macOS app wraps the same engine. It reads the cleaner registry, so
+every target you can clean from the CLI is cleanable from the GUI too — new
+targets appear in the GUI automatically.
+
+Download from
+[Releases](https://github.com/armaniacs/sasurahime/releases/latest):
+`sasurahime-gui-macos-arm64.app.zip` (Apple Silicon) plus `SHA256SUMS.txt`.
+The release bundle is arm64-only; Intel Macs, build from source (`make app`).
+
+Build it yourself (npm is not required):
+
+```bash
+make app          # assemble dist/sasurahime.app (release build, ad-hoc codesign)
+make run-gui      # run the GUI straight from cargo during development
+make install-app  # copy dist/sasurahime.app to /Applications
+```
+
+### First launch (unsigned app)
+
+Release builds are unsigned and unnotarized, so Gatekeeper intervenes on the
+first launch. On macOS 15 (Sequoia) and later:
+
+1. Double-click `sasurahime.app` and dismiss the warning dialog.
+2. Open **System Settings → Privacy & Security**, scroll to the Security
+   section, click **Open Anyway** next to sasurahime, authenticate, then
+   click **Open**.
+
+If macOS instead reports the app as "damaged and can't be opened", clear the
+quarantine attribute and launch again:
+
+```bash
+xattr -dr com.apple.quarantine /Applications/sasurahime.app
+```
+
+Verify the download before opening it (every release ships checksums and a
+build-provenance attestation):
+
+```bash
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+gh attestation verify sasurahime-gui-macos-arm64.app.zip --repo armaniacs/sasurahime
+```
+
 ## Usage
 
 ```bash
@@ -227,12 +271,13 @@ sasurahime reads the following directories to identify cleanable cache data:
 - `~/.cache/`, `~/Library/Caches/`, `~/.local/share/`, `~/Library/Application Support/`
 - `~/Library/Application Support/MobileSync/Backup/` (iOS backups ― only with `sasurahime clean ios-backup`)
 - `~/Library/Containers/com.docker.docker/Data/` and `~/.colima/` (size of the virtual disk image files only, shown by `sasurahime scan`)
-- `~/Library/Containers/` and `~/Library/Group Containers/` (folder names and sizes only; `sasurahime clean orphan-containers`)
+- `~/Library/Containers/` and `~/Library/Group Containers/` (folder names and sizes only; `sasurahime scan` and `sasurahime clean orphan-containers`)
 
 The tool reads file and directory metadata (names, sizes, modification times) to determine what can be cleaned. It reads the contents of only the following files, and only to decide what can be cleaned:
 
 - mise configuration files (`~/.config/mise/config.toml` and every `.mise.toml` within 5 directory levels of your home directory), to find runtime versions that are still in use so that they are not deleted
-- the `Info.plist` of installed apps (`.app` bundles in `/Applications`, `/Applications/Utilities`, `/System/Applications`, `/System/Applications/Utilities` and `~/Applications`, and one folder level below them); only the bundle ID and the app name are taken from it, to tell leftovers of uninstalled apps from the data of installed apps
+- the `Info.plist` of installed apps (`.app` bundles in `/Applications`, `/Applications/Utilities`, `/System/Applications`, `/System/Applications/Utilities` and `~/Applications`, and one folder level below them) and, for `orphan-containers`, of the `.app`, `.appex`, `.xpc` and `.systemextension` bundles anywhere inside them; only the bundle ID and the app name are taken from it, to tell leftovers of uninstalled apps from the data of installed apps
+- the code-signature entitlements of those apps and of the `.app`, `.appex`, `.xpc` and `.systemextension` bundles anywhere inside them, read with `codesign` (the folders inside each app are listed to find them); only the application group names are taken from them, so that `orphan-containers` does not report a shared folder an installed app declares
 
 Values read from these files are not written to logs or to the deletion history. sasurahime also reads its own configuration file (`~/.config/sasurahime/config.toml`, or the file given with `--config`) and its deletion history (`~/.local/share/sasurahime/history.json`). It does **not** read the contents of any other file.
 
@@ -312,6 +357,50 @@ Homebrew で入れる場合:
 ```bash
 brew tap armaniacs/sasurahime
 brew install sasurahime
+```
+
+## GUI アプリ（macOS）
+
+ネイティブの macOS アプリも同じエンジンを使います。クリーナーレジストリを
+読むため、CLI で掃除できるターゲットはすべて GUI からも掃除できます。新しい
+ターゲットは GUI にも自動で反映されます。
+
+[Releases](https://github.com/armaniacs/sasurahime/releases/latest) から
+`sasurahime-gui-macos-arm64.app.zip`（Apple Silicon）と `SHA256SUMS.txt` を
+ダウンロードしてください。リリースの .app は arm64 専用です。Intel Mac は
+ソースからビルドしてください（`make app`）。
+
+自分でビルドする場合（npm 不要）:
+
+```bash
+make app          # dist/sasurahime.app を組み立て（release ビルド + ad-hoc 署名）
+make run-gui      # 開発中は cargo から直接起動
+make install-app  # dist/sasurahime.app を /Applications へコピー
+```
+
+### 未署名アプリの初回起動
+
+リリース版は未署名・未公証のため、初回起動時は Gatekeeper が介入します。
+macOS 15（Sequoia）以降では:
+
+1. `sasurahime.app` をダブルクリックし、警告ダイアログは一旦閉じます。
+2. **システム設定 → プライバシーとセキュリティ** を開き、セキュリティ欄の
+   sasurahime の横にある **このまま開く** をクリックして認証し、
+   **開く** を押します。
+
+「壊れているため開けません」と表示される場合は、検疫属性を外してから
+もう一度起動します:
+
+```bash
+xattr -dr com.apple.quarantine /Applications/sasurahime.app
+```
+
+起動する前にダウンロードを検証できます（各リリースにチェックサムと
+build provenance の attestation を添付しています）:
+
+```bash
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+gh attestation verify sasurahime-gui-macos-arm64.app.zip --repo armaniacs/sasurahime
 ```
 
 ## 使い方
@@ -478,12 +567,13 @@ sasurahime は以下のディレクトリを読み取り、クリーニング可
 - `~/.cache/`、`~/Library/Caches/`、`~/.local/share/`、`~/Library/Application Support/`
 - `~/Library/Application Support/MobileSync/Backup/`（iOS バックアップ ― `sasurahime clean ios-backup` でのみアクセス）
 - `~/Library/Containers/com.docker.docker/Data/` と `~/.colima/`（仮想ディスクイメージのファイルサイズのみ。`sasurahime scan` で表示）
-- `~/Library/Containers/` と `~/Library/Group Containers/`（フォルダ名とサイズのみ。`sasurahime clean orphan-containers` で使用）
+- `~/Library/Containers/` と `~/Library/Group Containers/`（フォルダ名とサイズのみ。`sasurahime scan` と `sasurahime clean orphan-containers` で使用）
 
 ツールはファイルとディレクトリのメタデータ（名前、サイズ、更新日時）を読み取り、削除できるものを判断します。ファイルの内容を読み取るのは次のファイルだけで、目的は削除できるものの判断に限ります:
 
 - mise の設定ファイル（`~/.config/mise/config.toml` と、ホームディレクトリから 5 階層以内にあるすべての `.mise.toml`）。使用中の runtime のバージョンを特定し、削除しないようにするため
-- インストール済みアプリの `Info.plist`（`/Applications`、`/Applications/Utilities`、`/System/Applications`、`/System/Applications/Utilities`、`~/Applications` の直下と 1 階層下にある `.app`）。取り出すのは bundle ID とアプリ名だけで、アンインストール済みアプリの残骸とインストール済みアプリのデータを見分けるため
+- インストール済みアプリの `Info.plist`（`/Applications`、`/Applications/Utilities`、`/System/Applications`、`/System/Applications/Utilities`、`~/Applications` の直下と 1 階層下にある `.app`。`orphan-containers` ではさらに、その内部のあらゆる階層にある `.app`、`.appex`、`.xpc`、`.systemextension` も読みます）。取り出すのは bundle ID とアプリ名だけで、アンインストール済みアプリの残骸とインストール済みアプリのデータを見分けるため
+- 上記のアプリと、その内部のあらゆる階層にある `.app`、`.appex`、`.xpc`、`.systemextension` のコード署名の entitlements（`codesign` で読み取ります。対象を探すためにアプリ内のフォルダを一覧します）。取り出すのは application group 名だけで、インストール済みアプリが宣言する共有フォルダを `orphan-containers` が残骸として報告しないようにするため
 
 これらのファイルから読み取った値は、ログにも削除履歴にも書き出しません。このほか、sasurahime 自身の設定ファイル（`~/.config/sasurahime/config.toml`、または `--config` で指定したファイル）と削除履歴（`~/.local/share/sasurahime/history.json`）を読み取ります。それ以外のファイルの内容は読み取りません。
 

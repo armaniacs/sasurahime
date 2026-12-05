@@ -104,7 +104,11 @@ impl Cleaner for GradleCleaner {
                     crate::format::format_bytes(*size)
                 );
             }
-            return Ok(CleanResult::empty(self.name()));
+            return Ok(crate::trash::planned_result(
+                self.name(),
+                &items,
+                opts.trash_mode == crate::trash::TrashMode::Trash,
+            ));
         }
 
         // The seam adapter's Global mode keeps the process-global deletion
@@ -229,7 +233,11 @@ impl Cleaner for JetBrainsCleaner {
                     crate::format::format_bytes(*size)
                 );
             }
-            return Ok(CleanResult::empty(self.name()));
+            return Ok(crate::trash::planned_result(
+                self.name(),
+                &items,
+                opts.trash_mode == crate::trash::TrashMode::Trash,
+            ));
         }
 
         // The seam adapter's Global mode keeps the process-global deletion

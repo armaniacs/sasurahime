@@ -720,7 +720,13 @@ impl CliCleaner {
                 detect_dir.display(),
                 crate::format::format_bytes(size_before)
             );
-            return Ok(CleanResult::empty(self.name()));
+            // Only this file-origin path can size its plan; the tool branch stays at
+            // the not-computed 0.
+            return Ok(crate::trash::planned_result(
+                self.name(),
+                &[(detect_dir.to_path_buf(), size_before)],
+                mode == crate::trash::TrashMode::Trash,
+            ));
         }
         // PBI 69 (WHY): this fallback delete removes the
         // whole detect_dir tree — for colima, ~/.colima
@@ -875,14 +881,17 @@ impl PathCleaner {
                 }
                 continue;
             }
+            items.push((d.clone(), size));
             if dry_run {
                 println!("[dry-run] would remove: {}", d.display());
-                continue;
             }
-            items.push((d.clone(), size));
         }
         if dry_run {
-            return Ok(CleanResult::empty(self.name()));
+            return Ok(crate::trash::planned_result(
+                self.name(),
+                &items,
+                mode == crate::trash::TrashMode::Trash,
+            ));
         }
         // There is no caller-side unsafe-path guard here anymore: the
         // seam's scope tripwire refuses the same paths at deletion time,
@@ -1064,10 +1073,6 @@ mod tests {
 
     #[test]
     fn cli_fallback_threads_the_reporter_into_the_ledger() {
-        // The fallback delete rides the delete ledger: progress_init carries
-        // the label and items.len() (PBI 68) and the deletion ticks. Before
-        // the ledger migration the reporter had no path into the fallback
-        // branch, so the progress tick was structurally absent.
         let tmp = tempfile::TempDir::new().unwrap();
         let dir = tmp.path().join("cache");
         std::fs::create_dir_all(&dir).unwrap();

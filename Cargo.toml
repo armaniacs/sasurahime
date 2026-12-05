@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "gui/src-tauri"]
+resolver = "2"
+
 [package]
 name = "sasurahime"
 version = "0.5.1"
@@ -27,6 +31,9 @@ exclude = [
     "tests/CLAUDE.md",
     "graphify-out",
     ".checking-team-tmp",
+    # The GUI is a workspace member with its own package; keep it out of the
+    # root tarball (cargo package must not mix gui/ into the CLI package).
+    "gui",
 ]
 
 [[bin]]
@@ -63,7 +70,18 @@ lto            = true     # Full LTO for max size reduction
 codegen-units  = 1        # Single codegen unit enables more optimizations
 panic          = "abort"  # Abort on panic removes unwinding code
 
+[features]
+# Test builds only (enabled through dev-dependencies): refuse to write the
+# history file under the account's real home directory.
+history-guard = []
+# Test builds only: let spawned-binary tests point the system app folders at a
+# fixture. Inert without debug assertions.
+test-system-root = []
+
 [dev-dependencies]
+# The self dev-dependency is how the lib linked into bin, integration and
+# spawned-binary tests gets the guard; `cfg(test)` only covers lib unit tests.
+sasurahime = { path = ".", features = ["history-guard", "test-system-root"] }
 assert_cmd = "2"
 tempfile   = "3"
 rstest     = "0.29"

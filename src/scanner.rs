@@ -120,19 +120,19 @@ pub(crate) fn hints_overlap_kind(name: &str) -> Option<HintsOverlap> {
 
 /// One machine-readable entry of `scan --json`.
 #[derive(serde::Serialize)]
-pub(crate) struct ScanJsonEntry {
-    pub(crate) name: &'static str,
+pub struct ScanJsonEntry {
+    pub name: &'static str,
     /// Measured bytes, or `null` when the size is not measurable.
-    pub(crate) size_bytes: Option<u64>,
-    pub(crate) status: &'static str,
+    pub size_bytes: Option<u64>,
+    pub status: &'static str,
     /// Risk classification (Safe / Moderate / Risky / Manual).
-    pub(crate) risk: &'static str,
+    pub risk: &'static str,
     /// Whether a byte estimate is available for this target.
-    pub(crate) estimable: bool,
+    pub estimable: bool,
 }
 
 /// Serializes the scan document: entries plus the total reclaimable bytes.
-pub(crate) fn scan_json_document(
+pub fn scan_json_document(
     results: &[ScanResult],
     total: u64,
     risks: &std::collections::HashMap<&str, Risk>,
@@ -370,11 +370,14 @@ pub fn run_scan(cleaners: &[Box<dyn Cleaner>], home: &std::path::Path) {
     }
 }
 
-/// Machine-readable scan: prints one JSON document, no table, no hints and no
-/// prompt. Used by `scan --json` for scripts and CI. The total excludes the
-/// hints row (it overlaps the app-support / library-caches rows); the hints
-/// entry keeps `size_bytes` and `estimable` so consumers sum it themselves.
-pub fn run_scan_json(cleaners: &[Box<dyn Cleaner>], home: &std::path::Path) {
+/// Assembles the machine-readable scan document for `cleaners`/`home` and
+/// returns it as a string, with no print side effect. This is the exact
+/// document [`run_scan_json`] prints: the same detect pass, the same
+/// available-only rows sorted by size, the same hints-excluded total, the
+/// same risks map and denied-paths probe. The GUI seam (PBI
+/// 2026-12-04-02) takes the document from here; `scan --json` and the web
+/// snapshot keep their own print/serve paths over the identical bytes.
+pub fn build_scan_json_document(cleaners: &[Box<dyn Cleaner>], home: &std::path::Path) -> String {
     let (results, available) = detect_all(cleaners);
     let (risks, denied) = scan_preamble(cleaners, &available, home);
     // Same row selection as the table: available cleaners only, sorted by
@@ -386,7 +389,16 @@ pub fn run_scan_json(cleaners: &[Box<dyn Cleaner>], home: &std::path::Path) {
         .filter(|r| counts_toward_total(r))
         .filter_map(measured_bytes)
         .sum();
-    println!("{}", scan_json_document(&rows, total, &risks, &denied));
+    scan_json_document(&rows, total, &risks, &denied)
+}
+
+/// Machine-readable scan: prints one JSON document, no table, no hints and no
+/// prompt. Used by `scan --json` for scripts and CI. The total excludes the
+/// hints row (it overlaps the app-support / library-caches rows); the hints
+/// entry keeps `size_bytes` and `estimable` so consumers sum it themselves.
+/// A thin printer over [`build_scan_json_document`].
+pub fn run_scan_json(cleaners: &[Box<dyn Cleaner>], home: &std::path::Path) {
+    println!("{}", build_scan_json_document(cleaners, home));
 }
 
 #[cfg(test)]
@@ -519,6 +531,77 @@ mod tests {
         assert_eq!(parsed["targets"][1]["status"], "unknown");
         assert_eq!(parsed["targets"][0]["risk"], "Safe");
         assert_eq!(parsed["targets"][1]["risk"], "Moderate");
+    }
+
+    #[test]
+    fn build_scan_json_document_is_exactly_what_run_scan_json_prints() {
+        // The GUI seam contract (PBI 2026-12-04-02): the document-building
+        // function returns, with no print side effect, the same bytes
+        // `run_scan_json` prints for the same input. The expected side is
+        // assembled here from the pipeline primitives run_scan_json
+        // documents (detect pass -> available-only rows -> size sort ->
+        // hints-excluded total -> preamble risks/denied), so a drift in the
+        // builder's composition goes red.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cleaners: Vec<Box<dyn Cleaner>> = vec![
+            Box::new(StubCleaner {
+                name: "uv",
+                status: ScanStatus::Pruneable(1234),
+                available: true,
+            }),
+            Box::new(StubCleaner {
+                name: "hints",
+                status: ScanStatus::Pruneable(9999),
+                available: true,
+            }),
+            Box::new(StubCleaner {
+                name: "docker",
+                status: ScanStatus::Unknown,
+                available: true,
+            }),
+            Box::new(StubCleaner {
+                name: "hidden",
+                status: ScanStatus::Pruneable(500),
+                available: false,
+            }),
+        ];
+        let built = build_scan_json_document(&cleaners, tmp.path());
+
+        let (results, available) = detect_all(&cleaners);
+        let (risks, denied) = scan_preamble(&cleaners, &available, tmp.path());
+        let mut rows: Vec<ScanResult> = available.iter().map(|&i| results[i].clone()).collect();
+        sort_by_size(&mut rows);
+        let total: u64 = rows
+            .iter()
+            .filter(|r| counts_toward_total(r))
+            .filter_map(measured_bytes)
+            .sum();
+        let expected = scan_json_document(&rows, total, &risks, &denied);
+        assert_eq!(built, expected);
+
+        // The print side of the equality cannot surface as behavior
+        // (println! writes to the process stdout, which an in-process test
+        // cannot capture), so it is pinned on the definition: run_scan_json
+        // must stay the thin printer over the builder, never re-assembling
+        // the document itself.
+        let src = include_str!("scanner.rs");
+        let def_start = src
+            .find("pub fn run_scan_json(")
+            .expect("run_scan_json must stay the printer over the scan document");
+        let body_end = src[def_start..]
+            .find("\n}")
+            .map(|i| def_start + i)
+            .unwrap_or(src.len());
+        let body = &src[def_start..body_end];
+        let builder_call = ["build_scan_json_document", "(cleaners, home)"].concat();
+        assert!(
+            body.contains("println!") && body.contains(&builder_call),
+            "run_scan_json must print exactly build_scan_json_document(cleaners, home)"
+        );
+        assert!(
+            !body.contains("detect_all") && !body.contains("scan_preamble"),
+            "run_scan_json must not re-assemble the document outside the builder"
+        );
     }
 
     #[test]

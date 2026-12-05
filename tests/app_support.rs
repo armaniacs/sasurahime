@@ -255,3 +255,30 @@ fn non_interactive_clean_does_not_list_leftovers() {
     assert!(!String::from_utf8_lossy(&output.stdout).contains("ZzzNoSuchApp12345"));
     assert!(dir.join("data.bin").exists());
 }
+
+#[test]
+fn ci_variable_does_not_turn_system_app_data_into_leftovers() {
+    use std::time::{Duration, SystemTime};
+
+    let tmp = TempDir::new().unwrap();
+    fs::create_dir_all(common::system_root(tmp.path()).join("Applications/ZzzSystemApp12345.app"))
+        .unwrap();
+    for name in ["ZzzSystemApp12345", "ZzzNoSuchApp12345"] {
+        put(tmp.path(), &format!("{name}/data.bin"), 2 * 1024 * 1024);
+        let dir = tmp.path().join("Library/Application Support").join(name);
+        let old = SystemTime::now() - Duration::from_secs(200 * 86_400);
+        set_mtime(&dir.join("data.bin"), old);
+        set_mtime(&dir, old);
+    }
+
+    let output = sasurahime(tmp.path())
+        .env("CI", "true")
+        .args(["--permanent", "clean", "app-support", "--dry-run"])
+        .output()
+        .unwrap();
+
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("ZzzNoSuchApp12345"), "stdout:\n{stdout}");
+    assert!(!stdout.contains("ZzzSystemApp12345"), "stdout:\n{stdout}");
+}

@@ -68,7 +68,7 @@ pub fn my_cache(home: &Path, runner: Box<dyn CommandRunner>) -> Self {
 ```
 
 ```rust
-// In src/main.rs, inside the define_cleaners! block:
+// In src/registry.rs, inside the define_cleaners! block:
 MyTool : "my-tool" => "MyTool package cache";
 (|_home, _config| cleaners::generic::CliCleaner::my_tool(Box::new(SystemCommandRunner))),
 ```
@@ -81,15 +81,15 @@ factories when the size should be measured from the filesystem, and
 ### Path A: Standard cleaner (recommended)
 
 Most cleaners (simple `{ dry_run: bool }` variants with a single factory
-function) use the `define_cleaners!` macro in `src/main.rs`. Adding one requires
+function) use the `define_cleaners!` macro in `src/registry.rs`. Adding one requires
 touching **3 places**:
 
 1. **Create** `src/cleaners/<name>.rs` implementing the `Cleaner` trait
 2. **Register** `pub mod <name>;` in `src/cleaners/mod.rs`
-3. **Add one line** to the `define_cleaners!` invocation in `src/main.rs`:
+3. **Add one line** to the `define_cleaners!` invocation in `src/registry.rs`:
 
 ```rust
-// In src/main.rs, inside the define_cleaners! block:
+// In src/registry.rs, inside the define_cleaners! block:
 MyNewTarget : "my-new-target" => "Description of what this cleans";
 (|home, _config| cleaners::my_new_target::MyNewTargetCleaner::new(home, Box::new(SystemCommandRunner))),
 ```
@@ -120,15 +120,15 @@ Some cleaners need custom dispatch logic beyond what the macro provides:
 | Pre-check before cleaning | `Xcode` (running process detection) |
 | Completely different behavior | `Trash` (scan-only, warns on clean) |
 
-For these, add a **special row** to the `define_cleaners!` table plus
-**manual dispatch** in `src/main.rs`:
+For these, add a **special row** to the `define_cleaners!` table in
+`src/registry.rs` plus **manual dispatch** in `src/main.rs`:
 
 1. Add one special row to the table. The row header carries the variant,
    the CLI name, the clap doc, the `special` marker, the `targets`
    listing text and the `dry_run` marker; the fields stay verbatim:
 
 ```rust
-// In src/main.rs, in the special rows section of the define_cleaners! table:
+// In src/registry.rs, in the special rows section of the define_cleaners! table:
 MySpecialTarget : "my-target"
     => "Description of what this cleans" ;
 special ;
@@ -169,11 +169,16 @@ paths), so only the arm body is hand-written.
 5. Pass quality gates:
 
 ```bash
-cargo fmt --check && cargo clippy --tests -- -D warnings && cargo test
+cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 ```
 
 See existing cleaners (`uv.rs` for a standard cleaner, `library_logs.rs` for a
 special-dispatch cleaner) for reference.
+
+The registry is the single point of registration: the native GUI
+(`gui/src-tauri`) reads the same `ALL_TARGETS` table
+(`sasurahime::registry`), so a registered target appears in the GUI
+automatically — no GUI-side registration step.
 
 
 </div>

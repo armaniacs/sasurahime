@@ -6,6 +6,23 @@ All notable changes to sasurahime will be documented in this file. The format is
 
 ## [Unreleased]
 
+### Added
+
+- **Native GUI app (Tauri, macOS).** `gui/src-tauri` joins the workspace as
+  `sasurahime-gui`: the zero-build frontend (`gui/dist/`, plain
+  HTML/CSS/JS — no npm) is embedded at compile time, and the GUI reads the
+  same cleaner registry as the CLI, so every target appears in it
+  automatically. Local entry points: `make app` (assembles
+  `dist/sasurahime.app`), `make run-gui`, `make install-app`, `make icon`.
+- **GUI release pipeline.** A new `release-gui.yml` (trigger: release
+  published) attaches `sasurahime-gui-macos-arm64.app.zip`, a sorted
+  `SHA256SUMS.txt`, and a build-provenance attestation to the release that
+  `make release` creates — the trigger design means no double release.
+  `ci.yml` and the new `make check` gate the whole workspace (clippy
+  `--workspace --all-targets -D warnings`, frontend `node --check`,
+  `bash -n` on all scripts, `scripts/e2e-gui.sh`). The .app is unsigned:
+  first-launch (Gatekeeper) steps are documented in the README.
+
 ### Fixed
 
 - **Docs pointed at a command that does not exist.** The SUPPORTED

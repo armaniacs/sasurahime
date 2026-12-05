@@ -170,6 +170,9 @@ impl Cleaner for OllamaCleaner {
                         return Ok(CleanResult::empty(self.name()));
                     }
                     if dry_run {
+                        // `ollama rm` never uses the Trash, so the planned
+                        // claim stays `false` — the same truth the real
+                        // run's ledger closure reports (PBI 43).
                         let bytes_freed = selected.iter().map(|m| m.size).sum();
                         return Ok(CleanResult::freed(self.name(), bytes_freed, false));
                     }
@@ -180,7 +183,11 @@ impl Cleaner for OllamaCleaner {
                 let size = dir_size(&self.models_dir);
                 if size > 0 && ids.iter().any(|id| id == "models-dir") {
                     if dry_run {
-                        return Ok(CleanResult::freed(self.name(), size, false));
+                        return Ok(CleanResult::freed(
+                            self.name(),
+                            size,
+                            opts.trash_mode == crate::trash::TrashMode::Trash,
+                        ));
                     }
                     return self.clean_fallback(false, opts.trash_mode, reporter);
                 }
@@ -207,7 +214,9 @@ impl Cleaner for OllamaCleaner {
                         crate::format::format_bytes(m.size)
                     );
                 }
-                return Ok(CleanResult::empty(self.name()));
+                // `ollama rm` never lands in the Trash, so the plan claims none.
+                let bytes_freed = models.iter().map(|m| m.size).sum();
+                return Ok(CleanResult::freed(self.name(), bytes_freed, false));
             }
 
             // PBI-52: ollama is classified `Risk::Safe`, so `--yes` selects it
@@ -300,14 +309,12 @@ impl OllamaCleaner {
                 dir.display(),
                 crate::format::format_bytes(size)
             );
-            return Ok(CleanResult::empty(self.name()));
+            return Ok(crate::trash::planned_result(
+                self.name(),
+                &[(dir.to_path_buf(), size)],
+                mode == crate::trash::TrashMode::Trash,
+            ));
         }
-        // The fallback delete rides the delete ledger (PBI 77): progress_init
-        // runs with items.len() (PBI 68) and the deletion ticks, a fatal
-        // per-item error is recorded as a SkippedEntry (prose reason) via
-        // the seam's scope tripwire instead of aborting the clean, and
-        // freed/uses_trash follow the ledger contract (freed only sums
-        // successes, uses_trash is the OR-in of the outcomes).
         Ok(crate::trash::delete_entries(
             self.name(),
             self.runner.as_ref(),
@@ -377,10 +384,6 @@ mod tests {
 
     #[test]
     fn clean_fallback_threads_the_reporter_into_the_ledger() {
-        // The fallback delete rides the delete ledger: progress_init carries
-        // the label and items.len() (PBI 68) and the deletion ticks. Before
-        // the ledger migration the reporter had no path into clean_fallback,
-        // so the progress tick was structurally absent.
         let tmp = tempfile::TempDir::new().unwrap();
         let cleaner = fallback_cleaner(&tmp);
         let reporter = RecordingReporter::default();

@@ -29,9 +29,11 @@ pub mod installed_apps;
 pub mod interactive;
 pub mod progress;
 pub mod prompt;
+pub mod registry;
 pub mod safety;
 pub mod scan_cache;
 pub mod scanner;
+pub mod skip_report;
 #[cfg(test)]
 pub mod test_helpers;
 pub mod trash;

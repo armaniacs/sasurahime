@@ -2,7 +2,7 @@ use std::fs;
 use tempfile::TempDir;
 
 mod common;
-use common::sasurahime;
+use common::{install_script, sasurahime};
 
 fn put(home: &std::path::Path, name: &str, bytes: usize) {
     let d = home.join("Library/Caches").join(name);
@@ -99,4 +99,24 @@ fn targets_lists_both_caches_and_library_caches() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.lines().any(|l| l.starts_with("caches ")), "{stdout}");
     assert!(stdout.contains("library-caches"), "{stdout}");
+}
+
+#[test]
+fn dry_run_with_every_deletable_cache_running_exits_zero() {
+    let tmp = TempDir::new().unwrap();
+    put(tmp.path(), "Microsoft Edge", 65 * 1024 * 1024);
+    let bin = tmp.path().join("bin");
+    install_script(&bin, "pgrep", "exit 0");
+
+    let out = sasurahime(tmp.path())
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .args(["--permanent", "clean", "library-caches", "--dry-run"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(stdout.contains("would skip:"), "stdout:\n{stdout}");
+    assert!(!stdout.contains("would remove:"), "stdout:\n{stdout}");
+    assert!(!stderr.contains("due to errors"), "stderr:\n{stderr}");
 }

@@ -275,6 +275,7 @@ impl Cleaner for XcodeCleaner {
         // OR-in across every deletion: the ledger's outcomes carry the
         // seam-resolved truth.
         let mut uses_trash = false;
+        let mut removal = crate::cleaner::Removal::Nothing;
         let mut all_skipped: Vec<crate::cleaner::SkippedEntry> = Vec::new();
 
         for sub in subs {
@@ -318,9 +319,7 @@ impl Cleaner for XcodeCleaner {
                         "[dry-run] would remove: {label}/{entry_name} ({})",
                         crate::format::format_bytes(*size)
                     );
-                    if opts.selected_items.is_some() {
-                        total_freed += *size;
-                    }
+                    total_freed += *size;
                 }
                 continue;
             }
@@ -337,13 +336,19 @@ impl Cleaner for XcodeCleaner {
             );
             total_freed += result.bytes_freed;
             uses_trash |= result.uses_trash;
+            removal = removal.merge(result.removal);
             all_skipped.extend(result.skipped);
+        }
+
+        if dry_run {
+            uses_trash = total_freed > 0 && opts.trash_mode == crate::trash::TrashMode::Trash;
         }
 
         Ok(CleanResult {
             name: self.name(),
             bytes_freed: total_freed,
             uses_trash,
+            removal,
             skipped: all_skipped,
         })
     }

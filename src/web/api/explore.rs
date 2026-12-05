@@ -22,7 +22,10 @@ fn current_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn to_explore_item_views(
+/// GUI parity seam: the explore scan's view mapping — the GUI returns the
+/// same item shape (`display_path` / `abs_path` / `size_bytes` /
+/// `managed_target`) the web explore results JSON carries.
+pub fn to_explore_item_views(
     entries: Vec<crate::explorer::ExploreEntry>,
     home: &Path,
 ) -> Vec<ExploreItemView> {
@@ -37,7 +40,10 @@ fn to_explore_item_views(
         .collect()
 }
 
-fn resolve_explore_candidate_path(raw: &str, home: &Path) -> Result<PathBuf, RawResponse> {
+/// GUI parity seam: the one unsafe-path gate for explore clean/reveal — the
+/// GUI resolves the requested item through this exact check, never a weaker
+/// local one.
+pub fn resolve_explore_candidate_path(raw: &str, home: &Path) -> Result<PathBuf, RawResponse> {
     if raw.is_empty() || raw.contains('\0') || raw.contains("..") {
         return Err(bad_request("unsafe_path", "unsafe path"));
     }
@@ -234,6 +240,236 @@ pub(super) fn handle_explore_results(state: &AppState) -> RawResponse {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The shared explore-clean deletion path (web `handle_explore_clean` and the
+// GUI `explore_clean` command). Each helper is a verbatim extraction from the
+// handler so web behavior is unchanged; the GUI composes them in the same
+// order and owns NO deletion logic of its own.
+// ---------------------------------------------------------------------------
+
+/// Why the shared matcher refused a requested path. Web maps both variants
+/// onto its 400 responses; the GUI formats the same refusals in Japanese.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExploreCleanMatchError {
+    /// Managed paths are cleaned through their dedicated target only.
+    ManagedPathMustUseTarget,
+    /// Only paths present in the latest scan results may be deleted.
+    NotInLatestResults,
+}
+
+/// The pure "which requested items are deletable" decision, shared by web and
+/// GUI: a managed result (by display or absolute path) is refused, and
+/// anything not in the latest unmanaged results is refused. Extraction of the
+/// matching loop that lived inside `handle_explore_clean`'s state lock.
+pub fn match_explore_clean_items(
+    managed: &[ExploreItemView],
+    unmanaged: &[ExploreItemView],
+    requested: &[(String, PathBuf)],
+) -> Result<Vec<ExploreItemView>, ExploreCleanMatchError> {
+    let mut items = Vec::with_capacity(requested.len());
+    for (raw, candidate) in requested {
+        if managed
+            .iter()
+            .any(|m| &m.display_path == raw || &m.abs_path == candidate)
+        {
+            return Err(ExploreCleanMatchError::ManagedPathMustUseTarget);
+        }
+        let Some(found) = unmanaged
+            .iter()
+            .find(|u| &u.display_path == raw || &u.abs_path == candidate)
+        else {
+            return Err(ExploreCleanMatchError::NotInLatestResults);
+        };
+        items.push(found.clone());
+    }
+    Ok(items)
+}
+
+/// The shared path-safety refusal (web maps it to 400 `unsafe_path`; the GUI
+/// formats its own Japanese message for the same case).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExploreUnsafePath;
+
+/// The safety re-check the handler runs over the matched items right before
+/// any deletion or preview: home itself, unsafe delete targets and
+/// symlink-escaping paths are refused. Verbatim extraction of the handler's
+/// safety loop (canonical-home handling included).
+pub fn explore_clean_safety_check(
+    home: &Path,
+    items: &[ExploreItemView],
+) -> Result<(), ExploreUnsafePath> {
+    let home_canon = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    for item in items {
+        let scope_base = if item.abs_path.starts_with(home) {
+            home
+        } else {
+            &home_canon
+        };
+        if item.abs_path == home
+            || item.abs_path == home_canon
+            || !crate::safety::is_safe_delete_target(&item.abs_path)
+            || matches!(
+                crate::safety::symlink_scope(scope_base, &item.abs_path),
+                crate::safety::SymlinkScope::Rejected
+            )
+        {
+            return Err(ExploreUnsafePath);
+        }
+    }
+    Ok(())
+}
+
+/// The dry-run branch of the shared path: per-item sizes without deleting
+/// anything. Verbatim extraction of the handler's preview computation.
+pub fn explore_clean_preview(matched: &[ExploreItemView]) -> (u64, Vec<ExploreCleanPreviewItem>) {
+    let mut total_bytes: u64 = 0;
+    let mut items_out = Vec::with_capacity(matched.len());
+    for item in matched {
+        let size = crate::format::dir_size(&item.abs_path);
+        total_bytes = total_bytes.saturating_add(size);
+        items_out.push(ExploreCleanPreviewItem {
+            display_path: item.display_path.clone(),
+            size_bytes: size,
+        });
+    }
+    (total_bytes, items_out)
+}
+
+/// The deletion branch's per-item `(path, size)` pairs — the byte counts the
+/// ledger reports as freed. Verbatim extraction of the handler's `delete_items`
+/// computation; the caller keeps it OUTSIDE the progress/heartbeat scope so
+/// the sizing walk emits nothing new.
+pub fn explore_clean_delete_items(matched: &[ExploreItemView]) -> Vec<(PathBuf, u64)> {
+    matched
+        .iter()
+        .map(|item| {
+            let size = crate::format::dir_size(&item.abs_path);
+            (item.abs_path.clone(), size)
+        })
+        .collect()
+}
+
+/// What the shared deletion branch produced, in the exact shape the web
+/// handler forwards into its JSON response (the GUI maps the same fields onto
+/// its DTO).
+pub struct ExploreCleanExecuted {
+    pub freed_bytes: u64,
+    pub uses_trash: bool,
+    pub removal: crate::cleaner::Removal,
+    pub skipped: Vec<crate::cleaner::SkippedEntry>,
+    pub skipped_details: Vec<crate::web::jobs::SkippedDetail>,
+    /// Display paths of the entries actually deleted (skips excluded).
+    pub cleaned_display_paths: Vec<String>,
+    /// Absolute paths of the deleted entries — both surfaces drop them from
+    /// their stored latest results (web `remove_unmanaged_paths`).
+    pub removed_abs_paths: HashSet<PathBuf>,
+}
+
+/// The one deletion branch shared by web and GUI: the ledger run through
+/// `trash::delete_ledger` + `trash::seam_delete`, the sanitized skipped
+/// details, and the owner-shaped history entry
+/// (`batch::write_history_entry_if_needed` — never a local `append_history`).
+/// Verbatim extraction of the handler's deletion tail; `reporter` is the
+/// caller's progress sink (web: digest collector, GUI: Tauri events), and the
+/// resolved `trash_mode` arrives as an argument so uses_trash and the actual
+/// deletion can never disagree.
+pub fn explore_clean_execute(
+    home: &Path,
+    matched: &[ExploreItemView],
+    delete_items: &[(PathBuf, u64)],
+    trash_mode: crate::trash::TrashMode,
+    reporter: &dyn crate::progress::ProgressReporter,
+) -> ExploreCleanExecuted {
+    let runner = crate::command::SystemCommandRunner;
+    let clean_result = crate::trash::delete_ledger(
+        "explore",
+        reporter,
+        delete_items,
+        crate::trash::seam_delete(&runner, trash_mode),
+    );
+
+    let skipped_details = build_skipped_details(&clean_result.skipped, home);
+    // History goes through the one recording guard, the same owner the CLI
+    // and the web job path use (report_single_target): it owns the real-run
+    // and zero-byte policy and the timestamp format, and a write failure is
+    // logged there without ever failing the clean itself. This is a real
+    // clean (the dry-run branch returned above), so the guard's dry_run side
+    // is false by construction.
+    crate::batch::write_history_entry_if_needed(
+        "explore",
+        false,
+        clean_result.bytes_freed,
+        clean_result.skipped.len(),
+        clean_result.uses_trash,
+    );
+
+    let skipped_set: HashSet<PathBuf> = clean_result
+        .skipped
+        .iter()
+        .map(|s| s.path.clone())
+        .collect();
+    let removed_abs_paths: HashSet<PathBuf> = matched
+        .iter()
+        .filter(|item| !skipped_set.contains(&item.abs_path))
+        .map(|item| item.abs_path.clone())
+        .collect();
+    let cleaned_display_paths: Vec<String> = matched
+        .iter()
+        .filter(|item| removed_abs_paths.contains(&item.abs_path))
+        .map(|item| item.display_path.clone())
+        .collect();
+
+    ExploreCleanExecuted {
+        freed_bytes: clean_result.bytes_freed,
+        uses_trash: clean_result.uses_trash,
+        removal: clean_result.removal,
+        skipped: clean_result.skipped,
+        skipped_details,
+        cleaned_display_paths,
+        removed_abs_paths,
+    }
+}
+
+/// The deletion-phase progress sink of the web explore clean: delete_ledger's
+/// init/tick calls are recorded into the same collector the scoped heartbeat
+/// feeds, so SSE consumers see throttled digests while the deletion runs.
+struct ExploreCleanReporter<'a> {
+    state: &'a AppState,
+    collector: &'a Mutex<DigestCollector>,
+    start: Instant,
+}
+impl crate::progress::ProgressReporter for ExploreCleanReporter<'_> {
+    fn show_spinner(&self) -> bool {
+        false
+    }
+    fn progress_init(&self, label: &str, total: usize) {
+        let digest = self
+            .collector
+            .lock()
+            .ok()
+            .map(|mut c| c.record_init(label, total, self.start.elapsed()));
+        if let Some(d) = digest {
+            if let Ok(mut ex) = self.state.explore.lock() {
+                ex.push_digest(d);
+            }
+        }
+    }
+    fn progress_tick(&self, path: &Path, current: usize, size_bytes: u64) {
+        let name = safe_display_name(path);
+        let maybe_digest = self
+            .collector
+            .lock()
+            .ok()
+            .and_then(|mut c| c.record_tick(&name, current, size_bytes, self.start.elapsed()));
+        if let Some(d) = maybe_digest {
+            if let Ok(mut ex) = self.state.explore.lock() {
+                ex.push_digest(d);
+            }
+        }
+    }
+    fn progress_finish(&self) {}
+}
+
 pub(super) fn handle_explore_clean(req: &RawRequest, state: &AppState) -> RawResponse {
     if state.deps.frozen {
         return conflict("frozen_mode");
@@ -279,27 +515,21 @@ pub(super) fn handle_explore_clean(req: &RawRequest, state: &AppState) -> RawRes
         if ex.active || ex.clean_active {
             return conflict("already_running");
         }
-        let mut items = Vec::with_capacity(requested.len());
-        for (raw, candidate) in &requested {
-            if ex
-                .managed
-                .iter()
-                .any(|m| &m.display_path == raw || &m.abs_path == candidate)
-            {
+        // Shared matcher (the GUI `explore_clean` command resolves its
+        // requests through the same function): managed paths must be cleaned
+        // via their dedicated target and only latest-result paths qualify.
+        let items = match match_explore_clean_items(&ex.managed, &ex.unmanaged, &requested) {
+            Ok(items) => items,
+            Err(ExploreCleanMatchError::ManagedPathMustUseTarget) => {
                 return bad_request(
                     "unsafe_path",
                     "managed paths must be cleaned via their dedicated target",
                 );
             }
-            let Some(found) = ex
-                .unmanaged
-                .iter()
-                .find(|u| &u.display_path == raw || &u.abs_path == candidate)
-            else {
+            Err(ExploreCleanMatchError::NotInLatestResults) => {
                 return bad_request("not_found", "path not in latest explore results");
-            };
-            items.push(found.clone());
-        }
+            }
+        };
         if !dry_run {
             ex.clean_active = true;
         }
@@ -320,37 +550,14 @@ pub(super) fn handle_explore_clean(req: &RawRequest, state: &AppState) -> RawRes
         None
     };
 
-    let home_canon =
-        std::fs::canonicalize(&state.deps.home).unwrap_or_else(|_| state.deps.home.to_path_buf());
-    for item in &matched {
-        let scope_base = if item.abs_path.starts_with(&state.deps.home) {
-            &state.deps.home
-        } else {
-            &home_canon
-        };
-        if item.abs_path == state.deps.home
-            || item.abs_path == home_canon
-            || !crate::safety::is_safe_delete_target(&item.abs_path)
-            || matches!(
-                crate::safety::symlink_scope(scope_base, &item.abs_path),
-                crate::safety::SymlinkScope::Rejected
-            )
-        {
-            return bad_request("unsafe_path", "unsafe path");
-        }
+    // Shared safety re-check (the GUI runs the same check before its preview).
+    if explore_clean_safety_check(&state.deps.home, &matched).is_err() {
+        return bad_request("unsafe_path", "unsafe path");
     }
 
     if dry_run {
-        let mut total_bytes: u64 = 0;
-        let mut items_out = Vec::with_capacity(matched.len());
-        for item in &matched {
-            let size = crate::format::dir_size(&item.abs_path);
-            total_bytes = total_bytes.saturating_add(size);
-            items_out.push(ExploreCleanPreviewItem {
-                display_path: item.display_path.clone(),
-                size_bytes: size,
-            });
-        }
+        // Shared dry-run preview: sizes only, nothing is deleted.
+        let (total_bytes, items_out) = explore_clean_preview(&matched);
         return http::json(
             200,
             &serde_json::json!({
@@ -366,54 +573,17 @@ pub(super) fn handle_explore_clean(req: &RawRequest, state: &AppState) -> RawRes
     } else {
         crate::trash::TrashMode::Permanent
     };
-    let delete_items: Vec<(PathBuf, u64)> = matched
-        .iter()
-        .map(|item| {
-            let size = crate::format::dir_size(&item.abs_path);
-            (item.abs_path.clone(), size)
-        })
-        .collect();
-
-    struct ExploreCleanReporter<'a> {
-        state: &'a AppState,
-        collector: &'a Mutex<DigestCollector>,
-        start: Instant,
-    }
-    impl crate::progress::ProgressReporter for ExploreCleanReporter<'_> {
-        fn show_spinner(&self) -> bool {
-            false
-        }
-        fn progress_init(&self, label: &str, total: usize) {
-            let digest = self
-                .collector
-                .lock()
-                .ok()
-                .map(|mut c| c.record_init(label, total, self.start.elapsed()));
-            if let Some(d) = digest {
-                if let Ok(mut ex) = self.state.explore.lock() {
-                    ex.push_digest(d);
-                }
-            }
-        }
-        fn progress_tick(&self, path: &Path, current: usize, size_bytes: u64) {
-            let name = safe_display_name(path);
-            let maybe_digest =
-                self.collector.lock().ok().and_then(|mut c| {
-                    c.record_tick(&name, current, size_bytes, self.start.elapsed())
-                });
-            if let Some(d) = maybe_digest {
-                if let Ok(mut ex) = self.state.explore.lock() {
-                    ex.push_digest(d);
-                }
-            }
-        }
-        fn progress_finish(&self) {}
-    }
-
+    // Sizing stays outside the heartbeat scope exactly as before: the walk
+    // emits nothing and the SSE digest sequence is unchanged.
+    let delete_items = explore_clean_delete_items(&matched);
     let start = Instant::now();
     let collector = Mutex::new(DigestCollector::new("clean", "explore"));
-    let runner = crate::command::SystemCommandRunner;
-    let clean_result = run_with_heartbeat(
+    let reporter = ExploreCleanReporter {
+        state,
+        collector: &collector,
+        start,
+    };
+    let executed = run_with_heartbeat(
         state,
         &collector,
         start,
@@ -423,53 +593,18 @@ pub(super) fn handle_explore_clean(req: &RawRequest, state: &AppState) -> RawRes
             }
         },
         || {
-            let reporter = ExploreCleanReporter {
-                state,
-                collector: &collector,
-                start,
-            };
-            crate::trash::delete_ledger(
-                "explore",
-                &reporter,
+            explore_clean_execute(
+                &state.deps.home,
+                &matched,
                 &delete_items,
-                crate::trash::seam_delete(&runner, trash_mode),
+                trash_mode,
+                &reporter,
             )
         },
     );
 
-    let skipped_details = build_skipped_details(&clean_result.skipped, &state.deps.home);
-    // History goes through the one recording guard, the same owner the CLI
-    // and the web job path use (report_single_target): it owns the real-run
-    // and zero-byte policy and the timestamp format, and a write failure is
-    // logged there without ever failing the clean itself. This is a real
-    // clean (the dry-run branch returned above), so the guard's dry_run side
-    // is false by construction.
-    crate::batch::write_history_entry_if_needed(
-        "explore",
-        false,
-        clean_result.bytes_freed,
-        clean_result.skipped.len(),
-        clean_result.uses_trash,
-    );
-
-    let skipped_set: HashSet<PathBuf> = clean_result
-        .skipped
-        .iter()
-        .map(|s| s.path.clone())
-        .collect();
-    let removed_set: HashSet<PathBuf> = matched
-        .iter()
-        .filter(|item| !skipped_set.contains(&item.abs_path))
-        .map(|item| item.abs_path.clone())
-        .collect();
-    let cleaned_paths: Vec<String> = matched
-        .iter()
-        .filter(|item| removed_set.contains(&item.abs_path))
-        .map(|item| item.display_path.clone())
-        .collect();
-
     if let Ok(mut ex) = state.explore.lock() {
-        ex.remove_unmanaged_paths(&removed_set);
+        ex.remove_unmanaged_paths(&executed.removed_abs_paths);
         ex.clean_active = false;
     }
 
@@ -477,11 +612,12 @@ pub(super) fn handle_explore_clean(req: &RawRequest, state: &AppState) -> RawRes
         200,
         &serde_json::json!({
             "dry_run": false,
-            "freed_bytes": clean_result.bytes_freed,
-            "uses_trash": clean_result.uses_trash,
-            "skipped_count": clean_result.skipped.len(),
-            "skipped_details": skipped_details,
-            "cleaned_paths": cleaned_paths,
+            "freed_bytes": executed.freed_bytes,
+            "uses_trash": executed.uses_trash,
+            "removal": executed.removal,
+            "skipped_count": executed.skipped.len(),
+            "skipped_details": executed.skipped_details,
+            "cleaned_paths": executed.cleaned_display_paths,
         }),
     )
 }
@@ -555,6 +691,111 @@ mod tests {
     use crate::web::api::handle_api;
     use crate::web::api::test_support::*;
     use std::sync::Arc;
+
+    #[test]
+    fn explore_clean_execute_refuses_trash_moves_through_the_shared_path() {
+        // The GUI `explore_clean` command runs THIS function (the shared
+        // deletion branch), so its trash handling is pinned here with the
+        // existing test-only backend override: a refusing trash backend must
+        // surface as a skipped entry with the trash_refused category — the
+        // item stays on disk, uses_trash stays false and nothing is freed.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let dir = home.join(".cache/doomed");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("blob.bin"), vec![b'x'; 512]).unwrap();
+        let matched = vec![ExploreItemView {
+            display_path: "~/.cache/doomed".to_string(),
+            abs_path: dir.clone(),
+            size_bytes: 512,
+            managed_target: None,
+        }];
+        let delete_items = explore_clean_delete_items(&matched);
+        let reporter = crate::progress::DeepSuppressReporter;
+        let _guard = crate::trash::TrashBackendOverrideGuard::set();
+        let executed = explore_clean_execute(
+            &home,
+            &matched,
+            &delete_items,
+            crate::trash::TrashMode::Trash,
+            &reporter,
+        );
+        assert!(dir.exists(), "a refused trash move must keep the item");
+        assert_eq!(executed.freed_bytes, 0);
+        assert!(!executed.uses_trash);
+        assert_eq!(executed.skipped.len(), 1);
+        assert_eq!(executed.cleaned_display_paths, Vec::<String>::new());
+        assert!(executed.removed_abs_paths.is_empty());
+        assert_eq!(executed.skipped_details.len(), 1);
+        assert_eq!(executed.skipped_details[0].category, "trash_refused");
+        assert_eq!(executed.skipped_details[0].path, "~/.cache/doomed");
+    }
+
+    #[test]
+    fn match_explore_clean_items_refuses_managed_and_unscanned_paths() {
+        // The shared matcher's two refusals, pinned directly: a managed
+        // result is never deletable here (its dedicated target is), and a
+        // path outside the latest results is refused. Matching accepts both
+        // the display path and the absolute path as the identifier.
+        let managed = vec![ExploreItemView {
+            display_path: "~/.cache/uv".to_string(),
+            abs_path: PathBuf::from("/Users/u/.cache/uv"),
+            size_bytes: 10,
+            managed_target: Some("uv".to_string()),
+        }];
+        let unmanaged = vec![ExploreItemView {
+            display_path: "~/.cache/mystery".to_string(),
+            abs_path: PathBuf::from("/Users/u/.cache/mystery"),
+            size_bytes: 20,
+            managed_target: None,
+        }];
+        assert_eq!(
+            match_explore_clean_items(
+                &managed,
+                &unmanaged,
+                &[(
+                    "~/.cache/mystery".to_string(),
+                    unmanaged[0].abs_path.clone()
+                )]
+            )
+            .unwrap(),
+            unmanaged
+        );
+        assert_eq!(
+            match_explore_clean_items(
+                &managed,
+                &unmanaged,
+                &[(
+                    "~/.cache/uv".to_string(),
+                    PathBuf::from("/Users/u/.cache/uv")
+                )]
+            )
+            .unwrap_err(),
+            ExploreCleanMatchError::ManagedPathMustUseTarget
+        );
+        assert_eq!(
+            match_explore_clean_items(
+                &managed,
+                &unmanaged,
+                &[(
+                    "~/.cache/elsewhere".to_string(),
+                    PathBuf::from("/Users/u/.cache/elsewhere")
+                )]
+            )
+            .unwrap_err(),
+            ExploreCleanMatchError::NotInLatestResults
+        );
+        // The managed refusal also fires for the absolute-path identifier.
+        assert_eq!(
+            match_explore_clean_items(
+                &managed,
+                &unmanaged,
+                &[("~/.cache/uv".to_string(), managed[0].abs_path.clone())]
+            )
+            .unwrap_err(),
+            ExploreCleanMatchError::ManagedPathMustUseTarget
+        );
+    }
 
     #[test]
     fn explore_clean_records_the_owner_shaped_history_entry() {

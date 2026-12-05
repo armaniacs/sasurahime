@@ -67,8 +67,8 @@ pub struct BatchSummary {
 /// |---|---|---|---|
 /// | 1 | status line (`[OK]`/`[FAILED]`) | single: [`report_single_target`]'s token emission (SharedSpinner(false) mechanics in `run_clean_target`); batch: fused with the spinner mechanics — animated → `with_spinner_result_progress` / `show_spinner()` → `with_spinner_result` / quiet → none; the token RULES are one contract ([OK] / cancel-silent / [FAILED]) | `animated` is the caller's flag, never derived from `show_spinner()`; a `CleanCancelled` Err prints no status token on either path; the classification is owned by the `CancelClassified` impl beside `CleanCancelled` (cleaner.rs), not by the emission |
 /// | 2 | cancel line | single: [`report_single_target`] (silent `Ok(cancelled)`, no token, no history row); batch: `summary.cancelled` → the caller's neutral `cancelled by user` line (`report_batch_failures`) | `CancelClassified::is_user_cancelled` predicate (the ONE cancel predicate, cleaner.rs) |
-/// | 3 | note line (`post_clean_note`) | the one gate [`gated_post_clean_note`], called by [`report_single_target`] (single) and by this loop (batch) | single: `show_spinner()`; batch: `with_notes` && `show_spinner()` — `--deep-suppress` hides; default and `--suppress` show |
-/// | 4 | freed line | single: [`report_single_target`] (per-target `freed_message`); batch: the caller's closing `Total freed` line (`report_total_freed`) | per-target and total are separate concepts |
+/// | 3 | note line (`post_clean_note`) | the one gate [`gated_post_clean_note`], called by [`report_single_target`] (single) and by this loop (batch) | single: `show_spinner()` && !`dry_run`; batch: `with_notes` && `show_spinner()` && !`dry_run` — `--deep-suppress` hides; default and `--suppress` show; a dry run always hides |
+/// | 4 | freed line | single: [`report_single_target`] (per-target `freed_message`); batch: the caller's closing `Total freed` line (`report_total_freed`) | single: `show_spinner()` && !`dry_run` — a dry run's result bytes are the plan, never "Freed"; batch: the summary's `total_freed`, which a dry run never aggregates into |
 /// | 5 | skip lines | single: [`report_single_target`] (nameless `N file(s) skipped` + `path: reason`); batch: `summary.skipped` → `report_batch_failures` (named shape, cleaner name included) | when `skipped` is non-empty |
 /// | 6 | exit code | INTENTIONAL ASYMMETRY, not unified (deep-dig ruling 2): single = CLI error custom (`exit_code() != 0` → exit 1 via `run_and_exit`), batch = report-only (always exit 0) | pinned by the PBI 78 scope fence 2 |
 ///
@@ -147,8 +147,14 @@ pub fn run_batch(
         };
         match result {
             Ok(r) => {
-                summary.total_freed += r.bytes_freed;
-                for s in &r.skipped {
+                // A dry run's bytes are the deletion PLAN,
+                // not freed bytes: they must never reach
+                // the "Total freed" aggregation, or `auto --dry-run` /
+                // `clean all --dry-run` would report the plan as done.
+                if !dry_run {
+                    summary.total_freed += r.bytes_freed;
+                }
+                for s in r.skipped.iter().filter(|s| !s.reason.is_planned()) {
                     summary
                         .skipped
                         .push((c.name().to_string(), skipped_detail(s)));
@@ -159,6 +165,7 @@ pub fn run_batch(
                 // single-target path's show_spinner()==false branch. The
                 // gate is the one family helper (stage 3).
                 if let Some(note) = gated_post_clean_note(
+                    dry_run,
                     r.bytes_freed,
                     r.uses_trash,
                     trash_mode,
@@ -321,7 +328,11 @@ pub fn post_clean_note(bytes_freed: u64, uses_trash: bool, trash_mode: bool) -> 
 /// The per-entry skip detail rendering, `{path}: {reason}` — the one shape
 /// both engines speak (stage 3): the batch loop stores it named beside the
 /// cleaner, the single engine renders it nameless. Extracted so the two
-/// conversion sites cannot drift.
+/// conversion sites cannot drift. Both sites leave [`SkipCause::Planned`]
+/// entries out: the report's skip block words them as errors, and a dry run's
+/// own `[dry-run]` / `would skip` lines already name them.
+///
+/// [`SkipCause::Planned`]: crate::cleaner::SkipCause::Planned
 fn skipped_detail(s: &crate::cleaner::SkippedEntry) -> String {
     format!("{}: {}", s.path.display(), s.reason)
 }
@@ -330,15 +341,19 @@ fn skipped_detail(s: &crate::cleaner::SkippedEntry) -> String {
 /// status line's reporter gate on both engines — `show_spinner` — AND the
 /// batch caller's `with_notes` (the single engine always wants notes, so
 /// [`report_single_target`] passes `true`). `--deep-suppress` (a quiet
-/// reporter) hides; default and `--suppress` show.
+/// reporter) hides; default and `--suppress` show. A dry run hides too:
+/// nothing was deleted, so "Permanently deleted" / "Restore from Finder"
+/// would be a lie — the dry-run bytes are a plan, and the cleaners' own
+/// `[dry-run]` lines are the only output the plan earns.
 fn gated_post_clean_note(
+    dry_run: bool,
     bytes_freed: u64,
     uses_trash: bool,
     trash_mode: bool,
     show_spinner: bool,
     with_notes: bool,
 ) -> Option<String> {
-    if show_spinner && with_notes {
+    if !dry_run && show_spinner && with_notes {
         post_clean_note(bytes_freed, uses_trash, trash_mode)
     } else {
         None
@@ -384,7 +399,10 @@ pub struct SingleTargetReport {
     /// quiet reporter (deep-suppress) suppresses all three — the same
     /// quietness the batch's non-animated branch grants.
     pub show_spinner: bool,
-    /// Passed through to the one history guard (dry runs record nothing).
+    /// Passed through to the one history guard (dry runs record nothing)
+    /// and to the freed-line / note-line gates: a dry run prints neither,
+    /// because the result's bytes are the deletion plan, not a deletion.
+    /// The `[OK]` status token is not dry-run-gated.
     pub dry_run: bool,
     /// The run's resolved TrashMode as `trash_mode == TrashMode::Trash`:
     /// picks the note wording (restore guidance vs permanent audit) and the
@@ -411,6 +429,7 @@ impl BatchSummary {
                 skipped: r
                     .skipped
                     .iter()
+                    .filter(|s| !s.reason.is_planned())
                     .map(|s| (label.to_string(), skipped_detail(s)))
                     .collect(),
                 results: vec![r],
@@ -501,13 +520,20 @@ pub fn report_single_target(
     };
     if gates.show_spinner {
         writeln!(stderr, "{msg} [OK]")?;
-        writeln!(
-            stdout,
-            "{}",
-            freed_message(r.bytes_freed, r.uses_trash, gates.trash_mode)
-        )?;
+        // The freed line is a real-run family: in a dry run the result's
+        // bytes are the deletion PLAN, and printing
+        // them as "Freed:" would claim a deletion that never happened.
+        // The cleaners' own [dry-run] lines own the plan display.
+        if !gates.dry_run {
+            writeln!(
+                stdout,
+                "{}",
+                freed_message(r.bytes_freed, r.uses_trash, gates.trash_mode)
+            )?;
+        }
     }
     if let Some(note) = gated_post_clean_note(
+        gates.dry_run,
         r.bytes_freed,
         r.uses_trash,
         gates.trash_mode,
@@ -568,6 +594,22 @@ mod tests {
     use crate::unattended::SkipReason;
     use anyhow::Result;
     use tempfile::TempDir;
+
+    /// Points HOME at a temp dir so a real (non-dry) run's history row never
+    /// reaches the developer's history file. Tuple fields drop in order: HOME
+    /// is restored while TEST_LOCK is still held.
+    fn isolated_home() -> (
+        crate::test_helpers::EnvGuard,
+        std::sync::MutexGuard<'static, ()>,
+        TempDir,
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let lock = crate::context::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let guard = crate::test_helpers::EnvGuard::set("HOME", &tmp.path().to_string_lossy());
+        (guard, lock, tmp)
+    }
 
     /// Stub cleaner that always succeeds and frees a fixed byte count.
     struct OkCleaner(&'static str);
@@ -652,6 +694,7 @@ mod tests {
                 name: self.0,
                 bytes_freed: 0,
                 uses_trash: false,
+                removal: crate::cleaner::Removal::Unknown,
                 skipped: vec![crate::cleaner::SkippedEntry {
                     path: std::path::PathBuf::from("/tmp/locked-cache"),
                     reason: crate::cleaner::SkipCause::Delete(
@@ -706,6 +749,7 @@ mod tests {
 
     #[test]
     fn run_batch_sums_only_successful_cleans_and_collects_failures() {
+        let _home = isolated_home();
         let boxed: Vec<Box<dyn crate::cleaner::Cleaner>> = vec![
             Box::new(OkCleaner("ok-a")),
             Box::new(FailingCleaner("bad")),
@@ -718,7 +762,7 @@ mod tests {
             &CleanOptions::default(),
             &crate::progress::SuppressReporter,
             BatchOptions {
-                dry_run: true, // never deletes and never writes history
+                dry_run: false,
                 animated: false,
                 with_notes: false,
             },
@@ -738,6 +782,7 @@ mod tests {
 
     #[test]
     fn run_batch_collects_cancelled_separately_from_failures() {
+        let _home = isolated_home();
         // A mixed batch must keep cancel apart from failure: cancelled
         // target names go to `cancelled`, other errors go to `failures`,
         // and the two never mix (cancel is a run-level decision, not an
@@ -755,7 +800,7 @@ mod tests {
             &CleanOptions::default(),
             &crate::progress::SuppressReporter,
             BatchOptions {
-                dry_run: true, // never deletes and never writes history
+                dry_run: false,
                 animated: false,
                 with_notes: false,
             },
@@ -806,6 +851,7 @@ mod tests {
 
     #[test]
     fn run_batch_cancel_via_the_status_line_path_continues_remaining_targets() {
+        let _home = isolated_home();
         // The contradictory-2-lines path: the non-animated branch × a
         // spinner reporter funnels through with_spinner_result, whose
         // status line is the only status-token printer on this path. A
@@ -825,7 +871,7 @@ mod tests {
             &CleanOptions::default(),
             &crate::progress::SuppressReporter, // show_spinner() == true
             BatchOptions {
-                dry_run: true,   // never deletes and never writes history
+                dry_run: false,
                 animated: false, // the with_spinner_result branch
                 with_notes: false,
             },
@@ -848,6 +894,7 @@ mod tests {
 
     #[test]
     fn run_batch_cancel_via_the_animated_path_continues_remaining_targets() {
+        let _home = isolated_home();
         // The animated-path symmetric pin: animated=true takes the animated
         // branch (with_spinner_result_progress) no matter the reporter kind,
         // and the cancel contract must match the non-animated branch exactly
@@ -869,7 +916,7 @@ mod tests {
             &CleanOptions::default(),
             &crate::progress::SuppressReporter, // spinner reporter (show_spinner() == true)
             BatchOptions {
-                dry_run: true,  // never deletes and never writes history
+                dry_run: false,
                 animated: true, // the with_spinner_result_progress branch
                 with_notes: false,
             },
@@ -892,6 +939,7 @@ mod tests {
 
     #[test]
     fn run_batch_animated_path_accumulates_like_the_plain_path() {
+        let _home = isolated_home();
         let boxed: Vec<Box<dyn crate::cleaner::Cleaner>> = vec![
             Box::new(OkCleaner("anim")),
             Box::new(FailingCleaner("bad-anim")),
@@ -903,7 +951,7 @@ mod tests {
             &CleanOptions::default(),
             &crate::progress::SuppressReporter,
             BatchOptions {
-                dry_run: true,
+                dry_run: false,
                 animated: true, // with_spinner_result_progress
                 with_notes: false,
             },
@@ -1097,6 +1145,7 @@ mod tests {
 
     #[test]
     fn run_selected_batch_runs_only_the_selections_run_list() {
+        let _home = isolated_home();
         // The skeleton maps select's registry indices onto run_batch's
         // slice in registry order — a mis-mapped index would clean the
         // wrong target or run a skipped one.
@@ -1118,7 +1167,7 @@ mod tests {
             &CleanOptions::default(),
             &crate::progress::SuppressReporter,
             BatchOptions {
-                dry_run: true, // never deletes and never writes history
+                dry_run: false,
                 animated: false,
                 with_notes: false,
             },
@@ -1218,8 +1267,17 @@ mod tests {
     fn spinner_gates() -> SingleTargetReport {
         SingleTargetReport {
             show_spinner: true,
-            dry_run: true,
+            // A real run: the freed line and note render. The dry-run row
+            // has its own helper (the plan bytes must print neither).
+            dry_run: false,
             trash_mode: true,
+        }
+    }
+
+    fn dry_run_gates() -> SingleTargetReport {
+        SingleTargetReport {
+            dry_run: true,
+            ..spinner_gates()
         }
     }
 
@@ -1249,6 +1307,7 @@ mod tests {
 
     #[test]
     fn report_single_target_renders_the_ok_families_under_the_spinner_gate() {
+        let _home = isolated_home();
         // Truth table, row: success × show_spinner. The [OK] token (stderr)
         // precedes the freed line and the restore note (stdout); the carry's
         // result survives intact so run_and_exit can still consult
@@ -1281,6 +1340,7 @@ mod tests {
 
     #[test]
     fn report_single_target_suppresses_token_freed_and_note_for_a_quiet_reporter() {
+        let _home = isolated_home();
         // Truth table, row: success × quiet reporter (deep-suppress). No
         // token, no freed line, no note — and the skip lines still render
         // (the single engine's skip family is not reporter-gated).
@@ -1304,6 +1364,87 @@ mod tests {
             !err.contains("[OK]"),
             "no status token for a quiet reporter"
         );
+    }
+
+    #[test]
+    fn report_single_target_suppresses_the_freed_line_and_note_in_dry_run() {
+        // A dry run's result carries the deletion PLAN's
+        // bytes, so the report engine must not print them as "Freed:" nor
+        // attach a deletion note ("Permanently deleted" / "Restore from
+        // Finder") — the cleaners' own [dry-run] lines own the plan display.
+        // The [OK] status token is not a deletion claim and still prints.
+        let (out, err, result) = report(
+            "plan-target",
+            BatchSummary::from_single_outcome(
+                "plan-target",
+                Ok(CleanResult::freed("unused-name", 512, true)),
+            ),
+            dry_run_gates(),
+        );
+        let r = result.expect("the success must survive");
+        assert_eq!(r.bytes_freed, 512, "the plan bytes survive to the caller");
+        assert_eq!(err, "Cleaning plan-target... [OK]\n", "the token prints");
+        assert_eq!(out, "", "no freed line, no note in a dry run, got: {out}");
+    }
+
+    #[test]
+    fn gated_post_clean_note_stays_a_real_run_family() {
+        // The dry_run arm of the family-3 gate, pinned at the helper: a dry
+        // run hides even with both reporter gates open; a real run keeps the
+        // original truth table.
+        assert_eq!(
+            gated_post_clean_note(true, 512, true, true, true, true),
+            None,
+            "a dry run never prints a deletion note"
+        );
+        assert!(
+            gated_post_clean_note(false, 512, true, true, true, true).is_some(),
+            "a real run with both gates open shows the note"
+        );
+        assert_eq!(
+            gated_post_clean_note(false, 512, true, true, false, true),
+            None,
+            "the quiet reporter still hides"
+        );
+    }
+
+    #[test]
+    fn run_batch_never_aggregates_dry_run_plan_bytes_into_total_freed() {
+        let _home = isolated_home();
+        // A dry run's CleanResult carries the plan's
+        // bytes, and `auto --dry-run` / `clean all --dry-run` close with a
+        // "Total freed" line — the plan must not be aggregated into it as if
+        // it had been freed.
+        let boxed: Vec<Box<dyn crate::cleaner::Cleaner>> = vec![Box::new(OkCleaner("plan-a"))];
+        let cleaners: Vec<&dyn crate::cleaner::Cleaner> =
+            boxed.iter().map(|b| b.as_ref()).collect();
+
+        let dry = run_batch(
+            &cleaners,
+            &CleanOptions::default(),
+            &crate::progress::SuppressReporter,
+            BatchOptions {
+                dry_run: true,
+                animated: false,
+                with_notes: false,
+            },
+        );
+        assert_eq!(
+            dry.total_freed, 0,
+            "the plan bytes must not land in Total freed"
+        );
+
+        let real = run_batch(
+            &cleaners,
+            &CleanOptions::default(),
+            &crate::progress::SuppressReporter,
+            BatchOptions {
+                dry_run: false,
+                animated: false,
+                with_notes: false,
+            },
+        );
+        assert_eq!(real.total_freed, 100, "a real run aggregates as before");
     }
 
     #[test]
@@ -1451,6 +1592,19 @@ mod tests {
         assert_eq!(entries[0].cleaner, "single-hist");
         assert_eq!(entries[0].freed_bytes, 100);
         assert!(entries[0].moved_to_trash, "the stub reports uses_trash");
+    }
+
+    #[test]
+    fn planned_skips_never_reach_the_error_worded_skip_block() {
+        let mut r = CleanResult::freed("unused-name", 0, false);
+        r.skipped = vec![crate::cleaner::SkippedEntry {
+            path: std::path::PathBuf::from("/tmp/busy"),
+            reason: crate::cleaner::SkipCause::Planned("busy".to_string()),
+        }];
+        let carry = BatchSummary::from_single_outcome("plan-skip", Ok(r));
+        assert!(carry.skipped.is_empty());
+        assert_eq!(carry.results[0].skipped.len(), 1);
+        assert_eq!(carry.results[0].exit_code(), 0);
     }
 
     #[test]

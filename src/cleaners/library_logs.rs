@@ -302,7 +302,11 @@ impl Cleaner for LibraryLogsCleaner {
             }
             if dry_run {
                 let bytes_freed = selected.iter().map(|e| e.size).sum();
-                return Ok(CleanResult::freed(self.name(), bytes_freed, false));
+                return Ok(CleanResult::freed(
+                    self.name(),
+                    bytes_freed,
+                    opts.trash_mode == crate::trash::TrashMode::Trash,
+                ));
             }
             return self.delete_entries(&selected, reporter, opts.trash_mode, true);
         }
@@ -313,7 +317,13 @@ impl Cleaner for LibraryLogsCleaner {
 
         if dry_run {
             self.print_dry_run(&entries);
-            return Ok(CleanResult::empty(self.name()));
+            let items: Vec<(std::path::PathBuf, u64)> =
+                entries.iter().map(|e| (e.path.clone(), e.size)).collect();
+            return Ok(crate::trash::planned_result(
+                self.name(),
+                &items,
+                opts.trash_mode == crate::trash::TrashMode::Trash,
+            ));
         }
 
         let mode = opts.trash_mode;

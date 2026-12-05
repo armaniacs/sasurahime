@@ -174,13 +174,6 @@ impl Cleaner for LogCleaner {
             }
         }
 
-        if dry_run {
-            for (target_name, path) in &all_old {
-                println!("[dry-run] [{target_name}] would remove: {}", path.display());
-            }
-            return Ok(CleanResult::empty(self.name()));
-        }
-
         // The caller owns the per-item size computation (the metadata
         // blocks*512 accounting this cleaner reports); the ledger owns the
         // per-item contracts. The per-target prefix in the removed line is
@@ -193,6 +186,17 @@ impl Cleaner for LogCleaner {
                 (path.clone(), size)
             })
             .collect();
+
+        if dry_run {
+            for (target_name, path) in &all_old {
+                println!("[dry-run] [{target_name}] would remove: {}", path.display());
+            }
+            return Ok(crate::trash::planned_result(
+                self.name(),
+                &items,
+                opts.trash_mode == crate::trash::TrashMode::Trash,
+            ));
+        }
 
         // The cleaner has no runner field: the seam only needs one for the
         // permanent-mode uchg clear, which the system runner performs.
@@ -357,6 +361,43 @@ mod tests {
     }
 
     // ── primary_target ──────────────────────────────────────────────────────
+    #[test]
+    fn dry_run_reports_planned_bytes_without_deleting() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = TempDir::new().unwrap();
+        let log_dir = tmp.path().join(".local/share/opencode/logs");
+        fs::create_dir_all(&log_dir).unwrap();
+        let aged = log_dir.join("aged.log");
+        write_aged(&aged, 30 * 86_400);
+        let fresh = log_dir.join("fresh.log");
+        fs::write(&fresh, b"x").unwrap();
+        let expected = fs::metadata(&aged).map(|m| m.blocks() * 512).unwrap_or(0);
+
+        let cleaner = LogCleaner::new(tmp.path(), 7);
+        let r = cleaner
+            .clean(
+                true,
+                &crate::progress::DeepSuppressReporter,
+                &crate::cleaner::CleanOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(r.bytes_freed, expected);
+        assert!(r.bytes_freed > 0);
+        assert!(r.uses_trash, "default opts resolve to Trash mode");
+        assert!(aged.exists(), "dry-run deletes nothing");
+        assert!(fresh.exists());
+
+        let perm_opts = crate::cleaner::CleanOptions {
+            trash_mode: crate::trash::TrashMode::Permanent,
+            ..Default::default()
+        };
+        let r_perm = cleaner
+            .clean(true, &crate::progress::DeepSuppressReporter, &perm_opts)
+            .unwrap();
+        assert_eq!(r_perm.bytes_freed, expected);
+        assert!(!r_perm.uses_trash);
+        assert!(aged.exists(), "dry-run deletes nothing");
+    }
     #[test]
     fn detect_primary_target_is_none_when_verbose() {
         let _guard = crate::test_helpers::VerboseGuard::new();

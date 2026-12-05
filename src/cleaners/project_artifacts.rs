@@ -186,7 +186,11 @@ impl ProjectArtifactsCleaner {
             for (path, _) in &items {
                 println!("[dry-run] would remove: {}", path.display());
             }
-            return Ok(CleanResult::empty(self.name()));
+            return Ok(crate::trash::planned_result(
+                self.name(),
+                &items,
+                mode == crate::trash::TrashMode::Trash,
+            ));
         }
         // The cleaner has no runner field: the seam only needs one for the
         // permanent-mode uchg clear, which the system runner performs.
@@ -368,7 +372,10 @@ mod tests {
         let result = cleaner
             .clean(true, &reporter, &crate::cleaner::CleanOptions::default())
             .unwrap();
-        assert_eq!(result.bytes_freed, 0);
+        assert_eq!(
+            result.bytes_freed,
+            crate::format::dir_size(&project.join("node_modules"))
+        );
         assert!(project.join("node_modules").exists());
     }
 
@@ -538,6 +545,57 @@ mod tests {
         assert!(
             project.join("node_modules").exists(),
             "the global older_than_days=30 must keep a 10-day-old project"
+        );
+    }
+
+    #[test]
+    fn sweep_30_keeps_10day_project_but_removes_40day_project() {
+        // Pin: under a global older_than_days=30 sweep, a project whose
+        // newest source is 10 days old is kept while a 40-day-old project
+        // in the same root is removed.
+        fn touch_days_ago(path: &Path, days: u64) {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                - days * 86_400;
+            let (y, mo, d, h, mi) = epoch_to_touch(secs);
+            let stamp = format!("{y:04}{mo:02}{d:02}{h:02}{mi:02}");
+            let status = std::process::Command::new("touch")
+                .args(["-t", &stamp])
+                .arg(path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        for (name, age_days) in [("fresh-proj", 10u64), ("stale-proj", 40u64)] {
+            let proj = tmp.path().join(name);
+            std::fs::create_dir_all(proj.join("node_modules")).unwrap();
+            std::fs::write(proj.join("node_modules/stale.js"), b"code").unwrap();
+            std::fs::write(proj.join("package.json"), b"{}").unwrap();
+            std::fs::write(proj.join("src.rs"), b"code").unwrap();
+            make_old(&proj.join("package.json"));
+            make_old(&proj.join("node_modules"));
+            touch_days_ago(&proj.join("src.rs"), age_days);
+        }
+
+        let cleaner = ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()]);
+        let reporter = crate::progress::DeepSuppressReporter;
+        let opts = crate::cleaner::CleanOptions {
+            older_than_days: Some(30),
+            trash_mode: crate::trash::TrashMode::Permanent,
+            ..Default::default()
+        };
+        cleaner.clean(false, &reporter, &opts).unwrap();
+        assert!(
+            tmp.path().join("fresh-proj/node_modules").exists(),
+            "a 10-day-old project must survive a sweep-30"
+        );
+        assert!(
+            !tmp.path().join("stale-proj/node_modules").exists(),
+            "a 40-day-old project must be removed by a sweep-30"
         );
     }
 

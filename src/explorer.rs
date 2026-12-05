@@ -120,7 +120,9 @@ pub fn default_roots(home: &Path) -> Vec<PathBuf> {
 }
 
 /// Maps a Web explore preset name to its root directories under `home`.
-pub(crate) fn preset_roots(home: &Path, preset: &str) -> Option<Vec<PathBuf>> {
+/// Also the GUI's preset gate (`explore_scan`): unknown names stay `None`,
+/// so a GUI preset id can never widen the scan scope.
+pub fn preset_roots(home: &Path, preset: &str) -> Option<Vec<PathBuf>> {
     match preset {
         "default" => Some(default_roots(home)),
         "home" => Some(vec![home.to_path_buf()]),
@@ -211,7 +213,9 @@ fn apply_top(mut entries: Vec<ExploreEntry>, top: Option<usize>) -> Vec<ExploreE
 
 /// Core: collect, classify, split with per-entry progress callback.
 /// Returns `(managed_entries, unmanaged_entries)`, each sorted by size desc with `top` applied.
-pub(crate) fn explore_results_with_progress<F>(
+/// Also the GUI's scan engine (`explore_scan` runs this inside
+/// `spawn_blocking`), so GUI and web scan the exact same engine.
+pub fn explore_results_with_progress<F>(
     home: &Path,
     opts: &ExploreOptions,
     on_entry: F,

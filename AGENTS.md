@@ -34,6 +34,7 @@ Implementation must always be subagent-driven (サブエージェント駆動). 
 | Topic | File |
 |---|---|
 | Cleaner trait, cleaners map, entry points | `src/AGENTS.md` |
+| Tauri GUI (thin IPC layer, zero-build frontend) | `gui/src-tauri/` (backend), `gui/dist/` (frontend) |
 | Testing strategy (Outside-In TDD, `CommandRunner` mock) | `tests/AGENTS.md` |
 | Backlog, PBI process, branch/commit rules | `pbi/AGENTS.md`, `pbi/README.md` |
 | User-facing docs | `README.md`, `docs/SUPPORTED.md`, `docs/HOWTO-ADD-target.md` |

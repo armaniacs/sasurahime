@@ -191,7 +191,13 @@ pub fn clean_cli_or_fallback(
             dir.display(),
             crate::format::format_bytes(size)
         );
-        return Ok(CleanResult::empty(name));
+        // Only this file-origin path can size its plan; the tool branch stays at
+        // the not-computed 0.
+        return Ok(crate::trash::planned_result(
+            name,
+            &[(dir.to_path_buf(), size)],
+            mode == crate::trash::TrashMode::Trash,
+        ));
     }
     // There is no caller-side unsafe-path guard here anymore: the seam's
     // scope tripwire refuses the same paths at deletion time, and the ledger
@@ -318,10 +324,6 @@ mod tests {
 
     #[test]
     fn clean_threads_the_reporter_into_the_ledger() {
-        // The fallback delete rides the delete ledger: progress_init carries
-        // the label and items.len() (PBI 68) and the deletion ticks. Before
-        // the ledger migration the reporter had no path into the fallback
-        // branch, so the progress tick was structurally absent.
         let tmp = tempfile::TempDir::new().unwrap();
         let dir = tmp.path().join("cache");
         std::fs::create_dir_all(&dir).unwrap();

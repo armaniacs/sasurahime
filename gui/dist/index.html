@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="ja">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover"
+    />
+    <title>さすらひめ</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <header class="app-header">
+      <div class="app-title-wrap">
+        <h1 class="app-title">さすらひめ</h1>
+        <span id="app-version" class="version-badge"></span>
+      </div>
+      <nav class="tabs" aria-label="ビュー切替">
+        <button id="tab-scan" class="tab is-active" type="button">スキャン・掃除</button>
+        <button id="tab-config" class="tab" type="button">設定</button>
+        <button id="tab-history" class="tab" type="button">履歴</button>
+        <button id="tab-explore" class="tab" type="button">探索</button>
+      </nav>
+    </header>
+
+    <main class="app-main">
+      <!-- スキャン・掃除 -->
+      <section id="view-scan" class="view">
+        <div class="scan-toolbar">
+          <button id="scan-button" class="btn btn-primary" type="button">再スキャン</button>
+          <div class="total-readout">
+            <span class="total-label">回収見込み合計</span>
+            <span id="scan-total" class="total-value">-</span>
+          </div>
+        </div>
+        <p id="scan-progress" class="progress-line" role="status" hidden></p>
+        <p id="scan-error" class="error-line" role="alert" hidden></p>
+        <p id="scan-empty" class="muted-line" hidden>スキャン結果がありません。</p>
+
+        <div class="table-wrap">
+          <table class="scan-table" aria-label="スキャン結果">
+            <thead>
+              <tr>
+                <th scope="col">名前</th>
+                <th scope="col" class="num">サイズ</th>
+                <th scope="col">状態</th>
+                <th scope="col">リスク</th>
+                <th scope="col">操作</th>
+              </tr>
+            </thead>
+            <tbody id="scan-tbody"></tbody>
+          </table>
+        </div>
+
+        <!-- 対象詳細: プレビュー → 結果確認 → 実行の 2 段構え -->
+        <section id="target-detail" class="target-detail" hidden>
+          <div class="detail-head">
+            <h2 id="detail-name" class="detail-name"></h2>
+            <p id="detail-desc" class="detail-desc"></p>
+            <button id="detail-close" class="btn btn-ghost" type="button">閉じる</button>
+          </div>
+          <div class="detail-actions">
+            <button id="preview-button" class="btn" type="button">プレビュー (試算)</button>
+            <button id="clean-button" class="btn btn-danger" type="button" disabled>実行する</button>
+          </div>
+          <p id="run-gate-hint" class="warn-line" hidden></p>
+          <p id="detail-hint" class="muted-line">
+            削除は「プレビュー」で試算を確認した後のみ実行できます。実行はごみ箱への移動が既定です。
+          </p>
+          <p id="detail-progress" class="progress-line" role="status" hidden></p>
+          <p id="detail-error" class="error-line" role="alert" hidden></p>
+          <section id="preview-result" class="result-box" hidden>
+            <h3 class="result-title">試算結果 (プレビュー・削除は未実行)</h3>
+            <p id="preview-summary" class="result-summary"></p>
+            <!-- 選択可能項目チェックリスト (web の項目ドロワー相当):
+                 全選択/全解除 + 選択数表示。初期状態は未選択。 -->
+            <div id="preview-items" hidden>
+              <div class="list-head">
+                <h4 class="result-title">削除する項目を選ぶ</h4>
+                <div class="item-actions">
+                  <button id="preview-items-select-all" class="btn btn-small" type="button">この対象の項目をすべて選択</button>
+                  <button id="preview-items-clear" class="btn btn-small" type="button">この対象の選択を解除</button>
+                  <span id="preview-items-count" class="muted-line"></span>
+                </div>
+              </div>
+              <ul id="preview-item-list" class="item-list"></ul>
+              <p class="muted-line">安全のため初期状態は未選択です。削除したい項目にチェックを入れてください。</p>
+            </div>
+            <!-- 実行前の必須確認 (web の confirm-box 相当):
+                 すべてにチェックで実行ボタンが有効になる。 -->
+            <div id="preview-confirms" hidden>
+              <h4 class="result-title">実行前の必須確認</h4>
+              <p class="muted-line">以下の注意事項を確認し、すべてにチェックを入れると削除を実行できます。</p>
+              <ul id="preview-confirm-list" class="confirm-list"></ul>
+              <p id="confirm-required-hint" class="warn-line">
+                上記の必須確認項目すべてにチェックを入れると実行ボタンが有効になります。
+              </p>
+            </div>
+            <ul id="preview-skips" class="skip-list"></ul>
+          </section>
+          <section id="clean-result" class="result-box" hidden>
+            <h3 class="result-title">実行結果</h3>
+            <p id="clean-summary" class="result-summary"></p>
+            <ul id="clean-skips" class="skip-list"></ul>
+          </section>
+        </section>
+      </section>
+
+      <!-- 設定: 明示保存のフォーム + config.toml への動線 (探索は次の PBI) -->
+      <section id="view-config" class="view" hidden>
+        <p id="config-status" class="progress-line" role="status" hidden></p>
+        <p id="config-error" class="error-line" role="alert" hidden></p>
+
+        <form id="config-form" class="config-form" hidden>
+          <div class="field">
+            <label class="check-label">
+              <input type="checkbox" id="config-trash-mode" />
+              ごみ箱へ移動する (trash モード)
+            </label>
+            <p class="muted-line">オフにすると、掃除はごみ箱を経由せず完全削除になります。</p>
+          </div>
+          <div class="field">
+            <label class="check-label">
+              <input type="checkbox" id="config-suppress" />
+              進捗の逐次表示を抑止する (suppress)
+            </label>
+            <p class="muted-line">
+              端末から実行するとき、ファイルごとの進捗行を表示しなくなります (スピナーは表示されます)。
+            </p>
+          </div>
+          <div class="field">
+            <label class="check-label">
+              <input type="checkbox" id="config-deep-suppress" />
+              進捗を完全に抑止する (deep_suppress)
+            </label>
+            <p class="muted-line">suppress より優先される、表示を一切行わない静かなモードです。</p>
+          </div>
+          <div class="field">
+            <label for="config-keep-days">ログ保持日数 (1〜3650)</label>
+            <input type="number" id="config-keep-days" min="1" max="3650" />
+            <p class="muted-line">古いログを何日分まで残すか。空欄にすると変更しません。</p>
+          </div>
+          <div class="field">
+            <label for="config-exclude" id="config-exclude-label">除外リスト (1 行に 1 件)</label>
+            <textarea id="config-exclude" rows="5" spellcheck="false"></textarea>
+            <p class="muted-line">ここに入れたパスは掃除対象から除外されます。空行は保存時に無視されます。</p>
+          </div>
+          <div class="detail-actions">
+            <button id="config-save" class="btn btn-primary" type="submit">保存する</button>
+            <button id="config-reload" class="btn" type="button">再読み込み</button>
+          </div>
+          <p id="config-saved" class="muted-line" hidden>保存しました。次の掃除から新しい設定で実行されます。</p>
+        </form>
+
+        <div class="config-file-row">
+          <p class="muted-line">
+            custom target や policy などの詳細設定は config.toml で管理します。
+          </p>
+          <button id="config-open-file" class="btn" type="button">config.toml を開く</button>
+        </div>
+      </section>
+
+      <!-- 履歴: 実データの一覧 + サマリ -->
+      <section id="view-history" class="view" hidden>
+        <div class="history-toolbar">
+          <div class="total-readout">
+            <span class="total-label">累計解放</span>
+            <span id="history-total" class="total-value">-</span>
+            <span class="total-label">実行回数</span>
+            <span id="history-runs" class="total-value">-</span>
+          </div>
+          <button id="history-reload" class="btn" type="button">再読み込み</button>
+        </div>
+        <p id="history-status" class="progress-line" role="status" hidden></p>
+        <p id="history-error" class="error-line" role="alert" hidden></p>
+        <p id="history-empty" class="muted-line" hidden>
+          履歴はまだありません。掃除を実行するとここに記録されます。
+        </p>
+        <div class="table-wrap">
+          <table class="scan-table" aria-label="掃除履歴">
+            <thead>
+              <tr>
+                <th scope="col">日時</th>
+                <th scope="col">対象</th>
+                <th scope="col" class="num">解放</th>
+                <th scope="col">方法</th>
+              </tr>
+            </thead>
+            <tbody id="history-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+      <!-- 探索: preset 走査 → 選択 → 試算 → 確認 (2 段構え) → 個別削除 -->
+      <section id="view-explore" class="view" hidden>
+        <div class="scan-toolbar">
+          <div class="explore-preset-row">
+            <label for="explore-preset">探索ルート</label>
+            <select id="explore-preset">
+              <!-- 下の 4 選択肢は web クライアント側の preset リスト
+                   (src/web/assets/exploreView.js の presets 配列) のミラー。
+                   強制の SSOT はライブラリの preset_roots — preset 追加時は
+                   ここと web 側リストの両方を更新すること -->
+              <option value="default">標準ルート (Application Support / Caches / .cache / .local/share)</option>
+              <option value="home">ホーム (~)</option>
+              <option value="library">ライブラリ (~/Library)</option>
+              <option value="caches">キャッシュ (~/Library/Caches, ~/.cache)</option>
+            </select>
+            <button id="explore-start" class="btn btn-primary" type="button">探索を開始する</button>
+          </div>
+        </div>
+        <p id="explore-progress" class="progress-line" role="status" hidden></p>
+        <p id="explore-error" class="error-line" role="alert" hidden></p>
+        <p id="explore-hint" class="muted-line">
+          探索ルートを選択して「探索を開始する」を押すと、管理対象外の大きなディレクトリを調査できます。
+        </p>
+        <p id="explore-meta" class="muted-line" hidden></p>
+
+        <section id="explore-clean-outcome" class="result-box" hidden>
+          <h3 class="result-title">探索ディレクトリの削除結果</h3>
+          <p id="explore-clean-summary" class="result-summary"></p>
+          <ul id="explore-clean-paths" class="skip-list"></ul>
+          <ul id="explore-clean-skips" class="skip-list"></ul>
+        </section>
+
+        <section class="explore-section">
+          <h2 class="explore-section-title">管理対象外ディレクトリ</h2>
+          <div class="table-wrap">
+            <table class="scan-table" aria-label="管理対象外ディレクトリ">
+              <thead>
+                <tr>
+                  <th scope="col">選択</th>
+                  <th scope="col">パス</th>
+                  <th scope="col" class="num">サイズ</th>
+                  <th scope="col">操作</th>
+                </tr>
+              </thead>
+              <tbody id="explore-unmanaged-tbody"></tbody>
+            </table>
+          </div>
+          <p id="explore-unmanaged-empty" class="muted-line" hidden>管理対象外ディレクトリは見つかりませんでした。</p>
+
+          <div class="detail-actions">
+            <span id="explore-selected-summary" class="muted-line"></span>
+            <button id="explore-dry-run" class="btn" type="button" disabled>試算して削除</button>
+            <button id="explore-clear-selection" class="btn" type="button" disabled>選択を解除</button>
+          </div>
+
+          <!-- 2 段構えの第 2 段: 試算を確認してからでないと実行できない -->
+          <section id="explore-preview" class="result-box" hidden>
+            <h3 class="result-title">削除プレビュー (試算)</h3>
+            <p id="explore-preview-total" class="result-summary"></p>
+            <ul id="explore-preview-items" class="skip-list"></ul>
+            <div class="detail-actions">
+              <button id="explore-confirm-clean" class="btn btn-danger" type="button">確認して削除を実行する</button>
+              <button id="explore-cancel-clean" class="btn btn-ghost" type="button">取り消す</button>
+            </div>
+            <p class="muted-line">削除は取り消せません。実行方法 (ごみ箱 / 完全削除) は設定に従います。</p>
+          </section>
+        </section>
+
+        <section class="explore-section">
+          <h2 class="explore-section-title">管理対象ディレクトリ</h2>
+          <div class="table-wrap">
+            <table class="scan-table" aria-label="管理対象ディレクトリ">
+              <thead>
+                <tr>
+                  <th scope="col">パス</th>
+                  <th scope="col" class="num">サイズ</th>
+                  <th scope="col">操作</th>
+                </tr>
+              </thead>
+              <tbody id="explore-managed-tbody"></tbody>
+            </table>
+          </div>
+          <p id="explore-managed-empty" class="muted-line" hidden>管理対象ディレクトリは見つかりませんでした。</p>
+        </section>
+      </section>
+    </main>
+
+    <script type="module" src="app.js"></script>
+  </body>
+</html>

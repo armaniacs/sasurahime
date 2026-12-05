@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 mod common;
-use common::sasurahime;
+use common::{sasurahime, system_root};
 
 fn make_container(home: &Path, sub: &str, name: &str) -> PathBuf {
     let dir = home.join("Library").join(sub).join(name);
@@ -142,4 +142,140 @@ fn info_plist_values_other_than_identity_never_reach_output_or_logs() {
         );
     }
     assert!(keeper.exists() && gone.exists(), "dry-run must not delete");
+}
+
+/// Builds `~/Applications/<name>.app` and ad-hoc signs it with the given
+/// application groups, so the real `codesign` output is what gets parsed.
+fn make_signed_app(home: &Path, name: &str, groups: &[&str]) {
+    let contents = home.join(format!("Applications/{name}.app/Contents"));
+    fs::create_dir_all(contents.join("MacOS")).unwrap();
+    fs::write(
+        contents.join("Info.plist"),
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\
+             <key>CFBundleIdentifier</key><string>com.example.sasurahimetest.{name}</string>\
+             <key>CFBundleExecutable</key><string>{name}</string></dict></plist>\n"
+        ),
+    )
+    .unwrap();
+    fs::copy("/usr/bin/true", contents.join("MacOS").join(name)).unwrap();
+    let strings: String = groups
+        .iter()
+        .map(|g| format!("<string>{g}</string>"))
+        .collect();
+    let entitlements = home.join(format!("{name}.entitlements"));
+    fs::write(
+        &entitlements,
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\
+             <key>com.apple.security.application-groups</key><array>{strings}</array>\
+             </dict></plist>\n"
+        ),
+    )
+    .unwrap();
+    let status = std::process::Command::new("/usr/bin/codesign")
+        .args(["--force", "--sign", "-", "--entitlements"])
+        .arg(&entitlements)
+        .arg(contents.parent().unwrap())
+        .status()
+        .unwrap();
+    assert!(status.success(), "fixture signing failed");
+}
+
+#[test]
+fn declared_application_groups_are_not_listed_but_true_orphans_are() {
+    let tmp = TempDir::new().unwrap();
+    make_signed_app(tmp.path(), "declarer", &["group.sasurahimetest.shared"]);
+    make_container(
+        tmp.path(),
+        "Group Containers",
+        "group.sasurahimetest.shared",
+    );
+    make_container(tmp.path(), "Group Containers", "group.is.workflow.my.app");
+    make_container(
+        tmp.path(),
+        "Group Containers",
+        "group.is.workflow.shortcuts",
+    );
+    make_container(tmp.path(), "Group Containers", "group.sasurahimetest.gone");
+
+    let output = sasurahime(tmp.path())
+        .args(["--permanent", "clean", "orphan-containers", "--dry-run"])
+        .output()
+        .unwrap();
+
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("group.sasurahimetest.gone"),
+        "stdout:\n{stdout}"
+    );
+    for kept in ["group.sasurahimetest.shared", "group.is.workflow"] {
+        assert!(!stdout.contains(kept), "{kept} was listed:\n{stdout}");
+    }
+}
+
+fn make_app(apps_dir: &Path, name: &str, bundle_id: &str) {
+    let contents = apps_dir.join(format!("{name}.app/Contents"));
+    fs::create_dir_all(&contents).unwrap();
+    fs::write(
+        contents.join("Info.plist"),
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\
+             <key>CFBundleIdentifier</key><string>{bundle_id}</string></dict></plist>\n"
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn ci_variable_does_not_drop_the_system_app_folders() {
+    let tmp = TempDir::new().unwrap();
+    let apps = system_root(tmp.path()).join("Applications");
+    make_app(&apps, "Owner", "com.example.sasurahimetest.owner");
+    make_container(tmp.path(), "Containers", "com.example.sasurahimetest.owner");
+    make_container(tmp.path(), "Containers", "com.example.sasurahimetest.gone");
+
+    let output = sasurahime(tmp.path())
+        .env("CI", "true")
+        .args(["--permanent", "clean", "orphan-containers", "--dry-run"])
+        .output()
+        .unwrap();
+
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("com.example.sasurahimetest.gone"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("com.example.sasurahimetest.owner"),
+        "a system app's container was listed:\n{stdout}"
+    );
+}
+
+#[test]
+fn unlistable_system_app_folder_reports_no_candidates() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    let apps = system_root(tmp.path()).join("Applications");
+    fs::create_dir_all(&apps).unwrap();
+    make_container(tmp.path(), "Containers", "com.example.sasurahimetest.gone");
+    fs::set_permissions(&apps, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let output = sasurahime(tmp.path())
+        .env("CI", "true")
+        .args(["--permanent", "clean", "orphan-containers", "--dry-run"])
+        .output()
+        .unwrap();
+
+    fs::set_permissions(&apps, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stdout.contains("com.example.sasurahimetest.gone"),
+        "stdout:\n{stdout}"
+    );
+    assert!(stderr.contains("were not reported"), "stderr:\n{stderr}");
 }

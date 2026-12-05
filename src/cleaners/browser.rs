@@ -139,7 +139,11 @@ impl Cleaner for BrowserCleaner {
                     crate::format::format_bytes(*size)
                 );
             }
-            return Ok(CleanResult::empty(self.name()));
+            return Ok(crate::trash::planned_result(
+                self.name(),
+                &candidates,
+                opts.trash_mode == crate::trash::TrashMode::Trash,
+            ));
         }
 
         // The delete ledger owns the per-entry contracts (progress, skip

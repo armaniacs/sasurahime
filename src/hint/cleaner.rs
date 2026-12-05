@@ -183,7 +183,11 @@ pub fn auto_clean_hint(
     // Only a running app is relaunched: the non-running path never had a
     // quit or relaunch step.
     if hint.running {
-        relaunch_app(entry, runner)?;
+        // The deletion already happened, so a relaunch that cannot start must
+        // not discard its result.
+        if let Err(e) = relaunch_app(entry, runner) {
+            eprintln!("  failed to relaunch {}: {e}", entry.display_name);
+        }
     }
     Ok(result)
 }
@@ -275,6 +279,24 @@ impl KnownAppHintsCleaner {
     /// (above-threshold, skip entries excluded, largest first, top 5).
     fn collect(&self) -> Vec<ProcessHint> {
         collect_hints(&self.home, &*self.runner)
+    }
+
+    /// The skip for an item selection whose running app has no approved quit.
+    fn unconfirmed_skip(&self, hint: &ProcessHint, opts: &CleanOptions) -> Option<SkippedEntry> {
+        if opts.selected_items.is_none() || !hint.running || hint.entry.quit_app.is_none() {
+            return None;
+        }
+        let req_id = format!("hints_quit:{}", hint.entry.display_name);
+        if opts.approved_confirmations.contains(&req_id) {
+            return None;
+        }
+        Some(SkippedEntry {
+            path: base_path(&self.home, hint.entry.base_dir),
+            reason: SkipCause::Reason(format!(
+                "{} is running: confirmation required",
+                hint.entry.display_name
+            )),
+        })
     }
 
     /// Resolves one `--sub` / TUI display name to its hint (PBI-100): the
@@ -490,10 +512,15 @@ impl Cleaner for KnownAppHintsCleaner {
         let mut summary = CleanResult::empty(self.name());
 
         // The top safety contract inside the cleaner too: a dry run never
-        // reaches the quit/delete/relaunch seam — it lists what would be
-        // cleaned and returns a zero result (or summed selected bytes for Web).
+        // reaches the quit/delete/relaunch seam. Returning here also keeps
+        // the `summary.uses_trash |=` loop from ever seeing a dry-run result.
         if dry_run {
             for hint in &selected {
+                if let Some(skip) = self.unconfirmed_skip(hint, opts) {
+                    eprintln!("[dry-run] would skip: {}", skip.reason);
+                    summary.skipped.push(skip.into_planned());
+                    continue;
+                }
                 let size_str = format_bytes(hint.size_bytes);
                 let paths = hint_paths_display(&self.home, hint.entry);
                 if hint.running {
@@ -507,26 +534,17 @@ impl Cleaner for KnownAppHintsCleaner {
                         hint.entry.display_name
                     );
                 }
+                summary.bytes_freed += hint.size_bytes;
             }
-            if opts.selected_items.is_some() {
-                summary.bytes_freed = selected.iter().map(|h| h.size_bytes).sum();
-            }
+            summary.uses_trash =
+                summary.bytes_freed > 0 && opts.trash_mode == crate::trash::TrashMode::Trash;
             return Ok(summary);
         }
 
         for hint in &selected {
-            if opts.selected_items.is_some() && hint.running && hint.entry.quit_app.is_some() {
-                let req_id = format!("hints_quit:{}", hint.entry.display_name);
-                if !opts.approved_confirmations.iter().any(|c| c == &req_id) {
-                    summary.skipped.push(SkippedEntry {
-                        path: base_path(&self.home, hint.entry.base_dir),
-                        reason: SkipCause::Reason(format!(
-                            "{} is running: confirmation required",
-                            hint.entry.display_name
-                        )),
-                    });
-                    continue;
-                }
+            if let Some(skip) = self.unconfirmed_skip(hint, opts) {
+                summary.skipped.push(skip);
+                continue;
             }
             match auto_clean_hint(
                 hint,
@@ -538,6 +556,7 @@ impl Cleaner for KnownAppHintsCleaner {
                 Ok(result) => {
                     summary.bytes_freed += result.bytes_freed;
                     summary.uses_trash |= result.uses_trash;
+                    summary.removal = summary.removal.merge(result.removal);
                     summary.skipped.extend(result.skipped);
                 }
                 // A quit timeout is a prose error, not a ledger skip: the
@@ -957,7 +976,8 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(dry.bytes_freed, expected_lm);
+        assert_eq!(dry.bytes_freed, 0);
+        assert_eq!(dry.skipped.len(), 1);
         assert!(lm_dir.exists());
 
         let empty = cleaner

@@ -136,6 +136,7 @@ impl Cleaner for BrewCleaner {
             name: self.name(),
             bytes_freed: freed,
             uses_trash: false,
+            removal: crate::cleaner::Removal::from_evidence(freed, false),
             skipped: vec![],
         })
     }
@@ -250,5 +251,26 @@ mod tests {
             )
             .unwrap();
         assert_eq!(result.bytes_freed, 1_048_576);
+    }
+
+    #[test]
+    fn clean_dry_run_reports_the_not_computed_zero_signal() {
+        // brew's dry-run wording ("would free") is an estimate of a
+        // delegated tool, so it must not be mistaken for freed bytes.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let runner = crate::test_helpers::MockRunner::new().with_stdout(
+            "brew",
+            "==> This operation would free approximately 1.0MB of disk space.\n",
+        );
+        let cleaner = BrewCleaner::new(tmp.path(), Box::new(runner));
+        let result = cleaner
+            .clean(
+                true,
+                &crate::progress::DeepSuppressReporter,
+                &crate::cleaner::CleanOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(result.bytes_freed, 0);
+        assert!(!result.uses_trash);
     }
 }

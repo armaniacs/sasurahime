@@ -17,6 +17,8 @@
 //! GET /scanView.js
 //! GET /scanList.js
 //! GET /wizard.js
+//! GET /previewText.js
+//! GET /runOutcome.js
 //! GET /exploreView.js
 //! GET /configView.js
 //! GET /historyView.js
@@ -48,6 +50,8 @@ pub static ASSET_TABLE: &[(&str, &str, &str)] = &[
     ("/scanView.js", MIME_JS, "scanView.js"),
     ("/scanList.js", MIME_JS, "scanList.js"),
     ("/wizard.js", MIME_JS, "wizard.js"),
+    ("/previewText.js", MIME_JS, "previewText.js"),
+    ("/runOutcome.js", MIME_JS, "runOutcome.js"),
     ("/exploreView.js", MIME_JS, "exploreView.js"),
     ("/configView.js", MIME_JS, "configView.js"),
     ("/historyView.js", MIME_JS, "historyView.js"),
@@ -73,6 +77,8 @@ fn embedded_body(url_path: &str) -> Option<&'static str> {
         "/scanView.js" => Some(include_str!("assets/scanView.js")),
         "/scanList.js" => Some(include_str!("assets/scanList.js")),
         "/wizard.js" => Some(include_str!("assets/wizard.js")),
+        "/previewText.js" => Some(include_str!("assets/previewText.js")),
+        "/runOutcome.js" => Some(include_str!("assets/runOutcome.js")),
         "/exploreView.js" => Some(include_str!("assets/exploreView.js")),
         "/configView.js" => Some(include_str!("assets/configView.js")),
         "/historyView.js" => Some(include_str!("assets/historyView.js")),
@@ -409,7 +415,7 @@ mod tests {
             "個別項目を選ぶ",
             "個別項目を閉じる",
             "実行前の必須確認",
-            "スキップされた項目の内訳",
+            "削除できなかった項目",
             "権限不足",
             "使用中",
             "ゴミ箱移動拒否",
@@ -477,6 +483,18 @@ mod tests {
                 all_bodies.contains(marker),
                 "bundle missing Wave 2 PBI 04 UI marker {marker:?}"
             );
+        }
+    }
+
+    #[test]
+    fn wizard_preview_figures_go_through_the_preview_text_module() {
+        // The wording itself is pinned by scripts/check-web-preview-text.mjs.
+        let wizard_js = embedded_body("/wizard.js").expect("/wizard.js");
+        for marker in [
+            "previewTotalText(lastCandidates",
+            "previewFreedText(c.preview.freed_bytes",
+        ] {
+            assert!(wizard_js.contains(marker), "wizard.js missing {marker:?}");
         }
     }
 

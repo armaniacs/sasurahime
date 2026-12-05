@@ -535,6 +535,42 @@ mod tests {
     }
 
     #[test]
+    fn auto_clean_keeps_the_result_when_relaunch_cannot_start() {
+        struct NoOpen(RecordingRunner);
+        impl CommandRunner for NoOpen {
+            fn run(&self, program: &str, args: &[&str]) -> Result<Output> {
+                if program == "open" {
+                    anyhow::bail!("open cannot start");
+                }
+                self.0.run(program, args)
+            }
+            fn exists(&self, program: &str) -> bool {
+                self.0.exists(program)
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        make_dirs(home, BaseDir::AppSupport, &["Code/Cache"]);
+        let hint = ProcessHint {
+            entry: &VSCODE_ENTRY,
+            size_bytes: 600 * 1024 * 1024,
+            running: true,
+        };
+
+        let result = auto_clean_hint(
+            &hint,
+            home,
+            &NoOpen(RecordingRunner::new(&["Code"], 1)),
+            crate::trash::TrashMode::Permanent,
+            TEST_POLL,
+        )
+        .expect("the deletion result must survive");
+        assert_eq!(result.removal, crate::cleaner::Removal::Something);
+        assert!(!home.join("Library/Application Support/Code/Cache").exists());
+    }
+
+    #[test]
     fn auto_clean_skips_relaunch_for_slack() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path();
@@ -869,10 +905,54 @@ mod tests {
                     .exists(),
             "nothing may be deleted in dry-run mode"
         );
+        let planned: u64 = ["Cache", "CachedExtensionVSIXs", "CachedData"]
+            .iter()
+            .map(|d| {
+                crate::format::dir_size(&home.join("Library/Application Support/Code").join(d))
+            })
+            .sum();
         assert_eq!(
-            result.bytes_freed, 0,
-            "a dry run must not report freed bytes"
+            result.bytes_freed, planned,
+            "a dry run reports the planned bytes"
         );
+    }
+
+    #[test]
+    fn hints_cleaner_dry_run_plans_only_what_the_confirmations_allow() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        make_dirs_with_files(home, BaseDir::Caches, &["Microsoft Edge"], DIAGNOSTIC_BYTES);
+        let plan = |approved: Vec<String>| {
+            let runner = RecordingRunner::new(&["Microsoft Edge Helper"], usize::MAX);
+            let watcher = runner.clone();
+            let r = cleaner::KnownAppHintsCleaner::new(home, Box::new(runner))
+                .clean(
+                    true,
+                    &crate::progress::DeepSuppressReporter,
+                    &crate::cleaner::CleanOptions {
+                        selected_items: Some(vec!["Microsoft Edge".to_string()]),
+                        approved_confirmations: approved,
+                        ..Default::default()
+                    },
+                )
+                .expect("dry run must succeed");
+            assert!(watcher.recorded_calls().iter().all(|(p, _)| p == "pgrep"));
+            r
+        };
+
+        let unapproved = plan(vec![]);
+        assert_eq!(unapproved.bytes_freed, 0);
+        assert!(!unapproved.uses_trash);
+        assert_eq!(unapproved.skipped.len(), 1);
+        assert!(unapproved.skipped[0].reason.is_planned());
+        assert_eq!(unapproved.exit_code(), 0);
+
+        let approved = plan(vec!["hints_quit:Microsoft Edge".to_string()]);
+        assert_eq!(
+            approved.bytes_freed,
+            crate::format::dir_size(&home.join("Library/Caches/Microsoft Edge"))
+        );
+        assert!(approved.skipped.is_empty());
     }
 
     #[test]

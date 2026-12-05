@@ -241,7 +241,7 @@ fn clean_dry_run_does_not_show_trash_note() {
 }
 
 #[test]
-fn permanent_dry_run_shows_freed_not_trash() {
+fn permanent_dry_run_claims_neither_freed_nor_trash() {
     let tmp = TempDir::new().unwrap();
     let bin_dir = tmp.path().join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
@@ -265,8 +265,9 @@ fn permanent_dry_run_shows_freed_not_trash() {
         "stdout: {stdout}\nstderr: {}",
         String::from_utf8_lossy(&output.stderr),
     );
-    // --permanent mode: should show "Freed:" not "moved to Trash"
-    assert!(stdout.contains("Freed:"), "stdout:\n{stdout}");
+    // A dry run claims no deletion, and --permanent never mentions Trash.
+    assert!(stdout.contains("[dry-run]"), "stdout:\n{stdout}");
+    assert!(!stdout.contains("Freed:"), "stdout:\n{stdout}");
     assert!(
         !stdout.contains("Trash"),
         "--permanent should bypass Trash:\n{stdout}"

@@ -1273,17 +1273,28 @@ moved to the Trash (use `--permanent` to delete them instead).
 **How detect works:**
 1. Collects the `CFBundleIdentifier` of every `*.app` directly under
    `/Applications`, `~/Applications` and `/System/Applications`, plus one level
-   of sub-folders (for example `/Applications/Utilities`). Bundles whose
-   `Info.plist` cannot be read are ignored.
-2. A `Containers` folder is kept when its name equals an installed ID or is a
-   dot-separated child of one (`com.foo.App.Helper` belongs to `com.foo.App`;
+   of sub-folders (for example `/Applications/Utilities`). These folders are
+   searched in every environment; no environment variable narrows them. Bundles whose
+   `Info.plist` cannot be read are ignored. When a `Group Containers` folder
+   would otherwise be reported, it also reads the
+   `com.apple.security.application-groups` entitlement of those apps and of every
+   `.app`, `.appex`, `.xpc` and `.systemextension` nested in them, with
+   `codesign -d --entitlements - --xml` (read-only; adds a few seconds).
+2. A `Containers` folder is kept when its name equals an installed ID, or the
+   `CFBundleIdentifier` of a `.app`, `.appex`, `.xpc` or `.systemextension`
+   nested in an installed app, or is a dot-separated child of one (`com.foo.App.Helper` belongs to `com.foo.App`;
    `com.foo.AppX` does not). Matching is case-insensitive.
 3. For `Group Containers`, a leading team ID (10 uppercase letters or digits
    plus `.`) and then a leading `group.` / `groups.` are removed before the same
-   matching. If any folder of a team matches an installed app, every folder of
-   that team is kept.
-4. `com.apple.*` (including `group.com.apple.*`) and `com.docker.*` are never
-   reported.
+   matching. A folder whose name equals a declared application group is kept
+   (case-insensitive). If any folder of a team matches an installed app, or a
+   declared group carries its team ID, every folder of that team is kept.
+   Unsigned code declares nothing. If an app folder or a folder inside an app
+   cannot be listed, no folder is reported; if the entitlements of any inspected
+   item cannot be determined, no `Group Containers` folder is reported. A
+   message names the first such item.
+4. `com.apple.*` (including `group.com.apple.*`), `com.docker.*` and
+   `is.workflow.*` (the built-in Shortcuts app) are never reported.
 5. Returns `Pruneable` with the total size of the candidates, or `Clean` when
    there are none. Folders that cannot be read (no Full Disk Access) are not
    counted.
@@ -1299,7 +1310,10 @@ moved to the Trash (use `--permanent` to delete them instead).
    changes permissions.
 
 **Limits:** Containers of iOS apps running on Apple silicon (`Wrapper/*.app`)
-are not matched to an installed app and may be listed; review the list before
+are not matched to an installed app and may be listed. Groups declared only by
+code outside the searched app folders (daemons, command-line tools, apps on other
+volumes or in deeper folders), or only by a bare executable that is not packaged
+as one of the bundle types above, are not seen. Review the list before
 selecting.
 
 **Safety:**

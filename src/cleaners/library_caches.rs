@@ -245,6 +245,24 @@ pub fn split_running(selected: Vec<CacheEntry>) -> (Vec<CacheEntry>, Vec<Skipped
     (to_delete, skipped)
 }
 
+fn planned_with_skips(
+    to_delete: &[CacheEntry],
+    skipped: Vec<SkippedEntry>,
+    mode: crate::trash::TrashMode,
+) -> CleanResult {
+    let items: Vec<(PathBuf, u64)> = to_delete.iter().map(|e| (e.path.clone(), e.size)).collect();
+    let mut result = crate::trash::planned_result(
+        "library-caches",
+        &items,
+        mode == crate::trash::TrashMode::Trash,
+    );
+    result.skipped = skipped
+        .into_iter()
+        .map(SkippedEntry::into_planned)
+        .collect();
+    result
+}
+
 pub struct LibraryCachesCleaner {
     pub home: PathBuf,
     pub runner: Box<dyn CommandRunner>,
@@ -360,14 +378,18 @@ impl LibraryCachesCleaner {
             .collect();
 
         if dry_run {
+            let (to_delete, skipped) = split_running(deletable);
             println!(
                 "\n[library-caches] dry-run: {} deletable known cache(s)",
-                deletable.len()
+                to_delete.len()
             );
-            for e in &deletable {
+            for e in &to_delete {
                 println!("  would remove: {}", e.path.display());
             }
-            return Ok(CleanResult::empty(self.name()));
+            for s in &skipped {
+                println!("  would skip: {} ({})", s.path.display(), s.reason);
+            }
+            return Ok(planned_with_skips(&to_delete, skipped, mode));
         }
         if deletable.is_empty() {
             println!("\n[library-caches] no deletable known caches");
@@ -478,13 +500,7 @@ impl Cleaner for LibraryCachesCleaner {
             }
             let (to_delete, mut skipped) = split_running(selected);
             if dry_run {
-                let bytes_freed = to_delete.iter().map(|e| e.size).sum();
-                return Ok(CleanResult {
-                    name: self.name(),
-                    bytes_freed,
-                    uses_trash: false,
-                    skipped,
-                });
+                return Ok(planned_with_skips(&to_delete, skipped, opts.trash_mode));
             }
             let mut result = self.delete_entries(&to_delete, reporter, opts.trash_mode)?;
             result.skipped.append(&mut skipped);
@@ -967,7 +983,11 @@ mod tests {
                 &crate::cleaner::CleanOptions::default(),
             )
             .unwrap();
-        assert_eq!(r.bytes_freed, 0);
+        assert_eq!(
+            r.bytes_freed,
+            crate::format::dir_size(&c.join("typescript"))
+        );
+        assert!(r.uses_trash, "default opts resolve to Trash mode");
         assert!(c.join("typescript/data.bin").exists());
         assert!(c.join("SomeUnknownApp/data.bin").exists());
     }

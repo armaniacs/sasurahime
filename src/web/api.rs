@@ -18,10 +18,25 @@ mod snapshot;
 pub(crate) mod test_support;
 
 pub use super::jobs::format_event;
+// GUI parity seam: the confirmation gate must resolve requirements through
+// the same helper the web flow uses (see jobs.rs `confirmation_requirements`).
 pub use explore::run_explore_scan;
+// GUI parity seam (explore view): the GUI `explore_clean` command resolves
+// its requested paths and executes its deletions through the SAME helpers
+// web `handle_explore_clean` uses — one deletion path, no GUI-only rm.
+pub use explore::{
+    explore_clean_delete_items, explore_clean_execute, explore_clean_preview,
+    explore_clean_safety_check, match_explore_clean_items, resolve_explore_candidate_path,
+    to_explore_item_views, ExploreCleanExecuted, ExploreCleanMatchError, ExploreUnsafePath,
+};
+pub use jobs::{confirmation_requirements, preview_approvals};
 pub use runners::{run_batch, run_job, run_preview_job};
 pub use snapshot::refresh_snapshot;
 pub use snapshot::refresh_snapshot_with_progress;
+// GUI parity seam: the GUI set_config command must save through the SAME
+// validation and file-write path as web PUT /api/config (no duplicated
+// rules) — see config_store::apply_config_patch.
+pub use config_store::{apply_config_patch, config_version, ConfigPatch, ConfigPatchError};
 
 use config_store::{handle_config_put, handle_views_config};
 use explore::{

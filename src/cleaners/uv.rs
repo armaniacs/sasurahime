@@ -1,3 +1,4 @@
+use crate::cleaner::Removal;
 use crate::cleaner::{CleanResult, Cleaner, ScanResult, ScanStatus};
 use crate::cleaners::retention::{is_version_dir, keep_highest};
 use crate::command::CommandRunner;
@@ -129,7 +130,13 @@ impl Cleaner for UvCleaner {
                 println!("[dry-run] would remove: {}", path.display());
             }
             println!("[dry-run] would run: uv cache prune --force");
-            return Ok(CleanResult::empty(self.name()));
+            // The prune's delta is unknowable without running `uv`, so the plan sums
+            // the file deletions only.
+            return Ok(crate::trash::planned_result(
+                self.name(),
+                &items,
+                opts.trash_mode == crate::trash::TrashMode::Trash,
+            ));
         }
         let phase1 = crate::trash::delete_entries(
             self.name(),
@@ -157,8 +164,17 @@ impl Cleaner for UvCleaner {
         let after = dir_size(&self.cache_dir);
         let phase2 = before.saturating_sub(after);
 
+        // A successful prune with no size change may still have removed
+        // something, so it stays unknown.
+        let prune_removal = if output.status.success() {
+            Removal::from_evidence(phase2, false)
+        } else {
+            Removal::counted(phase2 > 0)
+        };
+
         Ok(CleanResult {
             name: self.name(),
+            removal: phase1.removal.merge(prune_removal),
             bytes_freed: phase1.bytes_freed + phase2,
             uses_trash: phase1.uses_trash,
             skipped: phase1.skipped,

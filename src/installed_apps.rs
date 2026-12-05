@@ -1,6 +1,7 @@
 //! Owns everything the cleaners know about installed apps: `.app`
 //! enumeration, `Info.plist` identity reads, the installed set, and the
 //! canonical install roots. `orphan-containers` consumes the installed set
+//! and the declared application groups
 //! to spare owned containers; `app-support` consumes the identities to tell
 //! leftovers of uninstalled apps from the data of installed apps. A cleaner
 //! that needs installed apps must go through this module, not around it.
@@ -70,48 +71,85 @@ pub fn read_app_identity(plist: &Path, runner: &dyn CommandRunner) -> Option<App
     parse_app_identity_from_xml(std::str::from_utf8(&bytes).ok()?)
 }
 
-/// An `.app` bundle probe shared with the orphan-containers cleaner:
-/// case-insensitive `.app` extension plus a directory check, so a plain file
-/// named `Foo.app` is never treated as a bundle.
-pub(crate) fn is_app_bundle(p: &Path) -> bool {
-    p.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("app"))
-        && p.is_dir()
-}
-
 /// `.app` bundles directly under each root, plus one level of subfolders
 /// (for example `/Applications/Setapp/*.app`). Symlinked folders are not
-/// followed: an unreadable file type is treated as a symlink. Overlapping
-/// roots list each distinct bundle path once, so every bundle is read once
-/// (the canonical root list makes a Utilities app visible through two roots).
+/// followed. Overlapping roots list each distinct bundle path once, so every
+/// bundle is read once (the canonical root list makes a Utilities app visible
+/// through two roots).
 pub(crate) fn list_app_bundles(roots: &[PathBuf]) -> Vec<PathBuf> {
+    walk_app_roots(roots, &mut Vec::new())
+}
+
+/// Like [`list_app_bundles`], also recording every path that exists but could
+/// not be examined, so a caller can tell "no app there" from "unknown".
+fn walk_app_roots(roots: &[PathBuf], unlisted: &mut Vec<PathBuf>) -> Vec<PathBuf> {
     let mut seen = HashSet::new();
     let mut found = Vec::new();
     for root in roots {
-        let Ok(rd) = fs::read_dir(root) else {
-            continue;
-        };
-        for entry in rd.flatten() {
-            let path = entry.path();
-            if is_app_bundle(&path) {
-                if seen.insert(path.clone()) {
-                    found.push(path);
+        for (path, is_real_dir) in list_entries(root, unlisted) {
+            if is_app_named(&path) {
+                match fs::metadata(&path) {
+                    Ok(m) if m.is_dir() => {
+                        if seen.insert(path.clone()) {
+                            found.push(path);
+                        }
+                        continue;
+                    }
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        unlisted.push(path);
+                        continue;
+                    }
+                    _ => {}
                 }
-                continue;
             }
-            let is_real_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
             if !is_real_dir {
                 continue;
             }
-            if let Ok(sub) = fs::read_dir(&path) {
-                for s in sub.flatten() {
-                    let sub_path = s.path();
-                    if is_app_bundle(&sub_path) && seen.insert(sub_path.clone()) {
-                        found.push(sub_path);
+            for (sub_path, _) in list_entries(&path, unlisted) {
+                if !is_app_named(&sub_path) {
+                    continue;
+                }
+                match fs::metadata(&sub_path) {
+                    Ok(m) if m.is_dir() => {
+                        if seen.insert(sub_path.clone()) {
+                            found.push(sub_path);
+                        }
                     }
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => unlisted.push(sub_path),
+                    _ => {}
                 }
             }
+        }
+    }
+    found
+}
+
+/// Case-insensitive `.app` extension; callers still require a directory, so a
+/// plain file named `Foo.app` is never treated as a bundle.
+fn is_app_named(p: &Path) -> bool {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+}
+
+/// Entries of `dir` with a "real directory, not a symlink" flag. A missing
+/// `dir` has no entries; any other failure is recorded in `unlisted`.
+fn list_entries(dir: &Path, unlisted: &mut Vec<PathBuf>) -> Vec<(PathBuf, bool)> {
+    let mut found = Vec::new();
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                unlisted.push(dir.to_path_buf());
+            }
+            return found;
+        }
+    };
+    for entry in entries {
+        match entry.and_then(|e| Ok((e.path(), e.file_type()?))) {
+            Ok((path, file_type)) => found.push((path, file_type.is_dir())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => unlisted.push(dir.to_path_buf()),
         }
     }
     found
@@ -145,24 +183,224 @@ pub fn collect_installed_ids(app_dirs: &[PathBuf], runner: &dyn CommandRunner) -
         .collect()
 }
 
+const APP_GROUPS_KEY: &str = "com.apple.security.application-groups";
+
+/// Parses the XML that `codesign -d --entitlements - --xml` prints. Empty
+/// output means the code carries no entitlements. `None` means the output is
+/// not understood, which callers must not treat as "declares nothing".
+pub fn parse_application_groups(xml: &str) -> Option<Vec<String>> {
+    let xml = xml.trim();
+    if xml.is_empty() {
+        return Some(Vec::new());
+    }
+    if !xml.contains("<plist") || !xml.ends_with("</plist>") {
+        return None;
+    }
+    let key_tag = format!("<key>{APP_GROUPS_KEY}</key>");
+    let mut groups = Vec::new();
+    for after in xml.split(&key_tag).skip(1) {
+        let after = after.trim_start();
+        if after.starts_with("<array/>") {
+            continue;
+        }
+        if after.starts_with("<string>") {
+            groups.push(take_string(after)?.0);
+            continue;
+        }
+        let mut rest = after.strip_prefix("<array>")?.trim_start();
+        while !rest.starts_with("</array>") {
+            let (value, tail) = take_string(rest)?;
+            groups.push(value);
+            rest = tail.trim_start();
+        }
+    }
+    Some(groups)
+}
+
+fn take_string(xml: &str) -> Option<(String, &str)> {
+    let (value, tail) = xml.strip_prefix("<string>")?.split_once("</string>")?;
+    // Entities are not decoded; group IDs cannot contain the escaped characters.
+    if value.contains(['<', '&']) {
+        return None;
+    }
+    Some((value.to_string(), tail))
+}
+
+/// Application groups claimed by installed apps.
+#[derive(Debug, Default)]
+pub struct DeclaredGroups {
+    pub ids: HashSet<String>,
+    /// Code (or folders) whose declarations are unknown. While this is
+    /// non-empty, `ids` is incomplete.
+    pub unverified: Vec<PathBuf>,
+}
+
+#[derive(Debug)]
+pub struct CodeBundle {
+    pub path: PathBuf,
+    pub nested: bool,
+}
+
+/// Every installed app and every code bundle inside it.
+#[derive(Debug, Default)]
+pub struct CodeInventory {
+    pub bundles: Vec<CodeBundle>,
+    /// Paths that could not be examined. While this is non-empty, the
+    /// inventory is incomplete.
+    pub unlisted: Vec<PathBuf>,
+}
+
+/// Helpers and app extensions at any depth carry their own bundle IDs and
+/// entitlements. Symlinks inside an app are not followed, so versioned
+/// framework aliases are walked once.
+pub fn list_code_bundles(app_dirs: &[PathBuf]) -> CodeInventory {
+    const NESTED_EXTENSIONS: &[&str] = &["app", "appex", "xpc", "systemextension"];
+    let mut inventory = CodeInventory::default();
+    for app in walk_app_roots(app_dirs, &mut inventory.unlisted) {
+        inventory.bundles.push(CodeBundle {
+            path: app.clone(),
+            nested: false,
+        });
+        let mut pending = vec![app];
+        while let Some(dir) = pending.pop() {
+            for (path, is_real_dir) in list_entries(&dir, &mut inventory.unlisted) {
+                if !is_real_dir {
+                    continue;
+                }
+                let is_bundle = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| NESTED_EXTENSIONS.iter().any(|n| e.eq_ignore_ascii_case(n)));
+                if is_bundle {
+                    inventory.bundles.push(CodeBundle {
+                        path: path.clone(),
+                        nested: true,
+                    });
+                }
+                pending.push(path);
+            }
+        }
+    }
+    inventory.unlisted.sort();
+    inventory.unlisted.dedup();
+    inventory
+}
+
+/// Maps `items` on a few threads: a machine easily has several hundred bundles
+/// and each one may spawn a tool.
+fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(8);
+    let f = &f;
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = items
+            .chunks(items.len().div_ceil(workers))
+            .map(|chunk| scope.spawn(move || chunk.iter().map(f).collect::<Vec<_>>()))
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| {
+                h.join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    })
+}
+
+/// Lowercase bundle IDs of the bundles nested inside apps.
+pub fn collect_nested_ids(code: &CodeInventory, runner: &dyn CommandRunner) -> HashSet<String> {
+    let nested: Vec<&CodeBundle> = code.bundles.iter().filter(|b| b.nested).collect();
+    parallel_map(&nested, |bundle| {
+        // Wrapped iOS bundles have no `Contents` folder.
+        ["Contents/Info.plist", "Info.plist"]
+            .iter()
+            .find_map(|rel| read_app_identity(&bundle.path.join(rel), runner))
+    })
+    .into_iter()
+    .flatten()
+    .map(|app| app.bundle_id.to_ascii_lowercase())
+    .collect()
+}
+
+/// `None` when the declarations of `bundle` cannot be determined.
+fn read_application_groups(
+    bundle: &Path,
+    nested: bool,
+    runner: &dyn CommandRunner,
+) -> Option<Vec<String>> {
+    let path = bundle.to_str()?;
+    let out = runner
+        .run("codesign", &["-d", "--entitlements", "-", "--xml", path])
+        .ok()?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        // Unsigned code has no entitlements. Some apps ship build leftovers
+        // that only look like nested bundles; treating those as unknown would
+        // disable the check for good on any machine that has one.
+        let declares_nothing = stderr.contains("code object is not signed at all")
+            || (nested && stderr.contains("bundle format unrecognized"));
+        return declares_nothing.then(Vec::new);
+    }
+    let stdout = std::str::from_utf8(&out.stdout).ok()?;
+    // codesign can exit 0 without output when it rejects the entitlements blob.
+    // The `Executable=` line echoes the path, which may contain any word.
+    let complains = stderr
+        .lines()
+        .any(|l| !l.starts_with("Executable=") && l.contains("entitlements"));
+    if stdout.trim().is_empty() && complains {
+        return None;
+    }
+    parse_application_groups(stdout)
+}
+
+/// Application groups declared in the code signatures of the inventoried
+/// bundles. Read-only.
+pub fn collect_declared_groups(code: &CodeInventory, runner: &dyn CommandRunner) -> DeclaredGroups {
+    let mut declared = DeclaredGroups {
+        ids: HashSet::new(),
+        unverified: code.unlisted.clone(),
+    };
+    let results = parallel_map(&code.bundles, |bundle| {
+        read_application_groups(&bundle.path, bundle.nested, runner)
+    });
+    for (bundle, groups) in code.bundles.iter().zip(results) {
+        match groups {
+            Some(groups) => declared.ids.extend(groups),
+            None => declared.unverified.push(bundle.path.clone()),
+        }
+    }
+    declared.unverified.sort();
+    declared
+}
+
 /// The canonical install roots, shared by `orphan-containers` and
 /// `app-support`, so the README read-scope promise and the installed set
-/// agree. The real system roots (`/Applications`, `/System/Applications`,
-/// ...) cost minutes of cold metadata I/O on a fresh CI runner, so there the
-/// default collection limits itself to the HOME-derived root, where fixtures
-/// put their apps. An injected root set (tests, config) is never trimmed.
+/// agree. The list must not depend on the environment: a dropped root turns the
+/// data of the apps in it into leftovers that can be deleted.
 pub fn default_app_roots(home: &Path) -> Vec<PathBuf> {
-    if crate::config::is_ci() {
-        vec![home.join("Applications")]
-    } else {
-        vec![
-            PathBuf::from("/Applications"),
-            PathBuf::from("/Applications/Utilities"),
-            PathBuf::from("/System/Applications"),
-            PathBuf::from("/System/Applications/Utilities"),
-            home.join("Applications"),
-        ]
+    let system = system_root();
+    vec![
+        system.join("Applications"),
+        system.join("Applications/Utilities"),
+        system.join("System/Applications"),
+        system.join("System/Applications/Utilities"),
+        home.join("Applications"),
+    ]
+}
+
+/// Test builds may move the system folders under a fixture directory: walking
+/// the real ones costs minutes of cold metadata I/O on a fresh CI runner. The
+/// override is compiled out of every build without debug assertions.
+fn system_root() -> PathBuf {
+    #[cfg(all(debug_assertions, any(test, feature = "test-system-root")))]
+    if let Some(dir) = std::env::var_os("SASURAHIME_TEST_SYSTEM_ROOT").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
     }
+    PathBuf::from("/")
 }
 
 #[cfg(test)]
@@ -266,6 +504,165 @@ mod tests {
         let contents = apps_dir.join(rel).join("Contents");
         fs::create_dir_all(&contents).unwrap();
         fs::write(contents.join("Info.plist"), b"bplist00\x00\x01\x02").unwrap();
+    }
+
+    fn entitlements(body: &str) -> String {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"https://www.apple.com/DTDs/PropertyList-1.0.dtd\"><plist version=\"1.0\"><dict>{body}</dict></plist>"
+        )
+    }
+
+    const GROUPS_KEY: &str = "<key>com.apple.security.application-groups</key>";
+
+    #[test]
+    fn parse_application_groups_reads_arrays_and_single_strings() {
+        let xml = entitlements(&format!(
+            "<key>a</key><true/>{GROUPS_KEY}<array><string>group.a</string>\n\t<string>TEAM123456.b</string></array><key>z</key><array><string>no</string></array>"
+        ));
+        assert_eq!(
+            parse_application_groups(&xml),
+            Some(vec!["group.a".to_string(), "TEAM123456.b".to_string()])
+        );
+        let single = entitlements(&format!("{GROUPS_KEY}<string>group.one</string>"));
+        assert_eq!(
+            parse_application_groups(&single),
+            Some(vec!["group.one".to_string()])
+        );
+    }
+
+    #[test]
+    fn parse_application_groups_empty_forms_declare_nothing() {
+        for xml in [
+            String::new(),
+            entitlements(""),
+            entitlements(&format!("{GROUPS_KEY}<array/>")),
+            entitlements(&format!("{GROUPS_KEY}<array></array>")),
+        ] {
+            assert_eq!(parse_application_groups(&xml), Some(vec![]), "{xml}");
+        }
+    }
+
+    #[test]
+    fn parse_application_groups_rejects_broken_output() {
+        let truncated = format!("<plist version=\"1.0\"><dict>{GROUPS_KEY}<array><string>g");
+        for xml in [
+            "garbage".to_string(),
+            truncated,
+            entitlements(&format!("{GROUPS_KEY}<array><string>g</array>")),
+            entitlements(&format!("{GROUPS_KEY}<array><integer>1</integer></array>")),
+            entitlements(&format!("{GROUPS_KEY}<true/>")),
+            entitlements(&format!(
+                "{GROUPS_KEY}<array><string>g&amp;h</string></array>"
+            )),
+        ] {
+            assert_eq!(parse_application_groups(&xml), None, "{xml}");
+        }
+    }
+
+    /// Answers `codesign` by the file name of the inspected bundle.
+    struct CodesignStub(Vec<(&'static str, i32, String, &'static str)>);
+
+    impl CommandRunner for CodesignStub {
+        fn run(&self, program: &str, args: &[&str]) -> anyhow::Result<std::process::Output> {
+            assert_eq!(program, "codesign");
+            assert_eq!(args[..4], ["-d", "--entitlements", "-", "--xml"]);
+            let name = Path::new(args[4]).file_name().unwrap().to_str().unwrap();
+            let Some((_, code, stdout, stderr)) = self.0.iter().find(|r| r.0 == name) else {
+                anyhow::bail!("command did not complete")
+            };
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(code << 8),
+                stdout: stdout.as_bytes().to_vec(),
+                stderr: stderr.as_bytes().to_vec(),
+            })
+        }
+
+        fn exists(&self, _: &str) -> bool {
+            true
+        }
+    }
+
+    fn declaring(group: &str) -> String {
+        entitlements(&format!(
+            "{GROUPS_KEY}<array><string>{group}</string></array>"
+        ))
+    }
+
+    #[test]
+    fn collect_declared_groups_includes_nested_bundles() {
+        let tmp = TempDir::new().unwrap();
+        let apps = tmp.path().join("Applications");
+        fs::create_dir_all(apps.join("A.app/Contents/PlugIns/E.appex")).unwrap();
+        fs::create_dir_all(
+            apps.join("A.app/Contents/Frameworks/F.framework/Versions/1/Helpers/H.app"),
+        )
+        .unwrap();
+        let runner = CodesignStub(vec![
+            ("A.app", 0, declaring("group.outer"), ""),
+            ("E.appex", 0, declaring("group.extension"), ""),
+            ("H.app", 0, declaring("group.helper"), ""),
+        ]);
+        let declared = collect_declared_groups(&list_code_bundles(&[apps]), &runner);
+        assert!(declared.unverified.is_empty(), "{:?}", declared.unverified);
+        assert_eq!(
+            declared.ids,
+            set(&["group.outer", "group.extension", "group.helper"])
+        );
+    }
+
+    #[test]
+    fn collect_declared_groups_tells_no_declaration_from_unknown() {
+        let tmp = TempDir::new().unwrap();
+        let apps = tmp.path().join("Applications");
+        for app in [
+            "Unsigned.app",
+            "Bare.app/Contents/Resources/Leftover.app",
+            "Broken.app",
+            "Rejected.app",
+            "Garbled.app",
+            "Timeout.app",
+        ] {
+            fs::create_dir_all(apps.join(app)).unwrap();
+        }
+        let unrecognized = "x: bundle format unrecognized, invalid, or unsuitable";
+        let runner = CodesignStub(vec![
+            (
+                "Unsigned.app",
+                1,
+                String::new(),
+                "x: code object is not signed at all",
+            ),
+            ("Bare.app", 0, String::new(), "Executable=/entitlements/x"),
+            ("Leftover.app", 1, String::new(), unrecognized),
+            ("Broken.app", 1, String::new(), unrecognized),
+            (
+                "Rejected.app",
+                0,
+                String::new(),
+                "warning: invalid entitlements blob",
+            ),
+            ("Garbled.app", 0, "garbage".to_string(), ""),
+        ]);
+        let declared =
+            collect_declared_groups(&list_code_bundles(std::slice::from_ref(&apps)), &runner);
+        assert_eq!(
+            declared.unverified,
+            ["Broken.app", "Garbled.app", "Rejected.app", "Timeout.app"].map(|n| apps.join(n))
+        );
+    }
+
+    #[test]
+    fn collect_declared_groups_reports_unlistable_folders_as_unknown() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let apps = tmp.path().join("Applications");
+        let locked = apps.join("A.app/Contents");
+        fs::create_dir_all(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let runner = CodesignStub(vec![("A.app", 0, String::new(), "")]);
+        let declared = collect_declared_groups(&list_code_bundles(&[apps]), &runner);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(declared.unverified, vec![locked]);
     }
 
     #[test]
@@ -486,39 +883,25 @@ mod tests {
     }
 
     #[test]
-    fn default_app_roots_lists_the_canonical_five_roots() {
-        // The production default. On CI the gate trims it to the
-        // HOME-derived root, so pin CI=false for this assertion. Exhaustive
-        // on purpose: README promises this read scope and the orphan
+    fn default_app_roots_lists_the_canonical_five_roots_even_on_ci() {
+        // Exhaustive on purpose: README promises this read scope and the orphan
         // cleaner consumes the same list, so a drift must fail here.
         let _lock = crate::context::TEST_LOCK
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let _guard = EnvGuard::set("CI", "false");
-        let dirs = default_app_roots(Path::new("/Users/x"));
+        let _ci = EnvGuard::set("CI", "true");
+        let _root = EnvGuard::unset("SASURAHIME_TEST_SYSTEM_ROOT");
         assert_eq!(
-            dirs,
-            vec![
-                PathBuf::from("/Applications"),
-                PathBuf::from("/Applications/Utilities"),
-                PathBuf::from("/System/Applications"),
-                PathBuf::from("/System/Applications/Utilities"),
-                PathBuf::from("/Users/x/Applications"),
+            default_app_roots(Path::new("/Users/x")),
+            [
+                "/Applications",
+                "/Applications/Utilities",
+                "/System/Applications",
+                "/System/Applications/Utilities",
+                "/Users/x/Applications",
             ]
+            .map(PathBuf::from)
         );
-    }
-
-    #[test]
-    fn default_app_roots_trims_to_home_on_ci() {
-        // The CI gate: fresh runners cannot afford the cold metadata I/O of
-        // the real system roots, so the default collection limits itself to
-        // the HOME-derived root. An injected set is never trimmed.
-        let _lock = crate::context::TEST_LOCK
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let _guard = EnvGuard::set("CI", "true");
-        let dirs = default_app_roots(Path::new("/Users/x"));
-        assert_eq!(dirs, vec![PathBuf::from("/Users/x/Applications")]);
     }
 
     #[test]

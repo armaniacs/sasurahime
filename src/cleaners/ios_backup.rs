@@ -123,7 +123,11 @@ impl Cleaner for IosCleaner {
             }
             if dry_run {
                 let bytes_freed = selected.iter().map(|(_, s)| *s).sum();
-                return Ok(CleanResult::freed(self.name(), bytes_freed, false));
+                return Ok(CleanResult::freed(
+                    self.name(),
+                    bytes_freed,
+                    opts.trash_mode == crate::trash::TrashMode::Trash,
+                ));
             }
             return self.delete_selected(&selected, reporter, opts.trash_mode);
         }
@@ -146,7 +150,11 @@ impl Cleaner for IosCleaner {
                     crate::format::format_bytes(*size)
                 );
             }
-            return Ok(CleanResult::empty(self.name()));
+            return Ok(crate::trash::planned_result(
+                self.name(),
+                &entries,
+                opts.trash_mode == crate::trash::TrashMode::Trash,
+            ));
         }
 
         // Safety: iOS backups are irreversible and must only be deleted
@@ -292,7 +300,7 @@ mod tests {
 
     // clean(dry_run=true) tests
     #[test]
-    fn clean_dry_run_returns_zero_bytes_freed() {
+    fn clean_dry_run_returns_the_planned_bytes() {
         let tmp = TempDir::new().unwrap();
         let backup_dir = make_backup_dir(&tmp);
         let entry = backup_dir.join("AABBCCDD-EEFF-0011-2233-445566778899");
@@ -302,7 +310,7 @@ mod tests {
         let result = make_cleaner(&tmp)
             .clean(true, &reporter, &crate::cleaner::CleanOptions::default())
             .unwrap();
-        assert_eq!(result.bytes_freed, 0);
+        assert_eq!(result.bytes_freed, crate::format::dir_size(&entry));
     }
 
     #[test]

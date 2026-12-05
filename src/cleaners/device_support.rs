@@ -123,18 +123,6 @@ impl Cleaner for DeviceSupportCleaner {
             return Ok(CleanResult::empty(self.name()));
         }
 
-        if dry_run {
-            for p in &to_delete {
-                let size = dir_size(p);
-                println!(
-                    "[dry-run] would remove: {} ({})",
-                    p.display(),
-                    crate::format::format_bytes(size)
-                );
-            }
-            return Ok(CleanResult::empty(self.name()));
-        }
-
         // The shared delete loop owns the per-entry contracts (progress,
         // skip classification, freed sums). Sizes are measured here, once
         // per path, the same way the old inline loop measured them. The
@@ -143,6 +131,22 @@ impl Cleaner for DeviceSupportCleaner {
             .iter()
             .map(|p| (p.to_path_buf(), dir_size(p)))
             .collect();
+
+        if dry_run {
+            for (path, size) in &items {
+                println!(
+                    "[dry-run] would remove: {} ({})",
+                    path.display(),
+                    crate::format::format_bytes(*size)
+                );
+            }
+            return Ok(crate::trash::planned_result(
+                self.name(),
+                &items,
+                opts.trash_mode == crate::trash::TrashMode::Trash,
+            ));
+        }
+
         let result = crate::trash::delete_entries(
             self.name(),
             self.runner.as_ref(),

@@ -93,7 +93,11 @@ impl Cleaner for CustomPathCleaner {
                     crate::format::format_bytes(*size)
                 );
             }
-            return Ok(CleanResult::empty(self.name));
+            return Ok(crate::trash::planned_result(
+                self.name,
+                &items,
+                opts.trash_mode == crate::trash::TrashMode::Trash,
+            ));
         }
 
         // The cleaner has no runner field: the seam only needs one for the
@@ -155,7 +159,7 @@ mod tests {
         let result = cleaner
             .clean(true, &reporter, &crate::cleaner::CleanOptions::default())
             .unwrap();
-        assert_eq!(result.bytes_freed, 0);
+        assert_eq!(result.bytes_freed, crate::format::dir_size(&cache_dir));
         assert!(file.exists(), "dry-run must not delete files");
     }
 

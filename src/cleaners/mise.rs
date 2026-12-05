@@ -269,7 +269,11 @@ impl MiseCleaner {
                     crate::format::format_bytes(*size)
                 );
             }
-            return Ok(CleanResult::empty(self.name()));
+            return Ok(crate::trash::planned_result(
+                self.name(),
+                &items,
+                mode == crate::trash::TrashMode::Trash,
+            ));
         }
 
         // The seam adapter fixes safe_delete as the per-item deletion, so
