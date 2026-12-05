@@ -178,8 +178,7 @@ impl Cleaner for LogCleaner {
         // blocks*512 accounting this cleaner reports); the ledger owns the
         // per-item contracts. The per-target prefix in the removed line is
         // folded into the ledger's standard `[logs]` line (documented in
-        // the CHANGELOG). The items are built before the dry-run branch:
-        // the dry-run plan reports their sum.
+        // the CHANGELOG).
         let items: Vec<(PathBuf, u64)> = all_old
             .iter()
             .map(|(_, path)| {
@@ -192,8 +191,6 @@ impl Cleaner for LogCleaner {
             for (target_name, path) in &all_old {
                 println!("[dry-run] [{target_name}] would remove: {}", path.display());
             }
-            // The plan's bytes ride the result for the web/GUI previews;
-            // the trash claim matches the ledger run below.
             return Ok(crate::trash::planned_result(
                 self.name(),
                 &items,

@@ -73,13 +73,32 @@ pub enum SkipCause {
     Delete(DeleteError),
     /// A prose reason: a blocked app, a vanished path, a config mismatch.
     Reason(String),
+    /// A dry run's prediction that the real run would skip the entry. Nothing
+    /// was attempted, so it never counts as a failure.
+    Planned(String),
+}
+
+impl SkipCause {
+    pub fn is_planned(&self) -> bool {
+        matches!(self, SkipCause::Planned(_))
+    }
+}
+
+impl SkippedEntry {
+    /// Restates a skip predicted by a dry run as [`SkipCause::Planned`].
+    pub fn into_planned(self) -> Self {
+        Self {
+            reason: SkipCause::Planned(self.reason.to_string()),
+            path: self.path,
+        }
+    }
 }
 
 impl std::fmt::Display for SkipCause {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SkipCause::Delete(err) => write!(f, "{err}"),
-            SkipCause::Reason(reason) => write!(f, "{reason}"),
+            SkipCause::Reason(reason) | SkipCause::Planned(reason) => write!(f, "{reason}"),
         }
     }
 }
@@ -162,7 +181,8 @@ pub struct CleanResult {
 
 impl CleanResult {
     pub fn exit_code(&self) -> i32 {
-        if self.bytes_freed == 0 && !self.skipped.is_empty() {
+        let failed = self.skipped.iter().any(|s| !s.reason.is_planned());
+        if self.bytes_freed == 0 && failed {
             1
         } else {
             0

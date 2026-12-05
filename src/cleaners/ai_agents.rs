@@ -711,8 +711,6 @@ impl AiAgentsCleaner {
             return Ok(CleanResult::empty(NAME));
         }
         if dry_run {
-            // The trash claim matches what the ledger
-            // run below would resolve from `mode` (delete_units → seam).
             let bytes_freed = selected.iter().map(|u| u.size()).sum();
             return Ok(CleanResult::freed(
                 NAME,
@@ -761,9 +759,6 @@ impl AiAgentsCleaner {
                 println!("  would remove: {} (cache)", c.path.display());
                 planned_items.push((c.path.clone(), dir_size(&c.path)));
             }
-            // The plan's bytes ride the result for the
-            // web/GUI previews; the trash claim matches the ledger run
-            // (delete_units → seam with this mode).
             return Ok(crate::trash::planned_result(
                 NAME,
                 &planned_items,

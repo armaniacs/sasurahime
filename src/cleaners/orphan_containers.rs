@@ -377,8 +377,6 @@ impl OrphanContainersCleaner {
                 );
             }
             print_unreadable_hint(scan.unreadable);
-            // The plan's bytes ride the result for the
-            // web/GUI previews; the trash claim matches the ledger run.
             let items: Vec<(std::path::PathBuf, u64)> = scan
                 .candidates
                 .iter()
@@ -515,8 +513,6 @@ impl Cleaner for OrphanContainersCleaner {
                 return Ok(CleanResult::empty(self.name()));
             }
             if dry_run {
-                // The trash claim matches what the
-                // ledger run below would resolve from opts.trash_mode.
                 let bytes_freed = selected.iter().map(|c| c.size).sum();
                 return Ok(CleanResult::freed(
                     self.name(),

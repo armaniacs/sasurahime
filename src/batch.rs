@@ -154,7 +154,7 @@ pub fn run_batch(
                 if !dry_run {
                     summary.total_freed += r.bytes_freed;
                 }
-                for s in &r.skipped {
+                for s in r.skipped.iter().filter(|s| !s.reason.is_planned()) {
                     summary
                         .skipped
                         .push((c.name().to_string(), skipped_detail(s)));
@@ -328,7 +328,11 @@ pub fn post_clean_note(bytes_freed: u64, uses_trash: bool, trash_mode: bool) -> 
 /// The per-entry skip detail rendering, `{path}: {reason}` — the one shape
 /// both engines speak (stage 3): the batch loop stores it named beside the
 /// cleaner, the single engine renders it nameless. Extracted so the two
-/// conversion sites cannot drift.
+/// conversion sites cannot drift. Both sites leave [`SkipCause::Planned`]
+/// entries out: the report's skip block words them as errors, and a dry run's
+/// own `[dry-run]` / `would skip` lines already name them.
+///
+/// [`SkipCause::Planned`]: crate::cleaner::SkipCause::Planned
 fn skipped_detail(s: &crate::cleaner::SkippedEntry) -> String {
     format!("{}: {}", s.path.display(), s.reason)
 }
@@ -425,6 +429,7 @@ impl BatchSummary {
                 skipped: r
                     .skipped
                     .iter()
+                    .filter(|s| !s.reason.is_planned())
                     .map(|s| (label.to_string(), skipped_detail(s)))
                     .collect(),
                 results: vec![r],
@@ -1586,6 +1591,19 @@ mod tests {
         assert_eq!(entries[0].cleaner, "single-hist");
         assert_eq!(entries[0].freed_bytes, 100);
         assert!(entries[0].moved_to_trash, "the stub reports uses_trash");
+    }
+
+    #[test]
+    fn planned_skips_never_reach_the_error_worded_skip_block() {
+        let mut r = CleanResult::freed("unused-name", 0, false);
+        r.skipped = vec![crate::cleaner::SkippedEntry {
+            path: std::path::PathBuf::from("/tmp/busy"),
+            reason: crate::cleaner::SkipCause::Planned("busy".to_string()),
+        }];
+        let carry = BatchSummary::from_single_outcome("plan-skip", Ok(r));
+        assert!(carry.skipped.is_empty());
+        assert_eq!(carry.results[0].skipped.len(), 1);
+        assert_eq!(carry.results[0].exit_code(), 0);
     }
 
     #[test]

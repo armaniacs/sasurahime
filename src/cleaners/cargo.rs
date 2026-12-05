@@ -118,9 +118,6 @@ impl Cleaner for CargoCleaner {
                     crate::format::format_bytes(*size)
                 );
             }
-            // The plan's bytes ride the result so the
-            // web/GUI previews report a real estimate. The trash claim
-            // matches what the ledger run below would resolve from opts.
             return Ok(crate::trash::planned_result(
                 self.name(),
                 &items,

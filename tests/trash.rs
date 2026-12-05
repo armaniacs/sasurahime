@@ -241,7 +241,7 @@ fn clean_dry_run_does_not_show_trash_note() {
 }
 
 #[test]
-fn permanent_dry_run_shows_freed_not_trash() {
+fn permanent_dry_run_claims_neither_freed_nor_trash() {
     let tmp = TempDir::new().unwrap();
     let bin_dir = tmp.path().join("bin");
     fs::create_dir_all(&bin_dir).unwrap();

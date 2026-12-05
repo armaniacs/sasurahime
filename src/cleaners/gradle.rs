@@ -104,8 +104,6 @@ impl Cleaner for GradleCleaner {
                     crate::format::format_bytes(*size)
                 );
             }
-            // The plan's bytes ride the result for the
-            // web/GUI previews; the trash claim matches the ledger run.
             return Ok(crate::trash::planned_result(
                 self.name(),
                 &items,
@@ -235,8 +233,6 @@ impl Cleaner for JetBrainsCleaner {
                     crate::format::format_bytes(*size)
                 );
             }
-            // The plan's bytes ride the result for the
-            // web/GUI previews; the trash claim matches the ledger run.
             return Ok(crate::trash::planned_result(
                 self.name(),
                 &items,

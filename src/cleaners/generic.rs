@@ -720,11 +720,8 @@ impl CliCleaner {
                 detect_dir.display(),
                 crate::format::format_bytes(size_before)
             );
-            // This branch is file-origin (the tool is
-            // gone; the seam deletes the tree), so the plan's bytes ride
-            // the result for the web/GUI previews; the trash claim matches
-            // the ledger run below. The tool-delegation branch (run_tool)
-            // stays the not-computed empty().
+            // Only this file-origin path can size its plan; the tool branch stays at
+            // the not-computed 0.
             return Ok(crate::trash::planned_result(
                 self.name(),
                 &[(detect_dir.to_path_buf(), size_before)],
@@ -884,8 +881,6 @@ impl PathCleaner {
                 }
                 continue;
             }
-            // The item joins the plan before the dry-run print so the
-            // dry-run branch below can report the plan's sum
             //; the print stays byte-identical.
             items.push((d.clone(), size));
             if dry_run {
@@ -893,8 +888,6 @@ impl PathCleaner {
             }
         }
         if dry_run {
-            // The plan's bytes ride the result for the
-            // web/GUI previews; the trash claim matches the ledger run.
             return Ok(crate::trash::planned_result(
                 self.name(),
                 &items,
@@ -1081,10 +1074,6 @@ mod tests {
 
     #[test]
     fn cli_fallback_threads_the_reporter_into_the_ledger() {
-        // The fallback delete rides the delete ledger: progress_init carries
-        // the label and items.len() (PBI 68) and the deletion ticks. Before
-        // the ledger migration the reporter had no path into the fallback
-        // branch, so the progress tick was structurally absent.
         let tmp = tempfile::TempDir::new().unwrap();
         let dir = tmp.path().join("cache");
         std::fs::create_dir_all(&dir).unwrap();

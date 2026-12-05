@@ -320,7 +320,9 @@ pub(super) fn build_skipped_details(entries: &[SkippedEntry], home: &Path) -> Ve
                 SkipCause::Delete(DeleteError::Io(_)) => {
                     ("reason", "削除に失敗しました".to_string())
                 }
-                SkipCause::Reason(r) => ("reason", sanitize_reason_text(r, home)),
+                SkipCause::Reason(r) | SkipCause::Planned(r) => {
+                    ("reason", sanitize_reason_text(r, home))
+                }
             };
             SkippedDetail {
                 path,
@@ -1330,10 +1332,6 @@ mod tests {
         deps.target_list = vec![("hints".to_string(), "Known app hints".to_string())];
         deps.clean_by_name = Arc::new(|_name, _sub, dry, _rep| {
             assert!(dry, "a preview rides the dry-run seam");
-            // The dry-run seam reports the deletion
-            // PLAN's bytes, and the preview flows them to freed_bytes —
-            // the stub mirrors the real computable cleaner (planned
-            // result), not the old empty() convention.
             Ok(crate::cleaner::CleanResult::freed("hints", 512, false))
         });
         let state = test_state_with_deps(deps);

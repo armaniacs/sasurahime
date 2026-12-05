@@ -183,9 +183,6 @@ impl Cleaner for OllamaCleaner {
                 let size = dir_size(&self.models_dir);
                 if size > 0 && ids.iter().any(|id| id == "models-dir") {
                     if dry_run {
-                        // The fallback delete rides the seam with
-                        // opts.trash_mode, so the planned claim resolves
-                        // the same way.
                         return Ok(CleanResult::freed(
                             self.name(),
                             size,
@@ -217,11 +214,7 @@ impl Cleaner for OllamaCleaner {
                         crate::format::format_bytes(m.size)
                     );
                 }
-                // The plan's bytes ride the result so
-                // the web/GUI previews report a real estimate. The
-                // deletion is `ollama rm` (never the Trash), so the
-                // planned claim stays `false` — the same truth a real run
-                // reports.
+                // `ollama rm` never lands in the Trash, so the plan claims none.
                 let bytes_freed = models.iter().map(|m| m.size).sum();
                 return Ok(CleanResult::freed(self.name(), bytes_freed, false));
             }
@@ -316,21 +309,12 @@ impl OllamaCleaner {
                 dir.display(),
                 crate::format::format_bytes(size)
             );
-            // The plan's bytes ride the result for the
-            // web/GUI previews; the trash claim matches the ledger run
-            // below (delete_entries with this mode).
             return Ok(crate::trash::planned_result(
                 self.name(),
                 &[(dir.to_path_buf(), size)],
                 mode == crate::trash::TrashMode::Trash,
             ));
         }
-        // The fallback delete rides the delete ledger (PBI 77): progress_init
-        // runs with items.len() (PBI 68) and the deletion ticks, a fatal
-        // per-item error is recorded as a SkippedEntry (prose reason) via
-        // the seam's scope tripwire instead of aborting the clean, and
-        // freed/uses_trash follow the ledger contract (freed only sums
-        // successes, uses_trash is the OR-in of the outcomes).
         Ok(crate::trash::delete_entries(
             self.name(),
             self.runner.as_ref(),
@@ -400,10 +384,6 @@ mod tests {
 
     #[test]
     fn clean_fallback_threads_the_reporter_into_the_ledger() {
-        // The fallback delete rides the delete ledger: progress_init carries
-        // the label and items.len() (PBI 68) and the deletion ticks. Before
-        // the ledger migration the reporter had no path into clean_fallback,
-        // so the progress tick was structurally absent.
         let tmp = tempfile::TempDir::new().unwrap();
         let cleaner = fallback_cleaner(&tmp);
         let reporter = RecordingReporter::default();

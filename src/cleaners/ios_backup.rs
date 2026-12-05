@@ -122,8 +122,6 @@ impl Cleaner for IosCleaner {
                 return Ok(CleanResult::empty(self.name()));
             }
             if dry_run {
-                // The trash claim matches what the
-                // ledger run below would resolve from opts.trash_mode.
                 let bytes_freed = selected.iter().map(|(_, s)| *s).sum();
                 return Ok(CleanResult::freed(
                     self.name(),
@@ -152,9 +150,6 @@ impl Cleaner for IosCleaner {
                     crate::format::format_bytes(*size)
                 );
             }
-            // The plan's bytes ride the result for the
-            // web/GUI previews; the trash claim matches the ledger run
-            // (delete_selected with opts.trash_mode).
             return Ok(crate::trash::planned_result(
                 self.name(),
                 &entries,

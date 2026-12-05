@@ -882,6 +882,44 @@ mod tests {
     }
 
     #[test]
+    fn hints_cleaner_dry_run_plans_only_what_the_confirmations_allow() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        make_dirs_with_files(home, BaseDir::Caches, &["Microsoft Edge"], DIAGNOSTIC_BYTES);
+        let plan = |approved: Vec<String>| {
+            let runner = RecordingRunner::new(&["Microsoft Edge Helper"], usize::MAX);
+            let watcher = runner.clone();
+            let r = cleaner::KnownAppHintsCleaner::new(home, Box::new(runner))
+                .clean(
+                    true,
+                    &crate::progress::DeepSuppressReporter,
+                    &crate::cleaner::CleanOptions {
+                        selected_items: Some(vec!["Microsoft Edge".to_string()]),
+                        approved_confirmations: approved,
+                        ..Default::default()
+                    },
+                )
+                .expect("dry run must succeed");
+            assert!(watcher.recorded_calls().iter().all(|(p, _)| p == "pgrep"));
+            r
+        };
+
+        let unapproved = plan(vec![]);
+        assert_eq!(unapproved.bytes_freed, 0);
+        assert!(!unapproved.uses_trash);
+        assert_eq!(unapproved.skipped.len(), 1);
+        assert!(unapproved.skipped[0].reason.is_planned());
+        assert_eq!(unapproved.exit_code(), 0);
+
+        let approved = plan(vec!["hints_quit:Microsoft Edge".to_string()]);
+        assert_eq!(
+            approved.bytes_freed,
+            crate::format::dir_size(&home.join("Library/Caches/Microsoft Edge"))
+        );
+        assert!(approved.skipped.is_empty());
+    }
+
+    #[test]
     fn hints_cleaner_clean_with_sub_cleans_only_that_entry() {
         // --sub / the TUI's sub-target selection: only the named entry is
         // cleaned, the other candidate survives.

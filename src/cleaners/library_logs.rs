@@ -301,8 +301,6 @@ impl Cleaner for LibraryLogsCleaner {
                 return Ok(CleanResult::empty(self.name()));
             }
             if dry_run {
-                // The trash claim matches what the
-                // ledger run below would resolve from opts.trash_mode.
                 let bytes_freed = selected.iter().map(|e| e.size).sum();
                 return Ok(CleanResult::freed(
                     self.name(),
@@ -319,9 +317,6 @@ impl Cleaner for LibraryLogsCleaner {
 
         if dry_run {
             self.print_dry_run(&entries);
-            // The plan's bytes ride the result for the
-            // web/GUI previews; the trash claim matches the ledger run
-            // (delete_entries with opts.trash_mode).
             let items: Vec<(std::path::PathBuf, u64)> =
                 entries.iter().map(|e| (e.path.clone(), e.size)).collect();
             return Ok(crate::trash::planned_result(

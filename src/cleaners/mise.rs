@@ -269,8 +269,6 @@ impl MiseCleaner {
                     crate::format::format_bytes(*size)
                 );
             }
-            // The plan's bytes ride the result for the
-            // web/GUI previews; the trash claim matches the ledger run.
             return Ok(crate::trash::planned_result(
                 self.name(),
                 &items,

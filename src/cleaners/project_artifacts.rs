@@ -186,8 +186,6 @@ impl ProjectArtifactsCleaner {
             for (path, _) in &items {
                 println!("[dry-run] would remove: {}", path.display());
             }
-            // The plan's bytes ride the result for the
-            // web/GUI previews; the trash claim matches the ledger run.
             return Ok(crate::trash::planned_result(
                 self.name(),
                 &items,

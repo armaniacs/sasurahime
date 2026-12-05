@@ -407,7 +407,7 @@ pub fn planned_result(
     crate::cleaner::CleanResult {
         name,
         bytes_freed: items.iter().map(|(_, size)| size).sum(),
-        uses_trash,
+        uses_trash: uses_trash && !items.is_empty(),
         skipped: Vec::new(),
     }
 }
@@ -866,9 +866,9 @@ mod tests {
 
     #[test]
     fn planned_result_empty_items_is_a_zero_result() {
-        let r = planned_result("plan-test", &[], false);
+        let r = planned_result("plan-test", &[], true);
         assert_eq!(r.bytes_freed, 0);
-        assert!(!r.uses_trash);
+        assert!(!r.uses_trash, "an empty plan claims no Trash");
         assert!(r.skipped.is_empty());
     }
 

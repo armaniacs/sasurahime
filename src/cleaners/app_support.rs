@@ -275,6 +275,12 @@ enum AppState {
     Blocked(String),
 }
 
+enum QuitGate {
+    Ready,
+    NeedsQuit(&'static HintEntry),
+    Blocked(String),
+}
+
 pub struct AppSupportCleaner {
     home: PathBuf,
     runner: Box<dyn CommandRunner>,
@@ -458,28 +464,80 @@ impl AppSupportCleaner {
         Ok(approved)
     }
 
-    fn prepare_app(
+    /// Read-only: the one judgment of whether an app's caches may be deleted,
+    /// shared by the real run and the dry-run plan.
+    fn quit_gate(
         &self,
         target: &'static AppSupportTarget,
         approved: &HashSet<&'static str>,
-    ) -> AppState {
+    ) -> QuitGate {
         let Some(entry) = hint_entry(target) else {
-            return AppState::Blocked("no hint entry".to_string());
+            return QuitGate::Blocked("no hint entry".to_string());
         };
         let up = entry
             .process_name
             .map(|n| is_running(n, self.runner.as_ref()))
             .unwrap_or(false);
         if !up {
-            return AppState::Ready;
+            QuitGate::Ready
+        } else if approved.contains(target.hint_name) {
+            QuitGate::NeedsQuit(entry)
+        } else {
+            QuitGate::Blocked(format!("{} is running", target.hint_name))
         }
-        if !approved.contains(target.hint_name) {
-            return AppState::Blocked(format!("{} is running", target.hint_name));
+    }
+
+    fn prepare_app(
+        &self,
+        target: &'static AppSupportTarget,
+        approved: &HashSet<&'static str>,
+    ) -> AppState {
+        match self.quit_gate(target, approved) {
+            QuitGate::Ready => AppState::Ready,
+            QuitGate::Blocked(reason) => AppState::Blocked(reason),
+            QuitGate::NeedsQuit(entry) => {
+                match quit_app_and_wait(
+                    entry,
+                    self.runner.as_ref(),
+                    crate::hint::QUIT_POLL_INTERVAL,
+                ) {
+                    Ok(()) => AppState::Quit,
+                    Err(e) => AppState::Blocked(format!("{e}")),
+                }
+            }
         }
-        match quit_app_and_wait(entry, self.runner.as_ref(), crate::hint::QUIT_POLL_INTERVAL) {
-            Ok(()) => AppState::Quit,
-            Err(e) => AppState::Blocked(format!("{e}")),
+    }
+
+    /// The dry-run twin of [`Self::apply_selection`]: same skip judgments, no
+    /// quit, no deletion.
+    fn plan_selection(
+        &self,
+        selected: &[Candidate],
+        quit_approved: &HashSet<&'static str>,
+        mode: crate::trash::TrashMode,
+    ) -> CleanResult {
+        let base = self.base();
+        let mut items: Vec<(std::path::PathBuf, u64)> = Vec::new();
+        let mut skipped = Vec::new();
+        for cand in selected {
+            let blocked = match self.quit_gate(cand.target, quit_approved) {
+                QuitGate::Blocked(reason) => Some(reason),
+                _ => resolve_allowed(&base, cand.target, cand.sub)
+                    .err()
+                    .map(|e| e.to_string()),
+            };
+            match blocked {
+                Some(reason) => skipped.push(SkippedEntry {
+                    path: cand.path.clone(),
+                    reason: SkipCause::Planned(reason),
+                }),
+                None => items.push((cand.path.clone(), cand.size)),
+            }
         }
+        let mut result =
+            crate::trash::planned_result(NAME, &items, mode == crate::trash::TrashMode::Trash);
+        result.skipped = skipped;
+        result
     }
 
     /// Deletes the selected candidates. The paths come from `resolve_allowed`,
@@ -589,9 +647,6 @@ impl AppSupportCleaner {
         let cands = scan_candidates(&base, self.min_app_bytes);
         if dry_run {
             self.print_dry_run(&cands);
-            // The plan's bytes ride the result for the
-            // web/GUI previews; the trash claim matches the ledger run
-            // (delete_entries with this mode).
             let items: Vec<(std::path::PathBuf, u64)> =
                 cands.iter().map(|c| (c.path.clone(), c.size)).collect();
             return Ok(crate::trash::planned_result(
@@ -750,17 +805,6 @@ impl Cleaner for AppSupportCleaner {
             if selected.is_empty() {
                 return Ok(CleanResult::empty(NAME));
             }
-            if dry_run {
-                // The trash claim matches what the
-                // ledger run below (apply_selection → seam) would resolve
-                // from opts.trash_mode.
-                let bytes_freed = selected.iter().map(|c| c.size).sum();
-                return Ok(CleanResult::freed(
-                    NAME,
-                    bytes_freed,
-                    opts.trash_mode == crate::trash::TrashMode::Trash,
-                ));
-            }
             let approved: HashSet<&'static str> = selected
                 .iter()
                 .filter_map(|c| {
@@ -771,6 +815,9 @@ impl Cleaner for AppSupportCleaner {
                         .then_some(c.target.hint_name)
                 })
                 .collect();
+            if dry_run {
+                return Ok(self.plan_selection(&selected, &approved, opts.trash_mode));
+            }
             return self.apply_selection(&selected, &approved, reporter, opts.trash_mode);
         }
         self.clean_with_mode(dry_run, reporter, opts.trash_mode)
@@ -1465,6 +1512,43 @@ mod tests {
         );
         assert!(base.join("Slack/Cache/a.bin").exists());
         assert!(fake.calls().is_empty(), "calls: {:?}", fake.calls());
+    }
+
+    fn dry_run_selection(approved: Vec<String>) -> (CleanResult, u64, Vec<String>) {
+        let tmp = TempDir::new().unwrap();
+        let base = base_of(&tmp);
+        put(&base, "Slack/Cache/a.bin", 10_000);
+        let size = crate::format::dir_size(&base.join("Slack/Cache"));
+        let fake = Fake::with_running(&["Slack"]);
+        let c = cleaner_for(&tmp, &fake);
+        let items = c.selectable_items().unwrap();
+        let opts = CleanOptions {
+            selected_items: Some(items.into_iter().map(|i| i.id).collect()),
+            approved_confirmations: approved,
+            ..Default::default()
+        };
+        let r = c.clean(true, &DeepSuppressReporter, &opts).unwrap();
+        assert!(base.join("Slack/Cache/a.bin").exists());
+        (r, size, fake.calls())
+    }
+
+    #[test]
+    fn dry_run_selection_skips_an_unapproved_running_app() {
+        let (r, _, calls) = dry_run_selection(vec![]);
+        assert_eq!(r.bytes_freed, 0);
+        assert!(!r.uses_trash);
+        assert_eq!(r.skipped.len(), 1);
+        assert!(r.skipped[0].reason.is_planned());
+        assert_eq!(r.exit_code(), 0);
+        assert!(calls.iter().all(|c| c.starts_with("pgrep")), "{calls:?}");
+    }
+
+    #[test]
+    fn dry_run_selection_plans_an_approved_running_app_without_quitting_it() {
+        let (r, size, calls) = dry_run_selection(vec!["app_support_quit:Slack".to_string()]);
+        assert_eq!(r.bytes_freed, size);
+        assert!(r.skipped.is_empty());
+        assert!(calls.iter().all(|c| c.starts_with("pgrep")), "{calls:?}");
     }
 
     #[test]
@@ -2388,7 +2472,7 @@ mod tests {
         let reqs_code_only = cl.web_confirmations(Some(&["Code/Cache".into()]), None);
         assert!(reqs_code_only.is_empty());
 
-        // Dry run computes selected bytes without quitting.
+        // Dry run plans what the real run below would delete, without quitting.
         let dry_opts = CleanOptions {
             selected_items: Some(vec!["Slack/Cache".into(), "Code/Cache".into()]),
             trash_mode: crate::trash::TrashMode::Permanent,
@@ -2397,7 +2481,8 @@ mod tests {
         let dry = cl
             .clean(true, &crate::progress::DeepSuppressReporter, &dry_opts)
             .unwrap();
-        assert_eq!(dry.bytes_freed, expected_slack + expected_code);
+        assert_eq!(dry.bytes_freed, expected_code);
+        assert_eq!(dry.skipped.len(), 1);
         assert!(base.join("Slack/Cache").exists());
         assert!(base.join("Code/Cache").exists());
 

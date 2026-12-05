@@ -245,6 +245,24 @@ pub fn split_running(selected: Vec<CacheEntry>) -> (Vec<CacheEntry>, Vec<Skipped
     (to_delete, skipped)
 }
 
+fn planned_with_skips(
+    to_delete: &[CacheEntry],
+    skipped: Vec<SkippedEntry>,
+    mode: crate::trash::TrashMode,
+) -> CleanResult {
+    let items: Vec<(PathBuf, u64)> = to_delete.iter().map(|e| (e.path.clone(), e.size)).collect();
+    let mut result = crate::trash::planned_result(
+        "library-caches",
+        &items,
+        mode == crate::trash::TrashMode::Trash,
+    );
+    result.skipped = skipped
+        .into_iter()
+        .map(SkippedEntry::into_planned)
+        .collect();
+    result
+}
+
 pub struct LibraryCachesCleaner {
     pub home: PathBuf,
     pub runner: Box<dyn CommandRunner>,
@@ -360,27 +378,18 @@ impl LibraryCachesCleaner {
             .collect();
 
         if dry_run {
+            let (to_delete, skipped) = split_running(deletable);
             println!(
                 "\n[library-caches] dry-run: {} deletable known cache(s)",
-                deletable.len()
+                to_delete.len()
             );
-            for e in &deletable {
+            for e in &to_delete {
                 println!("  would remove: {}", e.path.display());
             }
-            // The plan's bytes ride the result for the
-            // web/GUI previews. Running apps are split out exactly like the
-            // delete path below — a skipped entry is never planned as freed
-            // — and the trash claim matches the ledger run.
-            let (to_delete, skipped) = split_running(deletable);
-            let items: Vec<(std::path::PathBuf, u64)> =
-                to_delete.iter().map(|e| (e.path.clone(), e.size)).collect();
-            let mut planned = crate::trash::planned_result(
-                self.name(),
-                &items,
-                mode == crate::trash::TrashMode::Trash,
-            );
-            planned.skipped = skipped;
-            return Ok(planned);
+            for s in &skipped {
+                println!("  would skip: {} ({})", s.path.display(), s.reason);
+            }
+            return Ok(planned_with_skips(&to_delete, skipped, mode));
         }
         if deletable.is_empty() {
             println!("\n[library-caches] no deletable known caches");
@@ -491,15 +500,7 @@ impl Cleaner for LibraryCachesCleaner {
             }
             let (to_delete, mut skipped) = split_running(selected);
             if dry_run {
-                // The trash claim matches what the
-                // ledger run below would resolve from opts.trash_mode.
-                let bytes_freed = to_delete.iter().map(|e| e.size).sum();
-                return Ok(CleanResult {
-                    name: self.name(),
-                    bytes_freed,
-                    uses_trash: opts.trash_mode == crate::trash::TrashMode::Trash,
-                    skipped,
-                });
+                return Ok(planned_with_skips(&to_delete, skipped, opts.trash_mode));
             }
             let mut result = self.delete_entries(&to_delete, reporter, opts.trash_mode)?;
             result.skipped.append(&mut skipped);

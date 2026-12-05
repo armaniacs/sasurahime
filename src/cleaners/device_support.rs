@@ -126,9 +126,7 @@ impl Cleaner for DeviceSupportCleaner {
         // The shared delete loop owns the per-entry contracts (progress,
         // skip classification, freed sums). Sizes are measured here, once
         // per path, the same way the old inline loop measured them. The
-        // mode is the resolved deletion mode from the caller. The items are
-        // built before the dry-run branch: the dry-run plan reports their
-        // sum.
+        // mode is the resolved deletion mode from the caller.
         let items: Vec<(std::path::PathBuf, u64)> = to_delete
             .iter()
             .map(|p| (p.to_path_buf(), dir_size(p)))

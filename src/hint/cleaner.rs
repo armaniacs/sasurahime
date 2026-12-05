@@ -293,6 +293,24 @@ impl KnownAppHintsCleaner {
     /// decision is "is it running now", never the offer-time flag. An
     /// entry without a process_name skips the pgrep entirely and is never
     /// running.
+    /// The skip for an item selection whose running app has no approved quit.
+    fn unconfirmed_skip(&self, hint: &ProcessHint, opts: &CleanOptions) -> Option<SkippedEntry> {
+        if opts.selected_items.is_none() || !hint.running || hint.entry.quit_app.is_none() {
+            return None;
+        }
+        let req_id = format!("hints_quit:{}", hint.entry.display_name);
+        if opts.approved_confirmations.contains(&req_id) {
+            return None;
+        }
+        Some(SkippedEntry {
+            path: base_path(&self.home, hint.entry.base_dir),
+            reason: SkipCause::Reason(format!(
+                "{} is running: confirmation required",
+                hint.entry.display_name
+            )),
+        })
+    }
+
     fn static_sub_hint(&self, name: &str) -> Option<ProcessHint> {
         let entry = find_known_entry(name)?;
         let base = base_path(&self.home, entry.base_dir);
@@ -490,15 +508,15 @@ impl Cleaner for KnownAppHintsCleaner {
         let mut summary = CleanResult::empty(self.name());
 
         // The top safety contract inside the cleaner too: a dry run never
-        // reaches the quit/delete/relaunch seam — it lists what would be
-        // cleaned. The plan's bytes ride the result so
-        // the web/GUI previews report a real estimate; the trash claim
-        // matches what the ledger run below (auto_clean_hint →
-        // delete_entries with opts.trash_mode) would resolve. The dry-run
-        // return above keeps the `summary.uses_trash |=` loop from ever
-        // seeing a dry-run result.
+        // reaches the quit/delete/relaunch seam. Returning here also keeps
+        // the `summary.uses_trash |=` loop from ever seeing a dry-run result.
         if dry_run {
             for hint in &selected {
+                if let Some(skip) = self.unconfirmed_skip(hint, opts) {
+                    eprintln!("[dry-run] would skip: {}", skip.reason);
+                    summary.skipped.push(skip.into_planned());
+                    continue;
+                }
                 let size_str = format_bytes(hint.size_bytes);
                 let paths = hint_paths_display(&self.home, hint.entry);
                 if hint.running {
@@ -512,27 +530,17 @@ impl Cleaner for KnownAppHintsCleaner {
                         hint.entry.display_name
                     );
                 }
+                summary.bytes_freed += hint.size_bytes;
             }
-            let bytes_freed = selected.iter().map(|h| h.size_bytes).sum();
-            summary.bytes_freed = bytes_freed;
             summary.uses_trash =
-                bytes_freed > 0 && opts.trash_mode == crate::trash::TrashMode::Trash;
+                summary.bytes_freed > 0 && opts.trash_mode == crate::trash::TrashMode::Trash;
             return Ok(summary);
         }
 
         for hint in &selected {
-            if opts.selected_items.is_some() && hint.running && hint.entry.quit_app.is_some() {
-                let req_id = format!("hints_quit:{}", hint.entry.display_name);
-                if !opts.approved_confirmations.iter().any(|c| c == &req_id) {
-                    summary.skipped.push(SkippedEntry {
-                        path: base_path(&self.home, hint.entry.base_dir),
-                        reason: SkipCause::Reason(format!(
-                            "{} is running: confirmation required",
-                            hint.entry.display_name
-                        )),
-                    });
-                    continue;
-                }
+            if let Some(skip) = self.unconfirmed_skip(hint, opts) {
+                summary.skipped.push(skip);
+                continue;
             }
             match auto_clean_hint(
                 hint,
@@ -963,7 +971,8 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(dry.bytes_freed, expected_lm);
+        assert_eq!(dry.bytes_freed, 0);
+        assert_eq!(dry.skipped.len(), 1);
         assert!(lm_dir.exists());
 
         let empty = cleaner

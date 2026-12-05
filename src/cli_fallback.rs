@@ -191,10 +191,8 @@ pub fn clean_cli_or_fallback(
             dir.display(),
             crate::format::format_bytes(size)
         );
-        // The fallback delete is file-origin (the seam
-        // below), so the plan's bytes ride the result for the web/GUI
-        // previews; the trash claim matches the ledger run. The CLI-tool
-        // branch above stays the not-computed empty().
+        // Only this file-origin path can size its plan; the tool branch stays at
+        // the not-computed 0.
         return Ok(crate::trash::planned_result(
             name,
             &[(dir.to_path_buf(), size)],
@@ -326,10 +324,8 @@ mod tests {
 
     #[test]
     fn clean_threads_the_reporter_into_the_ledger() {
-        // The fallback delete rides the delete ledger: progress_init carries
-        // the label and items.len() (PBI 68) and the deletion ticks. Before
-        // the ledger migration the reporter had no path into the fallback
-        // branch, so the progress tick was structurally absent.
+        // Only this file-origin path can size its plan; the tool branch stays at
+        // the not-computed 0.
         let tmp = tempfile::TempDir::new().unwrap();
         let dir = tmp.path().join("cache");
         std::fs::create_dir_all(&dir).unwrap();

@@ -318,9 +318,6 @@ impl Cleaner for XcodeCleaner {
                         "[dry-run] would remove: {label}/{entry_name} ({})",
                         crate::format::format_bytes(*size)
                     );
-                    // The whole plan rides the result
-                    // (not just the web-selected subset), so every preview
-                    // reports a real estimate.
                     total_freed += *size;
                 }
                 continue;
@@ -342,9 +339,6 @@ impl Cleaner for XcodeCleaner {
         }
 
         if dry_run {
-            // The planned claim matches what the ledger
-            // runs above would resolve from opts.trash_mode — never a
-            // fabricated `false` just because nothing was deleted yet.
             uses_trash = total_freed > 0 && opts.trash_mode == crate::trash::TrashMode::Trash;
         }
 

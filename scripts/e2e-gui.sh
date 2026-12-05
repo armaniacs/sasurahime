@@ -35,6 +35,10 @@ echo "e2e-gui: run-gate pin test passed"
 node "$ROOT_DIR/scripts/check-gui-preview-summary.mjs" || fail "preview-summary pin test failed"
 echo "e2e-gui: preview-summary pin test passed"
 
+# 1d. Web preview wording pin test.
+node "$ROOT_DIR/scripts/check-web-preview-text.mjs" || fail "web preview-text pin test failed"
+echo "e2e-gui: web preview-text pin test passed"
+
 # 2. GUI backend unit tests.
 cargo test -p sasurahime-gui --manifest-path "$ROOT_DIR/Cargo.toml" || fail "gui tests failed"
 echo "e2e-gui: cargo test -p sasurahime-gui passed"
