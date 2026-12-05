@@ -856,9 +856,10 @@ export function renderStep3Card() {
     const left = el("div", null, "row");
     left.appendChild(el("strong", entry.label));
     const view =
-      entry.status === "done" && typeof entry.freedBytes === "number"
+      entry.fetchFailed || (entry.status === "done" && typeof entry.freedBytes === "number")
         ? jobOutcomeView(
             {
+              fetchFailed: entry.fetchFailed,
               usesTrash: entry.usesTrash,
               removal: entry.removal,
               failedCount: entry.skipped,
@@ -996,6 +997,7 @@ async function runBatchConfirm(candidates, statusBox, approvedIds) {
         skipped,
         usesTrash,
         removal,
+        fetchFailed: Boolean(fetchError),
         skippedDetails,
         errorSummary,
         sudoCommands,
@@ -1003,11 +1005,15 @@ async function runBatchConfirm(candidates, statusBox, approvedIds) {
           fetchError || (ok ? null : errorSummary ? errorSummary.message : T.jobFailed),
       });
       if (!ok) {
-        line.textContent = cand.label + " ― " + T.batchFailed;
+        line.textContent =
+          cand.label + " ― " + (fetchError ? T.resultUnavailable : T.batchFailed);
         return { entries, stoppedAt: cand };
       }
-      const view = jobOutcomeView({ usesTrash, removal, failedCount: skipped }, T);
-      line.textContent = cand.label + " ― " + (fetchError ? T.jobSettled : view.line);
+      const view = jobOutcomeView(
+        { usesTrash, removal, failedCount: skipped, fetchFailed: Boolean(fetchError) },
+        T
+      );
+      line.textContent = cand.label + " ― " + view.line;
     } catch (e) {
       line.textContent = cand.label + " ― " + T.batchFailed + " (" + errorText(e) + ")";
       entries.push({

@@ -183,7 +183,11 @@ pub fn auto_clean_hint(
     // Only a running app is relaunched: the non-running path never had a
     // quit or relaunch step.
     if hint.running {
-        relaunch_app(entry, runner)?;
+        // The deletion already happened, so a relaunch that cannot start must
+        // not discard its result.
+        if let Err(e) = relaunch_app(entry, runner) {
+            eprintln!("  failed to relaunch {}: {e}", entry.display_name);
+        }
     }
     Ok(result)
 }

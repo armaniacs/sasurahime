@@ -251,10 +251,13 @@ pub enum DeletionOutcome {
         /// Whether the resolved mode moved the entry to the Trash.
         uses_trash: bool,
     },
-    /// The entry was NOT deleted: the seam classified the failure as
+    /// The entry is still there: the seam classified the failure as
     /// skippable (a refused trash move, a permission denial, a busy
-    /// target).
-    Skipped(crate::cleaner::DeleteError),
+    /// target). The [`crate::cleaner::Removal`] tells whether part of it
+    /// was removed anyway.
+    Skipped(crate::cleaner::DeleteError, crate::cleaner::Removal),
+    /// A fatal seam failure, with what is known about a partial removal.
+    Failed(anyhow::Error, crate::cleaner::Removal),
     /// The entry was NOT deleted, with a prose reason (a failed CLI
     /// deletion such as `ollama rm`).
     SkippedReason(String),
@@ -271,12 +274,96 @@ pub fn seam_delete(
     mode: TrashMode,
 ) -> impl FnMut(&Path, u64) -> Result<DeletionOutcome> + '_ {
     move |path: &Path, _size: u64| {
-        let outcome = safe_delete(runner, path, mode)?;
-        match outcome.skip_reason {
-            None => Ok(DeletionOutcome::Deleted {
-                uses_trash: outcome.uses_trash,
-            }),
-            Some(reason) => Ok(DeletionOutcome::Skipped(reason)),
+        // Only a permanent directory removal can fail half way. A Trash move
+        // is a single `trashItemAtURL` call on the entry itself, so its
+        // failure counts as nothing removed. The scope predicates keep the
+        // walk away from paths the seam is going to refuse.
+        let before = (mode == TrashMode::Permanent
+            && crate::safety::is_safe_delete_target(path)
+            && !matches!(
+                crate::safety::symlink_scope_below_home(path),
+                crate::safety::SymlinkScope::Rejected
+            ))
+        .then(|| TreeSnapshot::take(path));
+        let removal = || {
+            before
+                .as_ref()
+                .map_or(crate::cleaner::Removal::Nothing, TreeSnapshot::removal)
+        };
+        match safe_delete(runner, path, mode) {
+            Ok(outcome) => match outcome.skip_reason {
+                None => Ok(DeletionOutcome::Deleted {
+                    uses_trash: outcome.uses_trash,
+                }),
+                Some(reason) => Ok(DeletionOutcome::Skipped(reason, removal())),
+            },
+            Err(err) => Ok(DeletionOutcome::Failed(err, removal())),
+        }
+    }
+}
+
+/// The entries of a directory tree as listed before a permanent removal, so a
+/// failed removal can be checked for what it already deleted. Bytes cannot
+/// tell: the removed entries may all be empty.
+struct TreeSnapshot {
+    entries: Vec<std::path::PathBuf>,
+    /// False when some part of the tree could not be listed.
+    complete: bool,
+}
+
+impl TreeSnapshot {
+    /// Symlinks are listed but never followed, matching `remove_dir_all`.
+    /// Anything but a real directory is removed in one step and lists nothing.
+    fn take(root: &Path) -> Self {
+        let mut snapshot = Self {
+            entries: Vec::new(),
+            complete: true,
+        };
+        match fs::symlink_metadata(root) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return snapshot,
+            Err(e) => {
+                snapshot.complete = e.kind() == std::io::ErrorKind::NotFound;
+                return snapshot;
+            }
+        }
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            let Ok(listing) = fs::read_dir(&dir) else {
+                snapshot.complete = false;
+                continue;
+            };
+            for entry in listing {
+                let Ok(entry) = entry else {
+                    snapshot.complete = false;
+                    continue;
+                };
+                match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => pending.push(entry.path()),
+                    Ok(_) => {}
+                    Err(_) => snapshot.complete = false,
+                }
+                snapshot.entries.push(entry.path());
+            }
+        }
+        snapshot
+    }
+
+    fn removal(&self) -> crate::cleaner::Removal {
+        let mut verified = self.complete;
+        for path in &self.entries {
+            match fs::symlink_metadata(path) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return crate::cleaner::Removal::Something;
+                }
+                Err(_) => verified = false,
+            }
+        }
+        if verified {
+            crate::cleaner::Removal::Nothing
+        } else {
+            crate::cleaner::Removal::Unknown
         }
     }
 }
@@ -312,12 +399,19 @@ pub fn delete_ledger(
 ) -> crate::cleaner::CleanResult {
     let mut freed: u64 = 0;
     let mut uses_trash = false;
-    let mut removed_any = false;
+    let mut removal = crate::cleaner::Removal::Nothing;
     let mut skipped = Vec::new();
     reporter.progress_init(label, items.len());
     for (i, (path, size)) in items.iter().enumerate() {
         reporter.progress_tick(path, i + 1, *size);
         let outcome = match delete(path, *size) {
+            Ok(DeletionOutcome::Failed(err, partial)) => {
+                removal = removal.merge(partial);
+                Err(err)
+            }
+            other => other,
+        };
+        let outcome = match outcome {
             Ok(outcome) => outcome,
             // A fatal per-item error (e.g. the path vanished between scan
             // and delete) must not abort the whole run: report it and
@@ -336,7 +430,7 @@ pub fn delete_ledger(
                 // OR-in only when the deletion actually happened: a skipped
                 // move never claims Trash (PBI 43).
                 uses_trash |= used;
-                removed_any = true;
+                removal = crate::cleaner::Removal::Something;
                 freed += size;
                 println!(
                     "[{label}] removed: {} (freed {})",
@@ -344,13 +438,15 @@ pub fn delete_ledger(
                     crate::format::format_bytes(*size)
                 );
             }
-            DeletionOutcome::Skipped(reason) => {
+            DeletionOutcome::Skipped(reason, partial) => {
+                removal = removal.merge(partial);
                 eprintln!("[{label}] error removing {}: {reason}", path.display());
                 skipped.push(crate::cleaner::SkippedEntry {
                     path: path.clone(),
                     reason: crate::cleaner::SkipCause::Delete(reason),
                 });
             }
+            DeletionOutcome::Failed(..) => unreachable!("folded into the error arm above"),
             DeletionOutcome::SkippedReason(reason) => {
                 eprintln!("[{label}] error removing {}: {reason}", path.display());
                 skipped.push(crate::cleaner::SkippedEntry {
@@ -365,7 +461,7 @@ pub fn delete_ledger(
         name: label,
         bytes_freed: freed,
         uses_trash,
-        removal: crate::cleaner::Removal::counted(removed_any),
+        removal,
         skipped,
     }
 }
@@ -875,6 +971,75 @@ mod tests {
         assert_eq!(partial.removal, crate::cleaner::Removal::Something);
         let failed = run(&[(vanished, 0)]);
         assert_eq!(failed.removal, crate::cleaner::Removal::Nothing);
+    }
+
+    /// Runs one permanent ledger deletion over `root` after applying the
+    /// `(dir, mode)` permission changes, restoring them afterwards.
+    fn permanent_delete_with_modes(
+        root: &Path,
+        modes: &[(&Path, u32)],
+    ) -> crate::cleaner::CleanResult {
+        use std::os::unix::fs::PermissionsExt as _;
+        let set = |dir: &Path, mode: u32| {
+            fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        for (dir, mode) in modes {
+            set(dir, *mode);
+        }
+        let runner = crate::test_helpers::MockRunner::new().with_success("chflags");
+        let result = delete_entries(
+            "loop-test",
+            &runner,
+            &crate::progress::DeepSuppressReporter,
+            TrashMode::Permanent,
+            &[(root.to_path_buf(), 0)],
+        );
+        for (dir, _) in modes.iter().rev() {
+            set(dir, 0o755);
+        }
+        result
+    }
+
+    #[test]
+    fn failed_permanent_delete_that_removed_an_empty_child_reports_a_removal() {
+        // The read-only root keeps `sub` in place, but `sub` itself is
+        // writable, so its file is gone by the time the removal fails.
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("root");
+        let sub = root.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("empty"), b"").unwrap();
+        let r = permanent_delete_with_modes(&root, &[(&root, 0o500)]);
+        assert!(sub.exists());
+        assert!(!sub.join("empty").exists());
+        assert_eq!(r.bytes_freed, 0);
+        assert_eq!(r.skipped.len(), 1);
+        assert_eq!(r.removal, crate::cleaner::Removal::Something);
+    }
+
+    #[test]
+    fn failed_permanent_delete_with_every_entry_intact_reports_nothing_removed() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("kept"), b"x").unwrap();
+        let r = permanent_delete_with_modes(&root, &[(&root, 0o500)]);
+        assert!(root.join("kept").exists());
+        assert_eq!(r.skipped.len(), 1);
+        assert_eq!(r.removal, crate::cleaner::Removal::Nothing);
+    }
+
+    #[test]
+    fn failed_permanent_delete_with_an_unlistable_child_is_unknown() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("root");
+        let sub = root.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("hidden"), b"x").unwrap();
+        let r = permanent_delete_with_modes(&root, &[(&sub, 0o000), (&root, 0o500)]);
+        assert!(sub.join("hidden").exists());
+        assert_eq!(r.skipped.len(), 1);
+        assert_eq!(r.removal, crate::cleaner::Removal::Unknown);
     }
 
     #[test]

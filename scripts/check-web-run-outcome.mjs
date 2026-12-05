@@ -41,6 +41,16 @@ for (const removal of ["unknown", undefined]) {
   });
 }
 
+// A result that could not be fetched claims neither completion nor progress.
+assert.deepEqual(job({ removal: "unknown", fetchFailed: true }), {
+  kind: "unavailable",
+  badge: { label: "結果を取得できませんでした", cls: "status status-warn" },
+  showFreed: false,
+  method: null,
+  failedText: null,
+  line: "結果を取得できませんでした",
+});
+
 // Everything succeeded: no badge override, method or failure count.
 assert.deepEqual(job({ removal: "something" }), {
   kind: "success",

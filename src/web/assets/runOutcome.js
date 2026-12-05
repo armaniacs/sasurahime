@@ -28,7 +28,18 @@ function failureLabel(kind, labels) {
   return kind === "partial" ? labels.deletePartial : labels.deleteSomeFailed;
 }
 
-export function jobOutcomeView({ usesTrash, removal, failedCount }, labels) {
+export function jobOutcomeView({ usesTrash, removal, failedCount, fetchFailed }, labels) {
+  // Without the finished job, nothing is known about its outcome.
+  if (fetchFailed) {
+    return {
+      kind: "unavailable",
+      badge: { label: labels.resultUnavailable, cls: "status status-warn" },
+      showFreed: false,
+      method: null,
+      failedText: null,
+      line: labels.resultUnavailable,
+    };
+  }
   const kind = outcomeKind(failedCount, removal);
   if (kind === "success") {
     return {

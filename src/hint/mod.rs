@@ -535,6 +535,42 @@ mod tests {
     }
 
     #[test]
+    fn auto_clean_keeps_the_result_when_relaunch_cannot_start() {
+        struct NoOpen(RecordingRunner);
+        impl CommandRunner for NoOpen {
+            fn run(&self, program: &str, args: &[&str]) -> Result<Output> {
+                if program == "open" {
+                    anyhow::bail!("open cannot start");
+                }
+                self.0.run(program, args)
+            }
+            fn exists(&self, program: &str) -> bool {
+                self.0.exists(program)
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        make_dirs(home, BaseDir::AppSupport, &["Code/Cache"]);
+        let hint = ProcessHint {
+            entry: &VSCODE_ENTRY,
+            size_bytes: 600 * 1024 * 1024,
+            running: true,
+        };
+
+        let result = auto_clean_hint(
+            &hint,
+            home,
+            &NoOpen(RecordingRunner::new(&["Code"], 1)),
+            crate::trash::TrashMode::Permanent,
+            TEST_POLL,
+        )
+        .expect("the deletion result must survive");
+        assert_eq!(result.removal, crate::cleaner::Removal::Something);
+        assert!(!home.join("Library/Application Support/Code/Cache").exists());
+    }
+
+    #[test]
     fn auto_clean_skips_relaunch_for_slack() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path();

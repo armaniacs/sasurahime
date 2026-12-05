@@ -189,6 +189,7 @@ export const T = {
   jobFailed: "ジョブに失敗しました。",
   deleteFailed: "削除できませんでした",
   deletePartial: "一部失敗",
+  resultUnavailable: "結果を取得できませんでした",
   deleteSomeFailed: "削除できなかった項目があります",
   jobSettled: "実行が終了しました。結果を確認しています...",
   failedCountPrefix: "失敗 ",
