@@ -1831,6 +1831,14 @@ fn run_clean_flow(
     Ok(())
 }
 
+/// Web UI deprecation notice (PBI 2026-12-05-15, phase 1): printed to
+/// STDERR at `web` startup. STDOUT stays untouched so `--json` output and
+/// pipes keep working. Task 2 wires the single `eprintln!` at the
+/// `run_web_flow` entry (and removes the `allow(dead_code)` below); the
+/// wording is pinned by unit test below.
+#[allow(dead_code)]
+pub(crate) const WEB_DEPRECATION_WARNING: &str = "warning: `sasurahime web` is deprecated and will be removed in a future release (将来のリリースで削除予定です). 代替手段として Tauri GUI アプリまたは CLI (`sasurahime scan` / `sasurahime clean`) をご利用ください.";
+
 /// The `web` flow: builds the loopback server state and blocks in `serve`
 /// until SIGINT. The clean seam mirrors `run_clean_flow`'s dispatch through
 /// the `clean_by_name` free function, so the TrashMode resolution and the
@@ -3303,5 +3311,46 @@ mod tests {
         .expect("apfs-snapshot thin dry-run through the seam must succeed");
         assert_eq!(result.name, "apfs-snapshot");
         assert_eq!(result.bytes_freed, 0);
+    }
+
+    // ── PBI 2026-12-05-15 Task 1: web UI deprecation warning (red) ──────
+
+    #[test]
+    fn web_deprecation_warning_text_pins_required_phrases() {
+        // Wording pin: the notice must name the future removal and point
+        // at the replacements (exact-equality, so any rewording is a
+        // deliberate, reviewed change). Locks the contract the E2E test
+        // asserts on the wire.
+        assert_eq!(
+            WEB_DEPRECATION_WARNING,
+            "warning: `sasurahime web` is deprecated and will be removed in a future release (将来のリリースで削除予定です). 代替手段として Tauri GUI アプリまたは CLI (`sasurahime scan` / `sasurahime clean`) をご利用ください."
+        );
+    }
+
+    #[test]
+    fn web_deprecation_warning_is_emitted_by_web_flow() {
+        // Wiring pin (red until Task 2): `run_web_flow` must reference the
+        // warning constant through an `eprintln!` (stderr-only: stdout
+        // carries scan JSON and must stay clean). Scoped to the flow body
+        // so the const definition and this pin's own source cannot
+        // self-match — the same region-slicing shape as the
+        // `clean_flow_opts_passing_keeps_the_documented_shape` pin.
+        let src = include_str!("main.rs");
+        let start = src
+            .find("fn run_web_flow(")
+            .expect("run_web_flow must stay the one web-arm flow");
+        let end = src[start + 1..]
+            .find("\nfn ")
+            .map(|i| start + 1 + i)
+            .unwrap_or(src.len());
+        let body = &src[start..end];
+        assert!(
+            body.contains("WEB_DEPRECATION_WARNING"),
+            "run_web_flow must reference WEB_DEPRECATION_WARNING (the stderr deprecation notice)"
+        );
+        assert!(
+            body.contains("eprintln!"),
+            "the web deprecation notice must go to stderr via eprintln!, never stdout"
+        );
     }
 }
