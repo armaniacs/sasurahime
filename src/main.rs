@@ -350,6 +350,7 @@ fn run_hint_flow(
         )?;
         aggregate.bytes_freed += result.bytes_freed;
         aggregate.uses_trash |= result.uses_trash;
+        aggregate.removal = aggregate.removal.merge(result.removal);
         aggregate.skipped.extend(result.skipped);
     }
     if aggregate.exit_code() == 1 {
@@ -1358,6 +1359,7 @@ mod tests {
                     name: "mock-cleaner",
                     bytes_freed: 100,
                     uses_trash: false,
+                    removal: sasurahime::cleaner::Removal::Something,
                     skipped: vec![sasurahime::cleaner::SkippedEntry {
                         path: std::path::PathBuf::from("/tmp/skipped-file"),
                         reason: sasurahime::cleaner::SkipCause::Reason(

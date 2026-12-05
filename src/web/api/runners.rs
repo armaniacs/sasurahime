@@ -114,6 +114,7 @@ fn finish_clean_outcome(
                             0,
                             0,
                             false,
+                            crate::cleaner::Removal::Unknown,
                             Vec::new(),
                             Some(summary.clone()),
                             Vec::new(),
@@ -144,6 +145,7 @@ fn finish_clean_outcome(
                     artifacts.freed,
                     artifacts.skipped,
                     result.uses_trash,
+                    result.removal,
                     artifacts.skipped_details,
                     None,
                     artifacts.sudo_commands,
@@ -704,6 +706,7 @@ mod tests {
                     name: "apfs-snapshot",
                     bytes_freed: 0,
                     uses_trash: false,
+                    removal: crate::cleaner::Removal::Nothing,
                     skipped: vec![SkippedEntry {
                         path: PathBuf::from("2026-05-10-120000"),
                         reason: SkipCause::Reason("must be root".to_string()),

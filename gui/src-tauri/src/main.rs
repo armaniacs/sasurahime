@@ -31,6 +31,7 @@ use sasurahime::web::api::{
 // throttling collector web's SSE stream uses, and the stored results keep the
 // web `ExploreStreamState`'s item shape (managed/unmanaged + latest-only
 // refusals).
+use sasurahime::cleaner::Removal;
 use sasurahime::skip_report::describe_skip;
 use sasurahime::web::jobs::{DigestCollector, ExploreItemView, ProgressDigest, SkippedDetail};
 use serde::{Deserialize, Serialize};
@@ -165,6 +166,7 @@ struct CleanResultDto {
     /// result's own value is hardcoded `false` and would mislabel every
     /// preview 「完全削除」.
     uses_trash: bool,
+    removal: Removal,
     dry_run: bool,
     skipped: Vec<SkippedDto>,
     confirmations: Vec<ConfirmationDto>,
@@ -286,6 +288,7 @@ struct ExploreCleanResultDto {
     dry_run: bool,
     freed_bytes: u64,
     uses_trash: bool,
+    removal: Removal,
     skipped_count: usize,
     skipped_details: Vec<SkippedDetail>,
     cleaned_paths: Vec<String>,
@@ -588,6 +591,7 @@ fn to_dto(
         name: result.name.to_string(),
         bytes_freed: result.bytes_freed,
         uses_trash: display_uses_trash(result, dry_run, config),
+        removal: result.removal,
         dry_run,
         skipped: result
             .skipped
@@ -865,6 +869,7 @@ struct ExploreCleanOutcome {
     preview_items: Vec<(String, u64)>,
     freed_bytes: u64,
     uses_trash: bool,
+    removal: Removal,
     skipped_count: usize,
     skipped_details: Vec<SkippedDetail>,
     cleaned_paths: Vec<String>,
@@ -932,6 +937,7 @@ fn explore_clean_sync(
                 .collect(),
             freed_bytes: 0,
             uses_trash: false,
+            removal: Removal::Nothing,
             skipped_count: 0,
             skipped_details: Vec::new(),
             cleaned_paths: Vec::new(),
@@ -950,6 +956,7 @@ fn explore_clean_sync(
         preview_items: Vec::new(),
         freed_bytes: executed.freed_bytes,
         uses_trash: executed.uses_trash,
+        removal: executed.removal,
         skipped_count: executed.skipped.len(),
         skipped_details: executed.skipped_details,
         cleaned_paths: executed.cleaned_display_paths,
@@ -1449,6 +1456,7 @@ async fn explore_clean(
         dry_run: false,
         freed_bytes: outcome.freed_bytes,
         uses_trash: outcome.uses_trash,
+        removal: outcome.removal,
         skipped_count: outcome.skipped_count,
         skipped_details: outcome.skipped_details,
         cleaned_paths: outcome.cleaned_paths,
@@ -1733,7 +1741,9 @@ mod tests {
                 reason: sasurahime::cleaner::SkipCause::Planned("running".to_string()),
             },
         ];
+        result.removal = Removal::Nothing;
         let dto = to_dto(&result, false, &Config::default(), Vec::new(), Vec::new());
+        assert_eq!(dto.removal, Removal::Nothing);
         assert!(dto.skipped[0].reason.contains("権限がない"));
         assert!(dto.skipped[0].advice.is_some());
         assert!(dto.skipped[0]

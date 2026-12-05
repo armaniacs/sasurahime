@@ -312,6 +312,7 @@ pub fn delete_ledger(
 ) -> crate::cleaner::CleanResult {
     let mut freed: u64 = 0;
     let mut uses_trash = false;
+    let mut removed_any = false;
     let mut skipped = Vec::new();
     reporter.progress_init(label, items.len());
     for (i, (path, size)) in items.iter().enumerate() {
@@ -335,6 +336,7 @@ pub fn delete_ledger(
                 // OR-in only when the deletion actually happened: a skipped
                 // move never claims Trash (PBI 43).
                 uses_trash |= used;
+                removed_any = true;
                 freed += size;
                 println!(
                     "[{label}] removed: {} (freed {})",
@@ -363,6 +365,7 @@ pub fn delete_ledger(
         name: label,
         bytes_freed: freed,
         uses_trash,
+        removal: crate::cleaner::Removal::counted(removed_any),
         skipped,
     }
 }
@@ -408,6 +411,7 @@ pub fn planned_result(
         name,
         bytes_freed: items.iter().map(|(_, size)| size).sum(),
         uses_trash: uses_trash && !items.is_empty(),
+        removal: crate::cleaner::Removal::Nothing,
         skipped: Vec::new(),
     }
 }
@@ -847,6 +851,30 @@ mod tests {
         assert_eq!(r.skipped.len(), 1, "the vanished entry is a skip");
         assert_eq!(r.skipped[0].path, a);
         assert!(!r.uses_trash, "a permanent resolve must never claim Trash");
+    }
+
+    #[test]
+    fn ledger_reports_a_zero_byte_permanent_removal() {
+        let tmp = TempDir::new().unwrap();
+        let (empty, vanished) = (tmp.path().join("empty"), tmp.path().join("vanished"));
+        fs::create_dir_all(&empty).unwrap();
+        let runner = crate::test_helpers::MockRunner::new().with_success("chflags");
+        let run = |items: &[(PathBuf, u64)]| {
+            delete_entries(
+                "loop-test",
+                &runner,
+                &crate::progress::DeepSuppressReporter,
+                TrashMode::Permanent,
+                items,
+            )
+        };
+        let partial = run(&[(empty.clone(), 0), (vanished.clone(), 0)]);
+        assert!(!empty.exists());
+        assert_eq!(partial.bytes_freed, 0);
+        assert_eq!(partial.skipped.len(), 1);
+        assert_eq!(partial.removal, crate::cleaner::Removal::Something);
+        let failed = run(&[(vanished, 0)]);
+        assert_eq!(failed.removal, crate::cleaner::Removal::Nothing);
     }
 
     #[test]

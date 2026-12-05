@@ -694,6 +694,7 @@ mod tests {
                 name: self.0,
                 bytes_freed: 0,
                 uses_trash: false,
+                removal: crate::cleaner::Removal::Unknown,
                 skipped: vec![crate::cleaner::SkippedEntry {
                     path: std::path::PathBuf::from("/tmp/locked-cache"),
                     reason: crate::cleaner::SkipCause::Delete(

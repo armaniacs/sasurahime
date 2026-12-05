@@ -275,6 +275,7 @@ impl Cleaner for XcodeCleaner {
         // OR-in across every deletion: the ledger's outcomes carry the
         // seam-resolved truth.
         let mut uses_trash = false;
+        let mut removal = crate::cleaner::Removal::Nothing;
         let mut all_skipped: Vec<crate::cleaner::SkippedEntry> = Vec::new();
 
         for sub in subs {
@@ -335,6 +336,7 @@ impl Cleaner for XcodeCleaner {
             );
             total_freed += result.bytes_freed;
             uses_trash |= result.uses_trash;
+            removal = removal.merge(result.removal);
             all_skipped.extend(result.skipped);
         }
 
@@ -346,6 +348,7 @@ impl Cleaner for XcodeCleaner {
             name: self.name(),
             bytes_freed: total_freed,
             uses_trash,
+            removal,
             skipped: all_skipped,
         })
     }

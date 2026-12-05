@@ -355,6 +355,7 @@ pub fn explore_clean_delete_items(matched: &[ExploreItemView]) -> Vec<(PathBuf, 
 pub struct ExploreCleanExecuted {
     pub freed_bytes: u64,
     pub uses_trash: bool,
+    pub removal: crate::cleaner::Removal,
     pub skipped: Vec<crate::cleaner::SkippedEntry>,
     pub skipped_details: Vec<crate::web::jobs::SkippedDetail>,
     /// Display paths of the entries actually deleted (skips excluded).
@@ -421,6 +422,7 @@ pub fn explore_clean_execute(
     ExploreCleanExecuted {
         freed_bytes: clean_result.bytes_freed,
         uses_trash: clean_result.uses_trash,
+        removal: clean_result.removal,
         skipped: clean_result.skipped,
         skipped_details,
         cleaned_display_paths,
@@ -612,6 +614,7 @@ pub(super) fn handle_explore_clean(req: &RawRequest, state: &AppState) -> RawRes
             "dry_run": false,
             "freed_bytes": executed.freed_bytes,
             "uses_trash": executed.uses_trash,
+            "removal": executed.removal,
             "skipped_count": executed.skipped.len(),
             "skipped_details": executed.skipped_details,
             "cleaned_paths": executed.cleaned_display_paths,

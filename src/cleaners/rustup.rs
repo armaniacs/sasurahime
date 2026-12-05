@@ -140,6 +140,7 @@ impl Cleaner for RustupCleaner {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let (all, active) = Self::parse_toolchains(&stdout);
         let mut freed: u64 = 0;
+        let mut removed_any = false;
         let mut skipped: Vec<crate::cleaner::SkippedEntry> = vec![];
 
         for toolchain in &all {
@@ -172,6 +173,7 @@ impl Cleaner for RustupCleaner {
                     continue;
                 }
                 freed += size;
+                removed_any = true;
                 println!("[rustup] removed toolchain: {toolchain}");
             }
         }
@@ -182,6 +184,7 @@ impl Cleaner for RustupCleaner {
             name: self.name(),
             bytes_freed: freed,
             uses_trash: false,
+            removal: crate::cleaner::Removal::counted(removed_any),
             skipped,
         })
     }

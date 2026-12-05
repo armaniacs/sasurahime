@@ -2282,6 +2282,7 @@ fn e2e_permission_denied_skip_reports_sanitized_skipped_details() {
     // The shape the result view reads as "nothing was deleted".
     assert_eq!(jv["job"]["freed_bytes"], 0, "{jv}");
     assert_eq!(jv["job"]["uses_trash"], false, "{jv}");
+    assert_eq!(jv["job"]["removal"], "nothing", "{jv}");
     assert_eq!(jv["job"]["skipped"], 1, "{jv}");
 
     let _ = server.child.kill();
@@ -2454,6 +2455,7 @@ fn e2e_explore_scan_sse_results_preview_clean_reveal_and_history_isolation() {
     assert_eq!(cv["dry_run"], false);
     assert!(cv["freed_bytes"].as_u64().unwrap() >= 16384);
     assert_eq!(cv["uses_trash"], false);
+    assert_eq!(cv["removal"], "something");
     assert_eq!(cv["skipped_count"], 0);
     assert!(!huge_unmanaged.exists());
     assert!(uv_dir.exists());

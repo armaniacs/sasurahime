@@ -552,6 +552,7 @@ impl Cleaner for KnownAppHintsCleaner {
                 Ok(result) => {
                     summary.bytes_freed += result.bytes_freed;
                     summary.uses_trash |= result.uses_trash;
+                    summary.removal = summary.removal.merge(result.removal);
                     summary.skipped.extend(result.skipped);
                 }
                 // A quit timeout is a prose error, not a ledger skip: the

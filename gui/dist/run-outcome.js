@@ -10,6 +10,7 @@ const HINTS = {
   success: `実行が完了しました。${REPREVIEW}`,
   partial: `一部の項目を削除できませんでした。理由を確認してください。${REPREVIEW}`,
   failed: `削除できませんでした。理由を確認してください。${REPREVIEW}`,
+  unknown: `削除できなかった項目があります。理由を確認してください。${REPREVIEW}`,
 };
 
 // A dry run's predicted skip was never attempted.
@@ -17,29 +18,33 @@ export function failedSkips(skipped) {
   return (skipped || []).filter((skip) => !skip.planned);
 }
 
-function outcomeKind(failedCount, succeeded) {
+// `removal` is the backend's knowledge of whether anything was removed. Only
+// "nothing" supports saying that the whole run failed.
+function outcomeKind(failedCount, removal) {
   if (failedCount === 0) {
     return "success";
   }
-  return succeeded ? "partial" : "failed";
+  if (removal === "something") {
+    return "partial";
+  }
+  return removal === "nothing" ? "failed" : "unknown";
 }
 
 function modeText(usesTrash) {
   return usesTrash ? "ごみ箱へ移動" : "完全削除";
 }
 
-function failedText(count) {
-  return `削除できませんでした (失敗 ${count} 件)`;
+function failedText(kind, count) {
+  const lead = kind === "failed" ? "削除できませんでした" : "削除できなかった項目があります";
+  return `${lead} (失敗 ${count} 件)`;
 }
 
-export function runResultText({ name, freedText, bytesFreed, usesTrash, skipped }) {
+export function runResultText({ name, freedText, usesTrash, removal, skipped }) {
   const count = failedSkips(skipped).length;
-  // The result carries no success count. Freed bytes or a trash move (set only
-  // by a successful deletion) is the evidence, matching the CLI's exit rule.
-  const kind = outcomeKind(count, Number(bytesFreed) > 0 || Boolean(usesTrash));
+  const kind = outcomeKind(count, removal);
   const parts = [`対象: ${name || "-"}`];
-  if (kind === "failed") {
-    parts.push(failedText(count));
+  if (kind === "failed" || kind === "unknown") {
+    parts.push(failedText(kind, count));
   } else {
     parts.push(`解放済み: ${freedText}`, modeText(usesTrash));
     if (kind === "partial") {
@@ -49,10 +54,10 @@ export function runResultText({ name, freedText, bytesFreed, usesTrash, skipped 
   return { kind, summary: parts.join(" / "), hint: HINTS[kind] };
 }
 
-export function exploreResultText({ freedText, usesTrash, cleanedCount, failedCount }) {
-  const kind = outcomeKind(failedCount, cleanedCount > 0);
-  if (kind === "failed") {
-    return { kind, summary: failedText(failedCount) };
+export function exploreResultText({ freedText, usesTrash, removal, failedCount }) {
+  const kind = outcomeKind(failedCount, removal);
+  if (kind === "failed" || kind === "unknown") {
+    return { kind, summary: failedText(kind, failedCount) };
   }
   const parts = [modeText(usesTrash), `解放済み: ${freedText}`];
   if (kind === "partial") {

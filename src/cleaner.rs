@@ -169,6 +169,47 @@ pub fn classify_io_error(e: std::io::Error) -> DeleteError {
     }
 }
 
+/// Whether a real run removed anything. Freed bytes cannot answer this: an
+/// empty entry frees 0 bytes, and a free-space delta can read 0 after a
+/// successful deletion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Removal {
+    Nothing,
+    Something,
+    /// A delegated tool that does not report what it removed.
+    Unknown,
+}
+
+impl Removal {
+    /// For a deletion path that counts its own successes.
+    pub fn counted(removed_any: bool) -> Self {
+        if removed_any {
+            Self::Something
+        } else {
+            Self::Nothing
+        }
+    }
+
+    /// For a path with no success count: freed bytes or a Trash move prove a
+    /// removal, and their absence proves nothing.
+    pub fn from_evidence(bytes_freed: u64, uses_trash: bool) -> Self {
+        if bytes_freed > 0 || uses_trash {
+            Self::Something
+        } else {
+            Self::Unknown
+        }
+    }
+
+    pub fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Something, _) | (_, Self::Something) => Self::Something,
+            (Self::Unknown, _) | (_, Self::Unknown) => Self::Unknown,
+            _ => Self::Nothing,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct CleanResult {
     /// Cleaner name — pub field for downstream inspection.
@@ -176,6 +217,7 @@ pub struct CleanResult {
     pub bytes_freed: u64,
     /// Whether the operation used macOS Trash (vs permanent deletion).
     pub uses_trash: bool,
+    pub removal: Removal,
     pub skipped: Vec<SkippedEntry>,
 }
 
@@ -197,6 +239,7 @@ impl CleanResult {
             name,
             bytes_freed,
             uses_trash,
+            removal: Removal::from_evidence(bytes_freed, uses_trash),
             skipped: Vec::new(),
         }
     }
@@ -208,6 +251,7 @@ impl CleanResult {
             name,
             bytes_freed: 0,
             uses_trash: false,
+            removal: Removal::Nothing,
             skipped: Vec::new(),
         }
     }
@@ -223,6 +267,7 @@ impl CleanResult {
             name: "",
             bytes_freed: 0,
             uses_trash: false,
+            removal: Removal::Unknown,
             skipped: Vec::new(),
         }
     }
@@ -703,5 +748,25 @@ mod tests {
         let req_json = serde_json::to_value(&req).unwrap();
         assert_eq!(req_json["id"], "req");
         assert_eq!(req_json["target"], "t");
+    }
+}
+
+#[cfg(test)]
+mod removal_tests {
+    use super::Removal::{self, Nothing, Something, Unknown};
+
+    #[test]
+    fn merge_keeps_the_strongest_knowledge() {
+        assert_eq!(Nothing.merge(Nothing), Nothing);
+        assert_eq!(Nothing.merge(Unknown), Unknown);
+        assert_eq!(Unknown.merge(Something), Something);
+        assert_eq!(Something.merge(Nothing), Something);
+    }
+
+    #[test]
+    fn missing_evidence_is_unknown_not_nothing() {
+        assert_eq!(Removal::from_evidence(0, false), Unknown);
+        assert_eq!(Removal::from_evidence(0, true), Something);
+        assert_eq!(Removal::from_evidence(1, false), Something);
     }
 }

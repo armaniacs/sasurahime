@@ -14,8 +14,8 @@ const run = (over) =>
   runResultText({
     name: "orphan-containers",
     freedText: "0 B",
-    bytesFreed: 0,
     usesTrash: false,
+    removal: "nothing",
     skipped: [],
     ...over,
   });
@@ -28,15 +28,32 @@ assert.doesNotMatch(failed.summary + failed.hint, /完全削除|ごみ箱へ移�
 assert.match(failed.hint, /^削除できませんでした。/);
 
 // Some items failed.
-const partial = run({ freedText: "5 B", bytesFreed: 5, usesTrash: true, skipped: [skip(false)] });
+const partial = run({
+  freedText: "5 B",
+  usesTrash: true,
+  removal: "something",
+  skipped: [skip(false)],
+});
 assert.equal(partial.kind, "partial");
 assert.equal(partial.summary, "対象: orphan-containers / 解放済み: 5 B / ごみ箱へ移動 / 失敗 1 件");
 assert.match(partial.hint, /一部の項目を削除できませんでした/);
-// A trashed entry of zero bytes is still a success.
-assert.equal(run({ usesTrash: true, skipped: [skip(false)] }).kind, "partial");
+// A removal that freed 0 bytes (an empty entry, an unchanged free-space
+// reading) is still a partial success.
+assert.equal(
+  run({ removal: "something", skipped: [skip(false)] }).summary,
+  "対象: orphan-containers / 解放済み: 0 B / 完全削除 / 失敗 1 件",
+);
+
+// Without knowledge of what was removed, nothing claims that everything failed.
+for (const removal of ["unknown", undefined]) {
+  const unknown = run({ removal, skipped: [skip(false)] });
+  assert.equal(unknown.kind, "unknown");
+  assert.equal(unknown.summary, "対象: orphan-containers / 削除できなかった項目があります (失敗 1 件)");
+  assert.doesNotMatch(unknown.summary + unknown.hint, /削除できませんでした|実行が完了/);
+}
 
 // Everything succeeded: unchanged wording.
-const ok = run({ freedText: "5 B", bytesFreed: 5 });
+const ok = run({ freedText: "5 B", removal: "something" });
 assert.equal(ok.kind, "success");
 assert.equal(ok.summary, "対象: orphan-containers / 解放済み: 5 B / 完全削除");
 assert.equal(ok.hint, "実行が完了しました。もう一度実行する場合は「プレビュー」からやり直してください。");
@@ -48,12 +65,18 @@ assert.equal(run({ skipped: [skip(true)] }).kind, "success");
 assert.equal(skipLine(skip(false)), "/p/a — 理由");
 
 const explore = (over) =>
-  exploreResultText({ freedText: "0 B", usesTrash: false, cleanedCount: 0, failedCount: 0, ...over });
+  exploreResultText({
+    freedText: "0 B",
+    usesTrash: false,
+    removal: "nothing",
+    failedCount: 0,
+    ...over,
+  });
 assert.equal(explore({ failedCount: 1 }).summary, "削除できませんでした (失敗 1 件)");
 assert.equal(
-  explore({ freedText: "5 B", usesTrash: true, cleanedCount: 1, failedCount: 2 }).summary,
+  explore({ freedText: "5 B", usesTrash: true, removal: "something", failedCount: 2 }).summary,
   "ごみ箱へ移動 / 解放済み: 5 B / 失敗 2 件",
 );
-assert.equal(explore({ freedText: "5 B", cleanedCount: 1 }).summary, "完全削除 / 解放済み: 5 B");
+assert.equal(explore({ freedText: "5 B", removal: "something" }).summary, "完全削除 / 解放済み: 5 B");
 
 console.log("check-gui-run-outcome: all pins passed");

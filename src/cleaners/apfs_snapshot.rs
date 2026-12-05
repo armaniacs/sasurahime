@@ -1,3 +1,4 @@
+use crate::cleaner::Removal;
 use crate::cleaner::{
     CleanResult, Cleaner, ConfirmationRequirement, ScanResult, ScanStatus, SelectableItem,
     SkipCause, SkippedEntry,
@@ -378,6 +379,7 @@ impl ApfsSnapshotCleaner {
                 name: self.name(),
                 bytes_freed,
                 uses_trash: false,
+                removal: Removal::counted(report.deleted > 0),
                 skipped,
             });
         }
@@ -451,6 +453,7 @@ impl ApfsSnapshotCleaner {
             name: self.name(),
             bytes_freed,
             uses_trash: false,
+            removal: Removal::counted(report.deleted > 0),
             skipped,
         })
     }
@@ -580,6 +583,7 @@ impl ApfsSnapshotCleaner {
             name: self.name(),
             bytes_freed: freed,
             uses_trash: false,
+            removal: Removal::from_evidence(freed, false),
             skipped: vec![],
         })
     }
@@ -966,6 +970,7 @@ mod tests {
             .unwrap();
         assert_eq!(result.bytes_freed, 0);
         assert_eq!(result.skipped.len(), 1);
+        assert_eq!(result.removal, Removal::Nothing);
         assert_eq!(result.exit_code(), 1);
     }
 
@@ -989,6 +994,24 @@ mod tests {
             result.skipped[0].reason
         );
         assert_eq!(result.exit_code(), 0);
+    }
+
+    #[test]
+    fn partial_success_with_a_zero_delta_still_reports_a_removal() {
+        let (probe, _) = scripted_free_space(vec![Some(100), Some(100)]);
+        let cleaner = ApfsSnapshotCleaner::new(Box::new(Mixed))
+            .with_mode(SnapshotMode::Delete { all: true })
+            .with_free_space(probe);
+        let result = cleaner
+            .clean(
+                false,
+                &crate::progress::DeepSuppressReporter,
+                &crate::cleaner::CleanOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(result.bytes_freed, 0);
+        assert_eq!(result.skipped.len(), 1);
+        assert_eq!(result.removal, Removal::Something);
     }
 
     #[test]

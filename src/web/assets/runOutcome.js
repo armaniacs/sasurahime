@@ -1,11 +1,16 @@
 // runOutcome.js — Pure decision and wording for finished deletions. `labels` is
 // the i18n table.
 
-function outcomeKind(failedCount, succeeded) {
+// `removal` is the backend's knowledge of whether anything was removed. Only
+// "nothing" supports saying that the whole run failed.
+function outcomeKind(failedCount, removal) {
   if (failedCount === 0) {
     return "success";
   }
-  return succeeded ? "partial" : "failed";
+  if (removal === "something") {
+    return "partial";
+  }
+  return removal === "nothing" ? "failed" : "unknown";
 }
 
 function modeLabel(usesTrash, labels) {
@@ -16,10 +21,15 @@ function failedCountText(count, labels) {
   return labels.failedCountPrefix + String(count) + labels.failedCountSuffix;
 }
 
-export function jobOutcomeView({ freedBytes, usesTrash, failedCount }, labels) {
-  // A job carries no success count. Freed bytes or a trash move (set only by a
-  // successful deletion) is the evidence, matching the CLI's exit rule.
-  const kind = outcomeKind(failedCount, freedBytes > 0 || usesTrash);
+function failureLabel(kind, labels) {
+  if (kind === "failed") {
+    return labels.deleteFailed;
+  }
+  return kind === "partial" ? labels.deletePartial : labels.deleteSomeFailed;
+}
+
+export function jobOutcomeView({ usesTrash, removal, failedCount }, labels) {
+  const kind = outcomeKind(failedCount, removal);
   if (kind === "success") {
     return {
       kind,
@@ -30,27 +40,27 @@ export function jobOutcomeView({ freedBytes, usesTrash, failedCount }, labels) {
       line: labels.batchDone,
     };
   }
-  const failed = kind === "failed";
-  const label = failed ? labels.deleteFailed : labels.deletePartial;
+  const partial = kind === "partial";
+  const label = failureLabel(kind, labels);
   const failedText = failedCountText(failedCount, labels);
   return {
     kind,
-    badge: { label, cls: failed ? "status status-err" : "status status-warn" },
-    showFreed: !failed,
-    method: failed ? null : modeLabel(usesTrash, labels),
+    badge: { label, cls: kind === "failed" ? "status status-err" : "status status-warn" },
+    showFreed: partial,
+    method: partial ? modeLabel(usesTrash, labels) : null,
     failedText,
     line: label + " (" + failedText + ")",
   };
 }
 
-export function exploreOutcomeView({ usesTrash, cleanedCount, failedCount }, labels) {
-  const kind = outcomeKind(failedCount, cleanedCount > 0);
-  const failed = kind === "failed";
+export function exploreOutcomeView({ usesTrash, removal, failedCount }, labels) {
+  const kind = outcomeKind(failedCount, removal);
+  const removed = kind === "success" || kind === "partial";
   return {
     kind,
-    title: failed ? labels.deleteFailed : labels.exploreCleanDoneTitle,
-    showFreed: !failed,
-    method: failed ? null : modeLabel(usesTrash, labels),
+    title: removed ? labels.exploreCleanDoneTitle : failureLabel(kind, labels),
+    showFreed: removed,
+    method: removed ? modeLabel(usesTrash, labels) : null,
     failedText: kind === "success" ? null : failedCountText(failedCount, labels),
   };
 }

@@ -8,7 +8,7 @@ use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::cleaner::ConfirmationRequirement;
+use crate::cleaner::{ConfirmationRequirement, Removal};
 use crate::web::http::WebError;
 use crate::web::WebCleanParams;
 
@@ -331,6 +331,7 @@ pub enum JobState {
         freed: u64,
         skipped: usize,
         uses_trash: bool,
+        removal: Removal,
     },
     Cancelled,
 }
@@ -400,6 +401,7 @@ pub struct JobView {
     pub freed_bytes: u64,
     pub skipped: usize,
     pub uses_trash: bool,
+    pub removal: Removal,
     pub latest_digest: Option<ProgressDigest>,
     #[serde(skip)]
     pub async_preview: bool,
@@ -436,6 +438,10 @@ impl Job {
                     ..
                 }
             ),
+            removal: match &self.state {
+                JobState::Done { removal, .. } => *removal,
+                _ => Removal::Unknown,
+            },
             latest_digest: self.latest_digest.clone(),
             async_preview: self.async_preview,
             events_tail: self.events.iter().cloned().collect(),
@@ -754,7 +760,16 @@ impl JobRegistry {
     }
 
     pub fn finish(&mut self, id: u64, freed: u64, skipped: usize, uses_trash: bool) {
-        self.finish_with_details(id, freed, skipped, uses_trash, Vec::new(), None, Vec::new());
+        self.finish_with_details(
+            id,
+            freed,
+            skipped,
+            uses_trash,
+            Removal::from_evidence(freed, uses_trash),
+            Vec::new(),
+            None,
+            Vec::new(),
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -764,6 +779,7 @@ impl JobRegistry {
         freed: u64,
         skipped: usize,
         uses_trash: bool,
+        removal: Removal,
         skipped_details: Vec<SkippedDetail>,
         error_summary: Option<ErrorSummary>,
         sudo_commands: Vec<String>,
@@ -774,6 +790,7 @@ impl JobRegistry {
                 freed,
                 skipped,
                 uses_trash,
+                removal,
             };
             job.skipped_details = skipped_details;
             job.error_summary = error_summary;
@@ -1548,7 +1565,16 @@ mod tests {
             detail: None,
         }];
         let cmds = vec!["sudo tmutil deletelocalsnapshots 2026-05-10-120000".to_string()];
-        reg.finish_with_details(id, 0, 1, false, details.clone(), None, cmds.clone());
+        reg.finish_with_details(
+            id,
+            0,
+            1,
+            false,
+            Removal::Nothing,
+            details.clone(),
+            None,
+            cmds.clone(),
+        );
         let view = reg.get(id).unwrap();
         assert_eq!(view.selected_items, Some(vec!["snap-1".to_string()]));
         assert_eq!(view.skipped_details, details);

@@ -602,8 +602,8 @@ function renderResult(boxId, summaryId, listId, dto, isPreview) {
     outcome = runResultText({
       name: dto.name,
       freedText: formatBytes(dto.bytesFreed),
-      bytesFreed: dto.bytesFreed,
       usesTrash: dto.usesTrash,
+      removal: dto.removal,
       skipped: dto.skipped,
     });
     summary.textContent = outcome.summary;
@@ -1130,7 +1130,7 @@ async function runExploreClean() {
     document.getElementById("explore-clean-summary").textContent = exploreResultText({
       freedText: formatBytes(dto.freedBytes),
       usesTrash: dto.usesTrash,
-      cleanedCount: cleaned.size,
+      removal: dto.removal,
       failedCount: dto.skippedCount,
     }).summary;
     renderSkipList("explore-clean-skips", dto.skippedDetails);

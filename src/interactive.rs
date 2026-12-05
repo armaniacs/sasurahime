@@ -603,6 +603,7 @@ mod tests {
                 name: self.name,
                 bytes_freed: self.size,
                 uses_trash: false,
+                removal: crate::cleaner::Removal::Unknown,
                 skipped: vec![],
             })
         }
@@ -928,6 +929,7 @@ mod tests {
                     name: "counting",
                     bytes_freed: 0,
                     uses_trash: false,
+                    removal: crate::cleaner::Removal::Something,
                     skipped: vec![],
                 })
             }

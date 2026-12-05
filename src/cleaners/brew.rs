@@ -136,6 +136,7 @@ impl Cleaner for BrewCleaner {
             name: self.name(),
             bytes_freed: freed,
             uses_trash: false,
+            removal: crate::cleaner::Removal::from_evidence(freed, false),
             skipped: vec![],
         })
     }

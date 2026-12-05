@@ -429,14 +429,17 @@ impl Cleaner for PluginCleaner {
                 // sasurahime verified itself before it reaches `Total
                 // freed`, history and the (in Trash) note.
                 let verified = crate::format::dir_size(&self.path);
+                let bytes_freed = report
+                    .as_ref()
+                    .and_then(|r| r.freed)
+                    .map(|claimed| cap_claimed_at_verified(claimed, verified))
+                    .unwrap_or(0);
+                let uses_trash = report.as_ref().and_then(|r| r.uses_trash).unwrap_or(false);
                 Ok(CleanResult {
                     name: self.name(),
-                    bytes_freed: report
-                        .as_ref()
-                        .and_then(|r| r.freed)
-                        .map(|claimed| cap_claimed_at_verified(claimed, verified))
-                        .unwrap_or(0),
-                    uses_trash: report.as_ref().and_then(|r| r.uses_trash).unwrap_or(false),
+                    bytes_freed,
+                    uses_trash,
+                    removal: crate::cleaner::Removal::from_evidence(bytes_freed, uses_trash),
                     skipped: vec![],
                 })
             }

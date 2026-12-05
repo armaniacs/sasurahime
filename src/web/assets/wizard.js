@@ -434,11 +434,7 @@ function watchJobUntilDone(jobId, onFrame) {
         const job = resp && resp.job ? resp.job : {};
         const st = String(job.state || "");
         if (st === "done") {
-          const freedText =
-            typeof job.freed_bytes === "number"
-              ? " (" + formatBytes(job.freed_bytes) + ")"
-              : "";
-          onFrame(jobStatusLabel("done") + freedText);
+          onFrame(T.jobSettled);
           finish("done");
           return;
         }
@@ -494,7 +490,7 @@ function watchJobUntilDone(jobId, onFrame) {
               }
               return;
             }
-            onFrame(formatJobLiveText(kind, data));
+            onFrame(kind === "done" ? T.jobSettled : formatJobLiveText(kind, data));
             if (kind === "done") {
               finish("done");
             } else if (kind === "error") {
@@ -792,6 +788,7 @@ async function startBatchExecution() {
         freedBytes: 0,
         skipped: 0,
         usesTrash: false,
+        removal: "unknown",
         skippedDetails: [],
         errorSummary: null,
         sudoCommands: [],
@@ -862,8 +859,8 @@ export function renderStep3Card() {
       entry.status === "done" && typeof entry.freedBytes === "number"
         ? jobOutcomeView(
             {
-              freedBytes: entry.freedBytes,
               usesTrash: entry.usesTrash,
+              removal: entry.removal,
               failedCount: entry.skipped,
             },
             T
@@ -988,6 +985,7 @@ async function runBatchConfirm(candidates, statusBox, approvedIds) {
       const skipped =
         jobView && typeof jobView.skipped === "number" ? jobView.skipped : 0;
       const usesTrash = Boolean(jobView && jobView.uses_trash);
+      const removal = jobView ? jobView.removal : "unknown";
       const ok = kind === "done" && !errorSummary;
       entries.push({
         label: cand.label,
@@ -997,6 +995,7 @@ async function runBatchConfirm(candidates, statusBox, approvedIds) {
         freedBytes,
         skipped,
         usesTrash,
+        removal,
         skippedDetails,
         errorSummary,
         sudoCommands,
@@ -1007,11 +1006,8 @@ async function runBatchConfirm(candidates, statusBox, approvedIds) {
         line.textContent = cand.label + " ― " + T.batchFailed;
         return { entries, stoppedAt: cand };
       }
-      const view = jobOutcomeView(
-        { freedBytes: freedBytes || 0, usesTrash, failedCount: skipped },
-        T
-      );
-      line.textContent = cand.label + " ― " + view.line;
+      const view = jobOutcomeView({ usesTrash, removal, failedCount: skipped }, T);
+      line.textContent = cand.label + " ― " + (fetchError ? T.jobSettled : view.line);
     } catch (e) {
       line.textContent = cand.label + " ― " + T.batchFailed + " (" + errorText(e) + ")";
       entries.push({
@@ -1022,6 +1018,7 @@ async function runBatchConfirm(candidates, statusBox, approvedIds) {
         freedBytes: 0,
         skipped: 0,
         usesTrash: false,
+        removal: "unknown",
         skippedDetails: [],
         errorSummary: null,
         sudoCommands: [],

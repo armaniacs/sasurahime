@@ -106,6 +106,7 @@ mod tests {
                 name: "stub",
                 bytes_freed: 7,
                 uses_trash: false,
+                removal: crate::cleaner::Removal::Something,
                 skipped: vec![],
             })
         }

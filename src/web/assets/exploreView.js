@@ -556,7 +556,7 @@ function renderExploreCleanOutcome(root) {
   const view = exploreOutcomeView(
     {
       usesTrash,
-      cleanedCount: (exploreCleanOutcome.cleaned_paths || []).length,
+      removal: exploreCleanOutcome.removal,
       failedCount: Number(exploreCleanOutcome.skipped_count) || 0,
     },
     T
