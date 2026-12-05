@@ -253,8 +253,8 @@ define_cleaners! {
     Pnpm : "pnpm" => "pnpm store" ; @group caches ;
     (|_home, _config| cleaners::generic::CliCleaner::pnpm(Box::new(SystemCommandRunner))),
 
-    Cargo : "cargo" => "Cargo registry cache + target/ directories";
-    (|home, _config| cleaners::cargo::CargoCleaner::new(home, Box::new(SystemCommandRunner))),
+    Cargo : "cargo" => "Cargo registry + git checkouts";
+    (|home, config| cleaners::cargo::CargoCleaner::new(home, Box::new(SystemCommandRunner)).with_config(config)),
 
     Docker : "docker" => "Docker system prune (images, containers, build cache)";
     (|home, _config| cleaners::generic::CliCleaner::docker(home, Box::new(SystemCommandRunner))),
