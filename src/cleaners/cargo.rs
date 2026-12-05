@@ -338,4 +338,121 @@ mod tests {
         assert_eq!(result.bytes_for_test(), expect);
         assert!(result.bytes_for_test() < expect + 8192);
     }
+
+    #[test]
+    fn dry_run_honors_older_than_filter_without_skipped_entries() {
+        // Pin: `clean --older-than 30 --dry-run` keeps a fresh registry/src
+        // out of the plan (println-only skip, no SkippedEntry) and reports
+        // old-paths-only bytes (PBI Scenario 3).
+        fn touch(path: &Path, stamp: &str) {
+            let status = std::process::Command::new("touch")
+                .args(["-t", stamp])
+                .arg(path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        fn touch_days_ago(path: &Path, days: u64) {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                - days * 86_400;
+            let (y, mo, d, h, mi) = epoch_to_touch(secs);
+            touch(path, &format!("{y:04}{mo:02}{d:02}{h:02}{mi:02}"));
+        }
+
+        let tmp = TempDir::new().unwrap();
+        for sub in [
+            "registry/cache/pkg",
+            "registry/src/pkg",
+            "git/db/repo",
+            "git/checkouts/co",
+        ] {
+            let d = tmp.path().join(".cargo").join(sub);
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("blob.bin"), vec![0u8; 1024]).unwrap();
+        }
+        let cargo_home = tmp.path().join(".cargo");
+        // Old paths: clearly older than 30 days; registry/src stays fresh
+        // (2 days old) so the age gate filters it out.
+        for sub in ["registry/cache", "git/db", "git/checkouts"] {
+            touch(&cargo_home.join(sub), "202001010000");
+        }
+        touch_days_ago(&cargo_home.join("registry/src"), 2);
+
+        let expected_old: u64 = ["registry/cache", "git/db", "git/checkouts"]
+            .iter()
+            .map(|s| dir_size(&cargo_home.join(s)))
+            .sum();
+        let filtered: u64 = dir_size(&cargo_home.join("registry/src"));
+        let total: u64 = expected_old + filtered;
+        assert!(expected_old > 0 && filtered > 0);
+
+        let cleaner = CargoCleaner::new(tmp.path(), Box::new(SystemCommandRunner));
+        let opts = crate::cleaner::CleanOptions {
+            older_than_days: Some(30),
+            trash_mode: crate::trash::TrashMode::Trash,
+            ..Default::default()
+        };
+        let r = cleaner
+            .clean(true, &crate::progress::DeepSuppressReporter, &opts)
+            .unwrap();
+        assert_eq!(
+            r.bytes_freed, expected_old,
+            "dry-run plan must sum old paths only"
+        );
+        assert_eq!(
+            r.bytes_freed + filtered,
+            total,
+            "the fresh registry/src must be absent from the plan"
+        );
+        assert!(
+            r.skipped.is_empty(),
+            "filter skips are println-only, never SkippedEntry: {:?}",
+            r.skipped
+        );
+        for sub in [
+            "registry/cache/pkg",
+            "registry/src/pkg",
+            "git/db/repo",
+            "git/checkouts/co",
+        ] {
+            assert!(
+                cargo_home.join(sub).join("blob.bin").exists(),
+                "dry-run deletes nothing"
+            );
+        }
+
+        // Mirror: a size gate above the ~1KiB fixtures filters everything.
+        let size_opts = crate::cleaner::CleanOptions {
+            larger_than_mb: Some(1),
+            trash_mode: crate::trash::TrashMode::Trash,
+            ..Default::default()
+        };
+        let r_size = cleaner
+            .clean(true, &crate::progress::DeepSuppressReporter, &size_opts)
+            .unwrap();
+        assert_eq!(r_size.bytes_freed, 0, "all paths are smaller than 1 MB");
+        assert!(r_size.skipped.is_empty());
+    }
+
+    /// Formats seconds since epoch as a `touch -t` stamp parts (YYYYMMDDHHMM).
+    fn epoch_to_touch(secs: u64) -> (u64, u64, u64, u64, u64) {
+        let days = secs / 86_400;
+        let rem = secs % 86_400;
+        let (h, mi) = (rem / 3600, (rem % 3600) / 60);
+        // Civil-from-days (Howard Hinnant's algorithm).
+        let z = days as i64 + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z.rem_euclid(146_097);
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let y = if m <= 2 { y + 1 } else { y };
+        (y as u64, m as u64, d as u64, h, mi)
+    }
 }
