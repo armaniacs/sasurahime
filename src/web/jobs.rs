@@ -356,6 +356,8 @@ pub struct SkippedDetail {
     pub path: String,
     pub category: String,
     pub reason: String,
+    pub advice: Option<String>,
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
@@ -397,6 +399,7 @@ pub struct JobView {
     pub state: String,
     pub freed_bytes: u64,
     pub skipped: usize,
+    pub uses_trash: bool,
     pub latest_digest: Option<ProgressDigest>,
     #[serde(skip)]
     pub async_preview: bool,
@@ -426,6 +429,13 @@ impl Job {
             state: self.state.name().to_string(),
             freed_bytes,
             skipped,
+            uses_trash: matches!(
+                &self.state,
+                JobState::Done {
+                    uses_trash: true,
+                    ..
+                }
+            ),
             latest_digest: self.latest_digest.clone(),
             async_preview: self.async_preview,
             events_tail: self.events.iter().cloned().collect(),
@@ -1534,6 +1544,8 @@ mod tests {
             path: "2026-05-10-120000".to_string(),
             category: "reason".to_string(),
             reason: "root権限が必要です".to_string(),
+            advice: None,
+            detail: None,
         }];
         let cmds = vec!["sudo tmutil deletelocalsnapshots 2026-05-10-120000".to_string()];
         reg.finish_with_details(id, 0, 1, false, details.clone(), None, cmds.clone());
@@ -1541,6 +1553,7 @@ mod tests {
         assert_eq!(view.selected_items, Some(vec!["snap-1".to_string()]));
         assert_eq!(view.skipped_details, details);
         assert_eq!(view.sudo_commands, cmds);
+        assert!(!view.uses_trash);
         let serialized = serde_json::to_string(&view).unwrap();
         assert!(!serialized.contains("apfs_thin"));
         assert!(!serialized.contains("confirmed_warnings"));

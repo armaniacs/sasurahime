@@ -11,6 +11,7 @@ use super::{
     opt_bool_field, req_bool, req_str, target_items_name_from,
 };
 use crate::cleaner::{Cleaner, ConfirmationRequirement, DeleteError, SkipCause, SkippedEntry};
+use crate::skip_report::describe_skip;
 use crate::web::http::{self, RawRequest, RawResponse, WebError};
 use crate::web::jobs::{
     format_event, safe_display_name, BatchItemSpec, DigestCollector, ErrorSummary, SkippedDetail,
@@ -316,31 +317,19 @@ pub(super) fn build_skipped_details(entries: &[SkippedEntry], home: &Path) -> Ve
     entries
         .iter()
         .map(|entry| {
-            let path = sanitize_skipped_path(&entry.path, home);
-            let (category, reason) = match &entry.reason {
-                SkipCause::Delete(DeleteError::PermissionDenied(_)) => (
-                    "permission_denied",
-                    "アクセス権限が不足しています (SIP保護またはsudoが必要)".to_string(),
-                ),
-                SkipCause::Delete(DeleteError::Busy(_)) => (
-                    "busy",
-                    "ファイルまたはプロセスが使用中のためスキップしました".to_string(),
-                ),
-                SkipCause::Delete(DeleteError::TrashRefused(_)) => (
-                    "trash_refused",
-                    "ゴミ箱への移動が拒否されました".to_string(),
-                ),
-                SkipCause::Delete(DeleteError::Io(_)) => {
-                    ("reason", "削除に失敗しました".to_string())
-                }
-                SkipCause::Reason(r) | SkipCause::Planned(r) => {
-                    ("reason", sanitize_reason_text(r, home))
-                }
-            };
+            let report = describe_skip(&entry.reason, &entry.path);
+            let prose = matches!(entry.reason, SkipCause::Reason(_) | SkipCause::Planned(_))
+                && report.detail.is_none();
             SkippedDetail {
-                path,
-                category: category.to_string(),
-                reason,
+                path: sanitize_skipped_path(&entry.path, home),
+                category: report.category.to_string(),
+                reason: if prose {
+                    sanitize_reason_text(&report.reason, home)
+                } else {
+                    report.reason
+                },
+                advice: report.advice,
+                detail: report.detail.map(|d| sanitize_reason_text(&d, home)),
             }
         })
         .collect()

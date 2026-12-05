@@ -356,6 +356,10 @@ body {
   font-size: 12px;
 }
 
+.skip-detail {
+  overflow-wrap: anywhere;
+}
+
 .skip-list li {
   padding: 2px 0;
   border-top: 1px dashed var(--border);

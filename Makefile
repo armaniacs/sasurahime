@@ -127,6 +127,7 @@ check:
 	cargo clippy --workspace --all-targets -- -D warnings
 	node --check gui/dist/app.js
 	node --check gui/dist/run-gate.js
+	node --check gui/dist/run-outcome.js
 	bash -n scripts/*.sh
 
 # CLI integration tests (cargo test --workspace) + GUI e2e (bundle build).

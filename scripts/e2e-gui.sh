@@ -16,13 +16,14 @@ fail() {
 }
 
 # 1. Zero-build frontend: the files exist, are non-empty, and parse.
-for f in index.html styles.css app.js run-gate.js preview-summary.js; do
+for f in index.html styles.css app.js run-gate.js preview-summary.js run-outcome.js; do
   [[ -s "$ROOT_DIR/gui/dist/$f" ]] || fail "gui/dist/$f is missing or empty"
 done
 # node --check validates only its first file argument, so one call per file.
 node --check "$ROOT_DIR/gui/dist/app.js" || fail "app.js syntax check failed"
 node --check "$ROOT_DIR/gui/dist/run-gate.js" || fail "run-gate.js syntax check failed"
 node --check "$ROOT_DIR/gui/dist/preview-summary.js" || fail "preview-summary.js syntax check failed"
+node --check "$ROOT_DIR/gui/dist/run-outcome.js" || fail "run-outcome.js syntax check failed"
 echo "e2e-gui: frontend files OK (node --check passed)"
 
 # 1b. Run-gate pin test: the gate predicates' BDD logic (scenario 1's UI half
@@ -38,6 +39,11 @@ echo "e2e-gui: preview-summary pin test passed"
 # 1d. Web preview wording pin test.
 node "$ROOT_DIR/scripts/check-web-preview-text.mjs" || fail "web preview-text pin test failed"
 echo "e2e-gui: web preview-text pin test passed"
+
+# 1e. Run-result wording pin tests (GUI and web).
+node "$ROOT_DIR/scripts/check-gui-run-outcome.mjs" || fail "run-outcome pin test failed"
+node "$ROOT_DIR/scripts/check-web-run-outcome.mjs" || fail "web run-outcome pin test failed"
+echo "e2e-gui: run-outcome pin tests passed"
 
 # 2. GUI backend unit tests.
 cargo test -p sasurahime-gui --manifest-path "$ROOT_DIR/Cargo.toml" || fail "gui tests failed"

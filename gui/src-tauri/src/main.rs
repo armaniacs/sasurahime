@@ -31,6 +31,7 @@ use sasurahime::web::api::{
 // throttling collector web's SSE stream uses, and the stored results keep the
 // web `ExploreStreamState`'s item shape (managed/unmanaged + latest-only
 // refusals).
+use sasurahime::skip_report::describe_skip;
 use sasurahime::web::jobs::{DigestCollector, ExploreItemView, ProgressDigest, SkippedDetail};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -111,6 +112,10 @@ struct ApfsThinParams {
 struct SkippedDto {
     path: String,
     reason: String,
+    advice: Option<String>,
+    detail: Option<String>,
+    /// A dry run's prediction: nothing was attempted, so it is no failure.
+    planned: bool,
 }
 
 /// One pending confirmation requirement of a preview. Web parity: the web
@@ -587,9 +592,15 @@ fn to_dto(
         skipped: result
             .skipped
             .iter()
-            .map(|s| SkippedDto {
-                path: s.path.display().to_string(),
-                reason: s.reason.to_string(),
+            .map(|s| {
+                let report = describe_skip(&s.reason, &s.path);
+                SkippedDto {
+                    path: s.path.display().to_string(),
+                    reason: report.reason,
+                    advice: report.advice,
+                    detail: report.detail,
+                    planned: s.reason.is_planned(),
+                }
             })
             .collect(),
         confirmations,
@@ -1703,6 +1714,36 @@ mod tests {
         assert!(dto.skipped.is_empty());
         assert!(dto.confirmations.is_empty());
         assert!(dto.selectable_items.is_empty());
+    }
+
+    #[test]
+    fn to_dto_explains_a_refused_trash_move_and_marks_predictions() {
+        let mut result = CleanResult::freed("orphan-containers", 0, false);
+        result.skipped = vec![
+            sasurahime::cleaner::SkippedEntry {
+                path: PathBuf::from("/Users/x/Library/Group Containers/group.example"),
+                reason: sasurahime::cleaner::SkipCause::Delete(
+                    sasurahime::cleaner::DeleteError::TrashRefused(
+                        "you don\u{2019}t have permission to access it".to_string(),
+                    ),
+                ),
+            },
+            sasurahime::cleaner::SkippedEntry {
+                path: PathBuf::from("/Users/x/busy"),
+                reason: sasurahime::cleaner::SkipCause::Planned("running".to_string()),
+            },
+        ];
+        let dto = to_dto(&result, false, &Config::default(), Vec::new(), Vec::new());
+        assert!(dto.skipped[0].reason.contains("権限がない"));
+        assert!(dto.skipped[0].advice.is_some());
+        assert!(dto.skipped[0]
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("permission"));
+        assert!(!dto.skipped[0].planned);
+        assert!(dto.skipped[1].planned);
+        assert_eq!(dto.skipped[1].reason, "running");
     }
 
     #[test]

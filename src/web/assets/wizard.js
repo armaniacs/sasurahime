@@ -11,6 +11,7 @@ import {
 } from "./api.js";
 import { T } from "./i18n.js";
 import { previewFreedText, previewTotalText } from "./previewText.js";
+import { jobOutcomeView } from "./runOutcome.js";
 import {
   MULTI_SELECT_REQUIRED_TARGETS,
   buildWizardBar,
@@ -22,7 +23,7 @@ import {
   skippedCategoryClass,
   skippedCategoryLabel,
 } from "./flow.js";
-import { buildCopyCommandRow, buildTable, el, errorText, tdText } from "./dom.js";
+import { buildCopyCommandRow, buildTable, el, errorText, skipReasonCell } from "./dom.js";
 import { createWatch } from "./watch.js";
 import { setActivityDigest, setActivityIdle } from "./activity.js";
 import { frozenMode, lastScanData, setLatestScanDigest, setScanRefreshPending } from "./appState.js";
@@ -790,6 +791,7 @@ async function startBatchExecution() {
         status: "not_run",
         freedBytes: 0,
         skipped: 0,
+        usesTrash: false,
         skippedDetails: [],
         errorSummary: null,
         sudoCommands: [],
@@ -856,7 +858,20 @@ export function renderStep3Card() {
     const head = el("div", null, "outcome-head");
     const left = el("div", null, "row");
     left.appendChild(el("strong", entry.label));
-    if (entry.status === "done") {
+    const view =
+      entry.status === "done" && typeof entry.freedBytes === "number"
+        ? jobOutcomeView(
+            {
+              freedBytes: entry.freedBytes,
+              usesTrash: entry.usesTrash,
+              failedCount: entry.skipped,
+            },
+            T
+          )
+        : null;
+    if (view && view.badge) {
+      left.appendChild(el("span", view.badge.label, view.badge.cls));
+    } else if (entry.status === "done") {
       left.appendChild(el("span", jobStatusLabel("done"), jobStatusClass("done")));
     } else if (entry.status === "failed") {
       left.appendChild(el("span", jobStatusLabel("failed"), jobStatusClass("failed")));
@@ -866,15 +881,19 @@ export function renderStep3Card() {
     head.appendChild(left);
 
     const right = el("div", null, "row");
-    if (entry.status === "done" && typeof entry.freedBytes === "number") {
+    if (view && view.showFreed) {
       right.appendChild(
         el("span", T.freed + ": " + formatBytes(entry.freedBytes), "num")
       );
     }
-    if (entry.skipped > 0) {
-      right.appendChild(
-        el("span", T.jobSkipped + ": " + String(entry.skipped), "badge badge-warn")
-      );
+    if (view && view.method) {
+      right.appendChild(el("span", view.method, "badge"));
+    }
+    if (view && view.failedText) {
+      right.appendChild(el("span", view.failedText, "badge badge-warn"));
+    } else if (!view && entry.skipped > 0) {
+      const text = T.failedCountPrefix + String(entry.skipped) + T.failedCountSuffix;
+      right.appendChild(el("span", text, "badge badge-warn"));
     }
     head.appendChild(right);
     outCard.appendChild(head);
@@ -894,7 +913,7 @@ export function renderStep3Card() {
     }
 
     if (Array.isArray(entry.skippedDetails) && entry.skippedDetails.length > 0) {
-      outCard.appendChild(el("h4", T.skippedDetailsTitle));
+      outCard.appendChild(el("h4", T.failedDetailsTitle));
       const rows = entry.skippedDetails.map((d) => {
         const catTd = document.createElement("td");
         catTd.appendChild(
@@ -902,7 +921,7 @@ export function renderStep3Card() {
         );
         const pathTd = document.createElement("td");
         pathTd.appendChild(el("code", d.path || ""));
-        const reasonTd = tdText(d.reason || "");
+        const reasonTd = skipReasonCell(d, T);
         return [catTd, pathTd, reasonTd];
       });
       outCard.appendChild(
@@ -968,6 +987,7 @@ async function runBatchConfirm(candidates, statusBox, approvedIds) {
           : 0;
       const skipped =
         jobView && typeof jobView.skipped === "number" ? jobView.skipped : 0;
+      const usesTrash = Boolean(jobView && jobView.uses_trash);
       const ok = kind === "done" && !errorSummary;
       entries.push({
         label: cand.label,
@@ -976,6 +996,7 @@ async function runBatchConfirm(candidates, statusBox, approvedIds) {
         status: ok ? "done" : "failed",
         freedBytes,
         skipped,
+        usesTrash,
         skippedDetails,
         errorSummary,
         sudoCommands,
@@ -986,7 +1007,11 @@ async function runBatchConfirm(candidates, statusBox, approvedIds) {
         line.textContent = cand.label + " ― " + T.batchFailed;
         return { entries, stoppedAt: cand };
       }
-      line.textContent = cand.label + " ― " + T.batchDone;
+      const view = jobOutcomeView(
+        { freedBytes: freedBytes || 0, usesTrash, failedCount: skipped },
+        T
+      );
+      line.textContent = cand.label + " ― " + view.line;
     } catch (e) {
       line.textContent = cand.label + " ― " + T.batchFailed + " (" + errorText(e) + ")";
       entries.push({
@@ -996,6 +1021,7 @@ async function runBatchConfirm(candidates, statusBox, approvedIds) {
         status: "failed",
         freedBytes: 0,
         skipped: 0,
+        usesTrash: false,
         skippedDetails: [],
         errorSummary: null,
         sudoCommands: [],

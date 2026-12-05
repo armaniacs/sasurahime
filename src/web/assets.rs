@@ -18,6 +18,7 @@
 //! GET /scanList.js
 //! GET /wizard.js
 //! GET /previewText.js
+//! GET /runOutcome.js
 //! GET /exploreView.js
 //! GET /configView.js
 //! GET /historyView.js
@@ -50,6 +51,7 @@ pub static ASSET_TABLE: &[(&str, &str, &str)] = &[
     ("/scanList.js", MIME_JS, "scanList.js"),
     ("/wizard.js", MIME_JS, "wizard.js"),
     ("/previewText.js", MIME_JS, "previewText.js"),
+    ("/runOutcome.js", MIME_JS, "runOutcome.js"),
     ("/exploreView.js", MIME_JS, "exploreView.js"),
     ("/configView.js", MIME_JS, "configView.js"),
     ("/historyView.js", MIME_JS, "historyView.js"),
@@ -76,6 +78,7 @@ fn embedded_body(url_path: &str) -> Option<&'static str> {
         "/scanList.js" => Some(include_str!("assets/scanList.js")),
         "/wizard.js" => Some(include_str!("assets/wizard.js")),
         "/previewText.js" => Some(include_str!("assets/previewText.js")),
+        "/runOutcome.js" => Some(include_str!("assets/runOutcome.js")),
         "/exploreView.js" => Some(include_str!("assets/exploreView.js")),
         "/configView.js" => Some(include_str!("assets/configView.js")),
         "/historyView.js" => Some(include_str!("assets/historyView.js")),
@@ -412,7 +415,7 @@ mod tests {
             "個別項目を選ぶ",
             "個別項目を閉じる",
             "実行前の必須確認",
-            "スキップされた項目の内訳",
+            "削除できなかった項目",
             "権限不足",
             "使用中",
             "ゴミ箱移動拒否",

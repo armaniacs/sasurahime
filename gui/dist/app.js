@@ -11,6 +11,8 @@ import {
 // The preview summary's byte-source decision is pure too (no DOM) so
 // scripts/check-gui-preview-summary.mjs can pin it under plain node.
 import { previewSummaryDecision } from "./preview-summary.js";
+// Run-result wording, pinned by scripts/check-gui-run-outcome.mjs.
+import { exploreResultText, runResultText, skipLine } from "./run-outcome.js";
 
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
@@ -350,7 +352,7 @@ async function runClean() {
     if (seq !== detailState.seq) {
       return;
     }
-    renderResult("clean-result", "clean-summary", "clean-skips", dto, dto.dryRun);
+    const outcome = renderResult("clean-result", "clean-summary", "clean-skips", dto, dto.dryRun);
     // A finished run invalidates the preview: re-preview before another run.
     // The selection is dropped with it — the deleted items no longer
     // enumerate, so a stale id would only preview into nothing (web's flow
@@ -358,8 +360,7 @@ async function runClean() {
     detailState.previewed = false;
     detailState.selected.clear();
     renderSelectableItems();
-    document.getElementById("detail-hint").textContent =
-      "実行が完了しました。もう一度実行する場合は「プレビュー」からやり直してください。";
+    document.getElementById("detail-hint").textContent = outcome.hint;
   } catch (err) {
     if (seq === detailState.seq) {
       errorLine.textContent = typeof err === "string" ? err : String(err);
@@ -563,23 +564,54 @@ function previewBytesPart(dto) {
   return "解放見込み: 試算なし";
 }
 
+function renderSkipList(listId, skipped) {
+  const list = document.getElementById(listId);
+  while (list.firstChild) {
+    list.removeChild(list.firstChild);
+  }
+  for (const skip of skipped || []) {
+    list.appendChild(buildSkipRow(skip));
+  }
+}
+
+function buildSkipRow(skip) {
+  const li = el("li", skipLine(skip));
+  if (skip.advice) {
+    li.appendChild(el("div", `対処: ${skip.advice}`));
+  }
+  if (skip.detail) {
+    const details = document.createElement("details");
+    details.appendChild(el("summary", "詳細"));
+    details.appendChild(el("div", skip.detail, "skip-detail"));
+    li.appendChild(details);
+  }
+  return li;
+}
+
+// Returns the run's outcome wording (null for a preview).
 function renderResult(boxId, summaryId, listId, dto, isPreview) {
   const summary = document.getElementById(summaryId);
-  const parts = [`対象: ${dto.name || "-"}`];
-  parts.push(
-    isPreview ? previewBytesPart(dto) : `解放済み: ${formatBytes(dto.bytesFreed)}`,
-  );
-  parts.push(dto.usesTrash ? "ごみ箱へ移動" : "完全削除");
-  summary.textContent = parts.join(" / ");
+  let outcome = null;
+  if (isPreview) {
+    summary.textContent = [
+      `対象: ${dto.name || "-"}`,
+      previewBytesPart(dto),
+      dto.usesTrash ? "ごみ箱へ移動" : "完全削除",
+    ].join(" / ");
+  } else {
+    outcome = runResultText({
+      name: dto.name,
+      freedText: formatBytes(dto.bytesFreed),
+      bytesFreed: dto.bytesFreed,
+      usesTrash: dto.usesTrash,
+      skipped: dto.skipped,
+    });
+    summary.textContent = outcome.summary;
+  }
 
-  const skips = document.getElementById(listId);
-  while (skips.firstChild) {
-    skips.removeChild(skips.firstChild);
-  }
-  for (const skip of dto.skipped || []) {
-    skips.appendChild(el("li", `${skip.path} — ${skip.reason}`));
-  }
+  renderSkipList(listId, dto.skipped);
   setHidden(document.getElementById(boxId), false);
+  return outcome;
 }
 
 // ---------------------------------------------------------------------------
@@ -1095,15 +1127,13 @@ async function runExploreClean() {
     }
     renderExploreResults();
 
-    const summary = document.getElementById("explore-clean-summary");
-    const parts = [
-      dto.usesTrash ? "ごみ箱へ移動" : "完全削除",
-      `解放済み: ${formatBytes(dto.freedBytes)}`,
-    ];
-    if (dto.skippedCount > 0) {
-      parts.push(`除外: ${dto.skippedCount}`);
-    }
-    summary.textContent = parts.join(" / ");
+    document.getElementById("explore-clean-summary").textContent = exploreResultText({
+      freedText: formatBytes(dto.freedBytes),
+      usesTrash: dto.usesTrash,
+      cleanedCount: cleaned.size,
+      failedCount: dto.skippedCount,
+    }).summary;
+    renderSkipList("explore-clean-skips", dto.skippedDetails);
     const pathList = document.getElementById("explore-clean-paths");
     while (pathList.firstChild) {
       pathList.removeChild(pathList.firstChild);

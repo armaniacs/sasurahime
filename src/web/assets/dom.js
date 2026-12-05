@@ -2,6 +2,23 @@
 import { clearNode } from "./api.js";
 import { T } from "./i18n.js";
 
+// A skipped entry's reason cell: the sentence, the advice when there is one,
+// and the original error behind a disclosure.
+export function skipReasonCell(entry, labels) {
+  const td = document.createElement("td");
+  td.appendChild(el("div", entry.reason || ""));
+  if (entry.advice) {
+    td.appendChild(el("div", labels.errorAdvicePrefix + entry.advice, "muted"));
+  }
+  if (entry.detail) {
+    const details = document.createElement("details");
+    details.appendChild(el("summary", labels.rawDetail));
+    details.appendChild(el("div", entry.detail, "muted"));
+    td.appendChild(details);
+  }
+  return td;
+}
+
 export function el(tag, text, cls) {
   const n = document.createElement(tag);
   if (cls) {

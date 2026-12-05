@@ -91,6 +91,7 @@ jobs:
         run: |
           node --check gui/dist/app.js
           node --check gui/dist/run-gate.js
+          node --check gui/dist/run-outcome.js
 
       - name: Shell script syntax (bash -n)
         run: bash -n scripts/*.sh

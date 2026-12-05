@@ -2269,7 +2269,20 @@ fn e2e_permission_denied_skip_reports_sanitized_skipped_details() {
     assert_eq!(skipped.len(), 1, "{jv}");
     assert_eq!(skipped[0]["path"], "~/Library/Logs/locked-app");
     assert_eq!(skipped[0]["category"], "permission_denied");
-    assert!(!skipped[0]["reason"].as_str().unwrap_or("").is_empty());
+    let reason = skipped[0]["reason"].as_str().unwrap_or("");
+    assert!(reason.contains("権限がない"), "{jv}");
+    assert!(
+        skipped[0]["advice"].as_str().is_some_and(|a| !a.is_empty()),
+        "{jv}"
+    );
+    assert!(
+        skipped[0]["detail"].as_str().is_some_and(|d| !d.is_empty()),
+        "{jv}"
+    );
+    // The shape the result view reads as "nothing was deleted".
+    assert_eq!(jv["job"]["freed_bytes"], 0, "{jv}");
+    assert_eq!(jv["job"]["uses_trash"], false, "{jv}");
+    assert_eq!(jv["job"]["skipped"], 1, "{jv}");
 
     let _ = server.child.kill();
     let _ = server.child.wait();

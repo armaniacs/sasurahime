@@ -5,7 +5,8 @@
 import { req, clearNode, formatBytes, subscribeExploreEvents } from "./api.js";
 import { T } from "./i18n.js";
 import { focusStepCard, parseDigest, skippedCategoryLabel, skippedCategoryClass } from "./flow.js";
-import { buildTable, el, errorText, tdCheckbox, tdText, showError } from "./dom.js";
+import { buildTable, el, errorText, tdCheckbox, tdText, showError, skipReasonCell } from "./dom.js";
+import { exploreOutcomeView } from "./runOutcome.js";
 import { createWatch } from "./watch.js";
 import { setActivityDigest, setActivityIdle } from "./activity.js";
 import { frozenMode } from "./appState.js";
@@ -551,26 +552,31 @@ function renderExploreCleanOutcome(root) {
 
   const head = el("div", null, "outcome-head");
   const left = el("div", null, "row");
-  left.appendChild(el("h3", T.exploreCleanDoneTitle));
   const usesTrash = Boolean(exploreCleanOutcome.uses_trash);
-  left.appendChild(
-    el(
-      "span",
-      usesTrash ? T.exploreUsesTrash : T.explorePermanentDelete,
-      usesTrash ? "badge badge-ok" : "badge badge-warn"
-    )
+  const view = exploreOutcomeView(
+    {
+      usesTrash,
+      cleanedCount: (exploreCleanOutcome.cleaned_paths || []).length,
+      failedCount: Number(exploreCleanOutcome.skipped_count) || 0,
+    },
+    T
   );
+  left.appendChild(el("h3", view.title));
+  if (view.method) {
+    left.appendChild(
+      el("span", view.method, usesTrash ? "badge badge-ok" : "badge badge-warn")
+    );
+  }
   head.appendChild(left);
 
   const right = el("div", null, "row");
-  right.appendChild(
-    el("span", T.freed + ": " + formatBytes(exploreCleanOutcome.freed_bytes || 0), "num")
-  );
-  const skippedCount = Number(exploreCleanOutcome.skipped_count) || 0;
-  if (skippedCount > 0) {
+  if (view.showFreed) {
     right.appendChild(
-      el("span", T.jobSkipped + ": " + String(skippedCount), "badge badge-warn")
+      el("span", T.freed + ": " + formatBytes(exploreCleanOutcome.freed_bytes || 0), "num")
     );
+  }
+  if (view.failedText) {
+    right.appendChild(el("span", view.failedText, "badge badge-warn"));
   }
   head.appendChild(right);
   card.appendChild(head);
@@ -592,7 +598,7 @@ function renderExploreCleanOutcome(root) {
     ? exploreCleanOutcome.skipped_details
     : [];
   if (skippedDetails.length > 0) {
-    card.appendChild(el("h4", T.skippedDetailsTitle));
+    card.appendChild(el("h4", T.failedDetailsTitle));
     const rows = skippedDetails.map((d) => {
       const catTd = document.createElement("td");
       catTd.appendChild(
@@ -600,7 +606,7 @@ function renderExploreCleanOutcome(root) {
       );
       const pathTd = document.createElement("td");
       pathTd.appendChild(el("code", d.path || ""));
-      const reasonTd = tdText(d.reason || "");
+      const reasonTd = skipReasonCell(d, T);
       return [catTd, pathTd, reasonTd];
     });
     card.appendChild(buildTable([T.status, T.skippedPathHeader, T.reason], rows));
