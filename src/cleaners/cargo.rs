@@ -317,4 +317,28 @@ mod tests {
         assert!(!r_perm.uses_trash);
         assert!(reg.join("dummy.crate").exists(), "dry-run deletes nothing");
     }
+
+    #[test]
+    fn detect_sums_four_fixed_paths_and_ignores_target_dirs() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        // ~/.cargo layout under fake HOME
+        for sub in ["registry/cache/pkg", "registry/src/pkg", "git/db/repo", "git/checkouts/co"] {
+            let d = tmp.path().join(".cargo").join(sub);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("blob.bin"), vec![0u8; 1024]).unwrap();
+        }
+        // A stale project target/ that must NOT be counted anymore
+        let target = tmp.path().join("myproj/target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("big.o"), vec![0u8; 8192]).unwrap();
+
+        let cleaner = CargoCleaner::new(tmp.path(), Box::new(crate::command::SystemCommandRunner));
+        let result = cleaner.detect();
+        let expect: u64 = ["registry/cache", "registry/src", "git/db", "git/checkouts"]
+            .iter()
+            .map(|s| crate::format::dir_size(&tmp.path().join(".cargo").join(s)))
+            .sum();
+        assert_eq!(result.bytes_for_test(), expect);
+        assert!(result.bytes_for_test() < expect + 8192);
+    }
 }
