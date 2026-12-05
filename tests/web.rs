@@ -2740,3 +2740,101 @@ fn jobs_accept_a_serving_safaris_bare_hints_job_over_tcp() {
     let _ = server.child.kill();
     let _ = server.child.wait();
 }
+
+#[test]
+fn web_startup_emits_deprecation_warning_on_stderr() {
+    // PBI 2026-12-05-15 Task 1 (red): `sasurahime web` must print the
+    // deprecation notice to stderr at startup while the Web UI keeps
+    // working. STDERR-only: stdout carries no warning so --json/pipes stay
+    // intact. Fails until Task 2 wires the eprintln! in run_web_flow.
+    let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
+    let tmp = setup_home();
+    let bin = assert_cmd::cargo::cargo_bin("sasurahime");
+    let mut child = Command::new(bin)
+        .arg("web")
+        .arg("--no-open")
+        .arg("--port")
+        .arg("0")
+        .env("HOME", tmp.path())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn server");
+
+    // Collect every stderr line up to the server URL: the notice, once
+    // wired, is printed before the URL line (both go to stderr, in order).
+    let stderr = child.stderr.take().expect("stderr");
+    let mut reader = BufReader::new(stderr);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut startup_lines = Vec::new();
+    let (port, code) = loop {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("timed out waiting for server URL");
+        }
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("stderr line");
+        let line = line.trim().to_string();
+        if let Some(rest) = line.strip_prefix("http://127.0.0.1:") {
+            if let Some((port_part, code_part)) = rest.split_once("/#exchange=") {
+                let port: u16 = port_part.parse().expect("port");
+                assert_ne!(port, 0, "ephemeral port must resolve");
+                break (port, code_part.to_string());
+            }
+        }
+        startup_lines.push(line);
+    };
+
+    // One-shot stdout capture: a stray println! would flush through the
+    // line-buffered pipe at once, so a single blocking read is enough.
+    let stdout = child.stdout.take().expect("stdout");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut pipe = stdout;
+        let mut buf = [0u8; 8192];
+        let n = std::io::Read::read(&mut pipe, &mut buf).unwrap_or(0);
+        let _ = tx.send(buf[..n].to_vec());
+    });
+    // The rest of stderr is noise for this test; drain it like the other
+    // web E2E tests so a chatty server can never block on a full pipe.
+    let rest = reader.into_inner();
+    std::thread::spawn(move || drain_stderr(rest));
+
+    let mut server = Server {
+        child,
+        port,
+        code,
+        _tmp: tmp,
+    };
+    // The Web UI must stay fully functional while warning.
+    let _token = exchange(&server);
+
+    // No warning bytes may arrive on stdout within a grace window; absence
+    // (timeout) means the server stayed silent there.
+    let stdout_bytes: Option<Vec<u8>> = rx.recv_timeout(Duration::from_secs(3)).ok();
+    // Kill before asserting so a red run never orphans a bound server.
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+
+    let startup = startup_lines.join("\n");
+    let lowered = startup.to_lowercase();
+    assert!(
+        lowered.contains("deprecat"),
+        "startup stderr must carry the deprecation notice, got:\n{startup}"
+    );
+    assert!(
+        lowered.contains("tauri"),
+        "the notice must point at the Tauri GUI migration, got:\n{startup}"
+    );
+    assert!(
+        startup.contains("将来"),
+        "the notice must carry the Japanese removal notice, got:\n{startup}"
+    );
+    if let Some(bytes) = stdout_bytes {
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            !text.to_lowercase().contains("deprecat"),
+            "the deprecation notice must go to stderr, never stdout, got stdout:\n{text}"
+        );
+    }
+}
