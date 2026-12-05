@@ -2,10 +2,12 @@ use crate::cleaner::{CleanOptions, CleanResult, Cleaner, ScanResult, ScanStatus,
 use crate::command::CommandRunner;
 use crate::format::{dir_size, format_bytes};
 use crate::installed_apps::{
-    collect_declared_groups, collect_installed_ids, default_app_roots, DeclaredGroups,
+    collect_declared_groups, collect_installed_ids, collect_nested_ids, default_app_roots,
+    list_code_bundles,
 };
 use crate::progress::ProgressReporter;
 use anyhow::Result;
+use std::cell::OnceCell;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -173,9 +175,9 @@ pub struct OrphanScan {
     /// Folders (or whole roots) that could not be listed. Without Full Disk
     /// Access, macOS denies access to other apps' containers.
     pub unreadable: usize,
-    /// Group Containers left out because `unverified_apps` is non-empty.
+    /// Folders left out because `unverified_apps` is non-empty.
     pub withheld: usize,
-    /// Code whose application groups could not be determined.
+    /// App folders or bundles that could not be examined.
     pub unverified_apps: Vec<PathBuf>,
 }
 
@@ -197,14 +199,23 @@ fn child_dir_names(dir: &Path) -> std::io::Result<Vec<String>> {
     Ok(names)
 }
 
-/// `declared_groups` is only called when a Group Container would otherwise be
-/// reported, because reading entitlements takes seconds. If any of them are
-/// unknown, no Group Container is reported: a folder cannot be called a
-/// leftover while some installed code may claim it.
+/// What the bundles inside installed apps claim, beyond the apps' own IDs.
+#[derive(Debug, Default)]
+pub struct Claims {
+    pub installed_ids: HashSet<String>,
+    pub groups: HashSet<String>,
+    /// While non-empty, the claims are incomplete.
+    pub unverified: Vec<PathBuf>,
+}
+
+/// `claims` is only called for a root that would otherwise report something,
+/// because looking inside every app takes seconds. If the claims are
+/// incomplete, nothing under that root is reported: a folder cannot be called a
+/// leftover while some installed code may own it.
 pub fn scan_roots(
     roots: &[(ContainerKind, PathBuf)],
     installed: &HashSet<String>,
-    declared_groups: impl Fn() -> DeclaredGroups,
+    claims: impl Fn(ContainerKind) -> Claims,
 ) -> OrphanScan {
     let mut scan = OrphanScan::default();
     for (kind, root) in roots {
@@ -217,15 +228,18 @@ pub fn scan_roots(
             }
         };
         let mut orphans = find_orphan_names(*kind, &names, installed, &HashSet::new());
-        if *kind == ContainerKind::GroupContainers && !orphans.is_empty() {
-            let declared = declared_groups();
-            if declared.unverified.is_empty() {
-                orphans = find_orphan_names(*kind, &names, installed, &declared.ids);
-            } else {
+        if !orphans.is_empty() {
+            let claimed = claims(*kind);
+            if !claimed.unverified.is_empty() {
                 scan.withheld += orphans.len();
-                scan.unverified_apps = declared.unverified;
+                scan.unverified_apps.extend(claimed.unverified);
+                scan.unverified_apps.sort();
+                scan.unverified_apps.dedup();
                 continue;
             }
+            let owners: HashSet<String> =
+                installed.union(&claimed.installed_ids).cloned().collect();
+            orphans = find_orphan_names(*kind, &names, &owners, &claimed.groups);
         }
         for name in orphans {
             let path = root.join(&name);
@@ -301,8 +315,24 @@ impl OrphanContainersCleaner {
 
     pub fn scan(&self) -> OrphanScan {
         let installed = collect_installed_ids(&self.app_dirs, self.runner.as_ref());
-        scan_roots(&self.roots(), &installed, || {
-            collect_declared_groups(&self.app_dirs, self.runner.as_ref())
+        let inventory = OnceCell::new();
+        scan_roots(&self.roots(), &installed, |kind| {
+            let code = inventory.get_or_init(|| list_code_bundles(&self.app_dirs));
+            match kind {
+                ContainerKind::Containers => Claims {
+                    installed_ids: collect_nested_ids(code, self.runner.as_ref()),
+                    unverified: code.unlisted.clone(),
+                    ..Default::default()
+                },
+                ContainerKind::GroupContainers => {
+                    let declared = collect_declared_groups(code, self.runner.as_ref());
+                    Claims {
+                        groups: declared.ids,
+                        unverified: declared.unverified,
+                        ..Default::default()
+                    }
+                }
+            }
         })
     }
 }
@@ -348,12 +378,12 @@ pub fn unreadable_hint(count: usize) -> Option<String> {
     ))
 }
 
-/// Message shown when Group Containers were left out of the result.
+/// Message shown when folders were left out of the result.
 pub fn unverified_hint(scan: &OrphanScan) -> Option<String> {
     let first = scan.unverified_apps.first()?;
     Some(format!(
-        "[orphan-containers] {} Group Container(s) were not reported: the entitlements of \
-         {} item(s) inside installed apps could not be read (first: {}).",
+        "[orphan-containers] {} folder(s) were not reported: {} item(s) in the app folders \
+         could not be examined (first: {}).",
         scan.withheld,
         scan.unverified_apps.len(),
         first.display()
@@ -1488,5 +1518,68 @@ mod tests {
             &set(&[]),
         );
         assert_eq!(found, strings(&["group.is.workflowx.app"]));
+    }
+
+    fn with_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn unlistable_app_folder_withholds_both_kinds() {
+        let tmp = TempDir::new().unwrap();
+        let hidden = tmp.path().join("Applications/Suite");
+        write_app(&hidden, "Inside.app", "com.example.inside");
+        write_container(tmp.path(), "Containers", "com.example.inside");
+        write_container(tmp.path(), "Group Containers", "group.example.inside");
+        with_mode(&hidden, 0o000);
+        let scan = cleaner_for(&tmp).scan();
+        with_mode(&hidden, 0o755);
+        assert!(scan.candidates.is_empty(), "{:?}", names(&scan));
+        assert_eq!(scan.withheld, 2);
+        assert_eq!(scan.unverified_apps, vec![hidden]);
+    }
+
+    #[test]
+    fn unlistable_app_root_withholds_but_a_missing_one_does_not() {
+        let tmp = TempDir::new().unwrap();
+        let apps = tmp.path().join("Applications");
+        fs::create_dir_all(&apps).unwrap();
+        write_container(tmp.path(), "Containers", "com.example.gone");
+        let cl = cleaner_for(&tmp).with_app_dirs(vec![tmp.path().join("missing"), apps.clone()]);
+        assert_eq!(names(&cl.scan()), ["com.example.gone"]);
+        with_mode(&apps, 0o000);
+        let scan = cl.scan();
+        with_mode(&apps, 0o755);
+        assert!(scan.candidates.is_empty());
+        assert_eq!(scan.unverified_apps, vec![apps]);
+    }
+
+    #[test]
+    fn containers_of_bundles_nested_in_apps_are_owned() {
+        let tmp = TempDir::new().unwrap();
+        let apps = tmp.path().join("Applications");
+        write_app(&apps, "Host.app", "com.example.host");
+        for (rel, id) in [
+            (
+                "Host.app/Contents/Library/LoginItems/L.app",
+                "org.example.LoginItem",
+            ),
+            ("Host.app/Contents/XPCServices/X.xpc", "org.example.xpc"),
+            ("Host.app/Contents/PlugIns/E.appex", "org.example.appex"),
+        ] {
+            write_app(&apps, rel, id);
+            write_container(tmp.path(), "Containers", id);
+        }
+        // iOS-style wrapped bundles keep Info.plist at the bundle root.
+        let flat = apps.join("Host.app/Wrapper/Flat.app");
+        fs::create_dir_all(&flat).unwrap();
+        fs::write(flat.join("Info.plist"), plist_xml("org.example.flat")).unwrap();
+        write_container(tmp.path(), "Containers", "org.example.flat");
+        write_container(tmp.path(), "Containers", "org.example.gone");
+        let cl =
+            OrphanContainersCleaner::new(tmp.path(), Box::new(MockRunner::new().with_not_found()))
+                .with_app_dirs(vec![apps]);
+        assert_eq!(names(&cl.scan()), ["org.example.gone"]);
     }
 }

@@ -71,48 +71,85 @@ pub fn read_app_identity(plist: &Path, runner: &dyn CommandRunner) -> Option<App
     parse_app_identity_from_xml(std::str::from_utf8(&bytes).ok()?)
 }
 
-/// An `.app` bundle probe shared with the orphan-containers cleaner:
-/// case-insensitive `.app` extension plus a directory check, so a plain file
-/// named `Foo.app` is never treated as a bundle.
-pub(crate) fn is_app_bundle(p: &Path) -> bool {
-    p.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("app"))
-        && p.is_dir()
-}
-
 /// `.app` bundles directly under each root, plus one level of subfolders
 /// (for example `/Applications/Setapp/*.app`). Symlinked folders are not
-/// followed: an unreadable file type is treated as a symlink. Overlapping
-/// roots list each distinct bundle path once, so every bundle is read once
-/// (the canonical root list makes a Utilities app visible through two roots).
+/// followed. Overlapping roots list each distinct bundle path once, so every
+/// bundle is read once (the canonical root list makes a Utilities app visible
+/// through two roots).
 pub(crate) fn list_app_bundles(roots: &[PathBuf]) -> Vec<PathBuf> {
+    walk_app_roots(roots, &mut Vec::new())
+}
+
+/// Like [`list_app_bundles`], also recording every path that exists but could
+/// not be examined, so a caller can tell "no app there" from "unknown".
+fn walk_app_roots(roots: &[PathBuf], unlisted: &mut Vec<PathBuf>) -> Vec<PathBuf> {
     let mut seen = HashSet::new();
     let mut found = Vec::new();
     for root in roots {
-        let Ok(rd) = fs::read_dir(root) else {
-            continue;
-        };
-        for entry in rd.flatten() {
-            let path = entry.path();
-            if is_app_bundle(&path) {
-                if seen.insert(path.clone()) {
-                    found.push(path);
+        for (path, is_real_dir) in list_entries(root, unlisted) {
+            if is_app_named(&path) {
+                match fs::metadata(&path) {
+                    Ok(m) if m.is_dir() => {
+                        if seen.insert(path.clone()) {
+                            found.push(path);
+                        }
+                        continue;
+                    }
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        unlisted.push(path);
+                        continue;
+                    }
+                    _ => {}
                 }
-                continue;
             }
-            let is_real_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
             if !is_real_dir {
                 continue;
             }
-            if let Ok(sub) = fs::read_dir(&path) {
-                for s in sub.flatten() {
-                    let sub_path = s.path();
-                    if is_app_bundle(&sub_path) && seen.insert(sub_path.clone()) {
-                        found.push(sub_path);
+            for (sub_path, _) in list_entries(&path, unlisted) {
+                if !is_app_named(&sub_path) {
+                    continue;
+                }
+                match fs::metadata(&sub_path) {
+                    Ok(m) if m.is_dir() => {
+                        if seen.insert(sub_path.clone()) {
+                            found.push(sub_path);
+                        }
                     }
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => unlisted.push(sub_path),
+                    _ => {}
                 }
             }
+        }
+    }
+    found
+}
+
+/// Case-insensitive `.app` extension; callers still require a directory, so a
+/// plain file named `Foo.app` is never treated as a bundle.
+fn is_app_named(p: &Path) -> bool {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+}
+
+/// Entries of `dir` with a "real directory, not a symlink" flag. A missing
+/// `dir` has no entries; any other failure is recorded in `unlisted`.
+fn list_entries(dir: &Path, unlisted: &mut Vec<PathBuf>) -> Vec<(PathBuf, bool)> {
+    let mut found = Vec::new();
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                unlisted.push(dir.to_path_buf());
+            }
+            return found;
+        }
+    };
+    for entry in entries {
+        match entry.and_then(|e| Ok((e.path(), e.file_type()?))) {
+            Ok((path, file_type)) => found.push((path, file_type.is_dir())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => unlisted.push(dir.to_path_buf()),
         }
     }
     found
@@ -182,7 +219,8 @@ pub fn parse_application_groups(xml: &str) -> Option<Vec<String>> {
 
 fn take_string(xml: &str) -> Option<(String, &str)> {
     let (value, tail) = xml.strip_prefix("<string>")?.split_once("</string>")?;
-    if value.contains('<') {
+    // Entities are not decoded; group IDs cannot contain the escaped characters.
+    if value.contains(['<', '&']) {
         return None;
     }
     Some((value.to_string(), tail))
@@ -192,42 +230,100 @@ fn take_string(xml: &str) -> Option<(String, &str)> {
 #[derive(Debug, Default)]
 pub struct DeclaredGroups {
     pub ids: HashSet<String>,
-    /// Code (or folders inside a bundle) whose declarations are unknown. While
-    /// this is non-empty, `ids` is incomplete.
+    /// Code (or folders) whose declarations are unknown. While this is
+    /// non-empty, `ids` is incomplete.
     pub unverified: Vec<PathBuf>,
 }
 
-/// `app` and every code bundle nested in it at any depth: helpers and app
-/// extensions can declare groups that the outer app does not. Symlinks are not
-/// followed, so versioned framework aliases are walked once.
-fn code_bundles(app: &Path, unverified: &mut Vec<PathBuf>) -> Vec<PathBuf> {
+#[derive(Debug)]
+pub struct CodeBundle {
+    pub path: PathBuf,
+    pub nested: bool,
+}
+
+/// Every installed app and every code bundle inside it.
+#[derive(Debug, Default)]
+pub struct CodeInventory {
+    pub bundles: Vec<CodeBundle>,
+    /// Paths that could not be examined. While this is non-empty, the
+    /// inventory is incomplete.
+    pub unlisted: Vec<PathBuf>,
+}
+
+/// Helpers and app extensions at any depth carry their own bundle IDs and
+/// entitlements. Symlinks inside an app are not followed, so versioned
+/// framework aliases are walked once.
+pub fn list_code_bundles(app_dirs: &[PathBuf]) -> CodeInventory {
     const NESTED_EXTENSIONS: &[&str] = &["app", "appex", "xpc", "systemextension"];
-    let mut bundles = vec![app.to_path_buf()];
-    let mut pending = vec![app.to_path_buf()];
-    while let Some(dir) = pending.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            unverified.push(dir);
-            continue;
-        };
-        for entry in entries {
-            let Ok((path, file_type)) = entry.and_then(|e| Ok((e.path(), e.file_type()?))) else {
-                unverified.push(dir.clone());
-                continue;
-            };
-            if !file_type.is_dir() {
-                continue;
+    let mut inventory = CodeInventory::default();
+    for app in walk_app_roots(app_dirs, &mut inventory.unlisted) {
+        inventory.bundles.push(CodeBundle {
+            path: app.clone(),
+            nested: false,
+        });
+        let mut pending = vec![app];
+        while let Some(dir) = pending.pop() {
+            for (path, is_real_dir) in list_entries(&dir, &mut inventory.unlisted) {
+                if !is_real_dir {
+                    continue;
+                }
+                let is_bundle = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| NESTED_EXTENSIONS.iter().any(|n| e.eq_ignore_ascii_case(n)));
+                if is_bundle {
+                    inventory.bundles.push(CodeBundle {
+                        path: path.clone(),
+                        nested: true,
+                    });
+                }
+                pending.push(path);
             }
-            let is_bundle = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| NESTED_EXTENSIONS.iter().any(|n| e.eq_ignore_ascii_case(n)));
-            if is_bundle {
-                bundles.push(path.clone());
-            }
-            pending.push(path);
         }
     }
-    bundles
+    inventory.unlisted.sort();
+    inventory.unlisted.dedup();
+    inventory
+}
+
+/// Maps `items` on a few threads: a machine easily has several hundred bundles
+/// and each one may spawn a tool.
+fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(8);
+    let f = &f;
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = items
+            .chunks(items.len().div_ceil(workers))
+            .map(|chunk| scope.spawn(move || chunk.iter().map(f).collect::<Vec<_>>()))
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| {
+                h.join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    })
+}
+
+/// Lowercase bundle IDs of the bundles nested inside apps.
+pub fn collect_nested_ids(code: &CodeInventory, runner: &dyn CommandRunner) -> HashSet<String> {
+    let nested: Vec<&CodeBundle> = code.bundles.iter().filter(|b| b.nested).collect();
+    parallel_map(&nested, |bundle| {
+        // Wrapped iOS bundles have no `Contents` folder.
+        ["Contents/Info.plist", "Info.plist"]
+            .iter()
+            .find_map(|rel| read_app_identity(&bundle.path.join(rel), runner))
+    })
+    .into_iter()
+    .flatten()
+    .map(|app| app.bundle_id.to_ascii_lowercase())
+    .collect()
 }
 
 /// `None` when the declarations of `bundle` cannot be determined.
@@ -251,59 +347,32 @@ fn read_application_groups(
     }
     let stdout = std::str::from_utf8(&out.stdout).ok()?;
     // codesign can exit 0 without output when it rejects the entitlements blob.
-    if stdout.trim().is_empty() && stderr.contains("entitlements") {
+    // The `Executable=` line echoes the path, which may contain any word.
+    let complains = stderr
+        .lines()
+        .any(|l| !l.starts_with("Executable=") && l.contains("entitlements"));
+    if stdout.trim().is_empty() && complains {
         return None;
     }
     parse_application_groups(stdout)
 }
 
-/// Application groups declared in the code signatures of the apps under
-/// `app_dirs` and of the bundles nested in them. Read-only. The `codesign`
-/// calls run in parallel because a machine easily has several hundred bundles.
-pub fn collect_declared_groups(app_dirs: &[PathBuf], runner: &dyn CommandRunner) -> DeclaredGroups {
-    let mut declared = DeclaredGroups::default();
-    let mut targets = Vec::new();
-    for app in list_app_bundles(app_dirs) {
-        for (i, bundle) in code_bundles(&app, &mut declared.unverified)
-            .into_iter()
-            .enumerate()
-        {
-            targets.push((bundle, i > 0));
-        }
-    }
-    if targets.is_empty() {
-        return declared;
-    }
-    let workers = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(8);
-    let chunk_size = targets.len().div_ceil(workers);
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = targets
-            .chunks(chunk_size)
-            .map(|chunk| {
-                scope.spawn(move || {
-                    chunk
-                        .iter()
-                        .map(|(bundle, nested)| {
-                            (bundle, read_application_groups(bundle, *nested, runner))
-                        })
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        for handle in handles {
-            let results = handle
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-            for (bundle, groups) in results {
-                match groups {
-                    Some(groups) => declared.ids.extend(groups),
-                    None => declared.unverified.push(bundle.clone()),
-                }
-            }
-        }
+/// Application groups declared in the code signatures of the inventoried
+/// bundles. Read-only.
+pub fn collect_declared_groups(code: &CodeInventory, runner: &dyn CommandRunner) -> DeclaredGroups {
+    let mut declared = DeclaredGroups {
+        ids: HashSet::new(),
+        unverified: code.unlisted.clone(),
+    };
+    let results = parallel_map(&code.bundles, |bundle| {
+        read_application_groups(&bundle.path, bundle.nested, runner)
     });
+    for (bundle, groups) in code.bundles.iter().zip(results) {
+        match groups {
+            Some(groups) => declared.ids.extend(groups),
+            None => declared.unverified.push(bundle.path.clone()),
+        }
+    }
     declared.unverified.sort();
     declared
 }
@@ -476,6 +545,9 @@ mod tests {
             entitlements(&format!("{GROUPS_KEY}<array><string>g</array>")),
             entitlements(&format!("{GROUPS_KEY}<array><integer>1</integer></array>")),
             entitlements(&format!("{GROUPS_KEY}<true/>")),
+            entitlements(&format!(
+                "{GROUPS_KEY}<array><string>g&amp;h</string></array>"
+            )),
         ] {
             assert_eq!(parse_application_groups(&xml), None, "{xml}");
         }
@@ -524,7 +596,7 @@ mod tests {
             ("E.appex", 0, declaring("group.extension"), ""),
             ("H.app", 0, declaring("group.helper"), ""),
         ]);
-        let declared = collect_declared_groups(&[apps], &runner);
+        let declared = collect_declared_groups(&list_code_bundles(&[apps]), &runner);
         assert!(declared.unverified.is_empty(), "{:?}", declared.unverified);
         assert_eq!(
             declared.ids,
@@ -554,7 +626,7 @@ mod tests {
                 String::new(),
                 "x: code object is not signed at all",
             ),
-            ("Bare.app", 0, String::new(), "Executable=/x"),
+            ("Bare.app", 0, String::new(), "Executable=/entitlements/x"),
             ("Leftover.app", 1, String::new(), unrecognized),
             ("Broken.app", 1, String::new(), unrecognized),
             (
@@ -565,7 +637,8 @@ mod tests {
             ),
             ("Garbled.app", 0, "garbage".to_string(), ""),
         ]);
-        let declared = collect_declared_groups(std::slice::from_ref(&apps), &runner);
+        let declared =
+            collect_declared_groups(&list_code_bundles(std::slice::from_ref(&apps)), &runner);
         assert_eq!(
             declared.unverified,
             ["Broken.app", "Garbled.app", "Rejected.app", "Timeout.app"].map(|n| apps.join(n))
@@ -581,7 +654,7 @@ mod tests {
         fs::create_dir_all(&locked).unwrap();
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
         let runner = CodesignStub(vec![("A.app", 0, String::new(), "")]);
-        let declared = collect_declared_groups(&[apps], &runner);
+        let declared = collect_declared_groups(&list_code_bundles(&[apps]), &runner);
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(declared.unverified, vec![locked]);
     }

@@ -1279,17 +1279,19 @@ moved to the Trash (use `--permanent` to delete them instead).
    `com.apple.security.application-groups` entitlement of those apps and of every
    `.app`, `.appex`, `.xpc` and `.systemextension` nested in them, with
    `codesign -d --entitlements - --xml` (read-only; adds a few seconds).
-2. A `Containers` folder is kept when its name equals an installed ID or is a
-   dot-separated child of one (`com.foo.App.Helper` belongs to `com.foo.App`;
+2. A `Containers` folder is kept when its name equals an installed ID, or the
+   `CFBundleIdentifier` of a `.app`, `.appex`, `.xpc` or `.systemextension`
+   nested in an installed app, or is a dot-separated child of one (`com.foo.App.Helper` belongs to `com.foo.App`;
    `com.foo.AppX` does not). Matching is case-insensitive.
 3. For `Group Containers`, a leading team ID (10 uppercase letters or digits
    plus `.`) and then a leading `group.` / `groups.` are removed before the same
    matching. A folder whose name equals a declared application group is kept
    (case-insensitive). If any folder of a team matches an installed app, or a
-   declared group carries its team ID, every folder of that team is kept. If the
-   entitlements of any inspected item cannot be determined, no `Group Containers`
-   folder is reported, and a message names the first such item. Unsigned code
-   declares nothing.
+   declared group carries its team ID, every folder of that team is kept.
+   Unsigned code declares nothing. If an app folder or a folder inside an app
+   cannot be listed, no folder is reported; if the entitlements of any inspected
+   item cannot be determined, no `Group Containers` folder is reported. A
+   message names the first such item.
 4. `com.apple.*` (including `group.com.apple.*`), `com.docker.*` and
    `is.workflow.*` (the built-in Shortcuts app) are never reported.
 5. Returns `Pruneable` with the total size of the candidates, or `Clean` when

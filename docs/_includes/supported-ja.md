@@ -1147,16 +1147,18 @@ Time Machine スナップショット（`<date>` は `YYYY-MM-DD-HHMMSS`）。
    報告する可能性がある場合は、これらの .app と、その中に含まれるすべての `.app`、`.appex`、
    `.xpc`、`.systemextension` の `com.apple.security.application-groups` entitlement も
    `codesign -d --entitlements - --xml` で読み取ります（読み取り専用。数秒かかります）。
-2. `Containers` のフォルダは、名前がインストール済み ID と一致するか、そのドット区切り
-   の子（`com.foo.App.Helper` は `com.foo.App` に属します。`com.foo.AppX` は属しません）
+2. `Containers` のフォルダは、名前がインストール済み ID、またはインストール済みアプリに
+   含まれる `.app`、`.appex`、`.xpc`、`.systemextension` の `CFBundleIdentifier` と
+   一致するか、そのドット区切りの子（`com.foo.App.Helper` は `com.foo.App` に属します。`com.foo.AppX` は属しません）
    であれば除外します。大文字小文字は区別しません。
 3. `Group Containers` は、先頭のチーム ID（英数字大文字 10 文字 + `.`）と、続く
    `group.` / `groups.` を外してから同じ照合をします。名前が宣言済みの application group と
    一致するフォルダは除外します（大文字小文字は区別しません）。あるチームのフォルダが 1 つでも
    インストール済みアプリと一致する場合、または宣言済みの group がそのチーム ID を持つ場合、
-   そのチームの全フォルダを除外します。調べた対象のうち 1 つでも entitlements を確認できない
-   場合は、`Group Containers` のフォルダを報告せず、最初の該当対象を示すメッセージを表示します。
-   署名のないコードは何も宣言していないとみなします。
+   そのチームの全フォルダを除外します。署名のないコードは何も宣言していないとみなします。
+   アプリのフォルダやアプリ内のフォルダを一覧できない場合はどのフォルダも報告せず、調べた
+   対象のうち 1 つでも entitlements を確認できない場合は `Group Containers` のフォルダを
+   報告しません。どちらの場合も最初の該当対象を示すメッセージを表示します。
 4. `com.apple.*`（`group.com.apple.*` を含む）、`com.docker.*`、`is.workflow.*`
    （標準の「ショートカット」）は報告しません。
 5. 候補の合計サイズで `Pruneable` を返します。候補がなければ `Clean` です。
