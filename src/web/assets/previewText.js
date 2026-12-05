@@ -4,7 +4,7 @@
 
 export function previewFreedText(freed, labels, formatBytes) {
   return freed > 0
-    ? labels.freed + ": " + formatBytes(freed)
+    ? labels.previewFreed + ": " + formatBytes(freed)
     : labels.previewNoEstimate;
 }
 

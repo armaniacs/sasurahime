@@ -149,6 +149,7 @@ export const T = {
   previewAt: "プレビュー取得",
   totalPreview: "プレビュー合計 (試算値)",
   previewNotEstimated: "プレビューは試算を報告しません",
+  previewFreed: "解放見込み",
   previewNoEstimate: "試算値なし (対象がないか、算出できません)",
   previewPartialEstimate: "一部は試算値なし: 対象がないか、算出できません",
   scannedSize: "スキャン値",

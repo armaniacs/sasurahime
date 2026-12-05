@@ -6,9 +6,18 @@ import {
   previewFreedText,
   previewTotalText,
 } from "../src/web/assets/previewText.js";
+import { T } from "../src/web/assets/i18n.js";
+
+// The shipped wording: a preview must never read as a finished deletion.
+assert.equal(
+  previewFreedText(5, T, (n) => n + "B"),
+  "解放見込み: 5B",
+);
+assert.equal(T.freed, "解放済み");
 
 const labels = {
   freed: "freed",
+  previewFreed: "estimate",
   previewNoEstimate: "none",
   previewPartialEstimate: "partial",
   previewNotEstimated: "sub",
@@ -16,7 +25,7 @@ const labels = {
 const bytes = (n) => n + "B";
 const cand = (freed_bytes, sub) => ({ sub, preview: { freed_bytes } });
 
-assert.equal(previewFreedText(5, labels, bytes), "freed: 5B");
+assert.equal(previewFreedText(5, labels, bytes), "estimate: 5B");
 assert.equal(previewFreedText(0, labels, bytes), "none");
 
 assert.equal(previewTotalText([cand(0)], labels, bytes), "none");
