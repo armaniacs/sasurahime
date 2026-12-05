@@ -324,8 +324,6 @@ mod tests {
 
     #[test]
     fn clean_threads_the_reporter_into_the_ledger() {
-        // Only this file-origin path can size its plan; the tool branch stays at
-        // the not-computed 0.
         let tmp = tempfile::TempDir::new().unwrap();
         let dir = tmp.path().join("cache");
         std::fs::create_dir_all(&dir).unwrap();

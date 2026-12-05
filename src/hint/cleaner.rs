@@ -277,22 +277,6 @@ impl KnownAppHintsCleaner {
         collect_hints(&self.home, &*self.runner)
     }
 
-    /// Resolves one `--sub` / TUI display name to its hint (PBI-100): the
-    /// explicit selection is the threshold judgment, so the entry is looked
-    /// up statically in KNOWN_ENTRIES — the same predicate
-    /// [`is_known_hint_name`] validates with, shared via
-    /// [`find_known_entry`] — and the clean never re-derives
-    /// `collect_hints` (no full 22-dir walk, no threshold re-judgment, no
-    /// top5 truncate; top5 stays the display contract of detect() /
-    /// sub_targets()). A below-threshold or top5-outside named entry is
-    /// therefore still cleaned instead of silently dropping out of a
-    /// re-derived selection.
-    ///
-    /// `running` alone is fetched fresh with ONE pgrep right before the
-    /// deletion (PBI 93's measure-at-delete-time philosophy): the quit
-    /// decision is "is it running now", never the offer-time flag. An
-    /// entry without a process_name skips the pgrep entirely and is never
-    /// running.
     /// The skip for an item selection whose running app has no approved quit.
     fn unconfirmed_skip(&self, hint: &ProcessHint, opts: &CleanOptions) -> Option<SkippedEntry> {
         if opts.selected_items.is_none() || !hint.running || hint.entry.quit_app.is_none() {
@@ -311,6 +295,22 @@ impl KnownAppHintsCleaner {
         })
     }
 
+    /// Resolves one `--sub` / TUI display name to its hint (PBI-100): the
+    /// explicit selection is the threshold judgment, so the entry is looked
+    /// up statically in KNOWN_ENTRIES — the same predicate
+    /// [`is_known_hint_name`] validates with, shared via
+    /// [`find_known_entry`] — and the clean never re-derives
+    /// `collect_hints` (no full 22-dir walk, no threshold re-judgment, no
+    /// top5 truncate; top5 stays the display contract of detect() /
+    /// sub_targets()). A below-threshold or top5-outside named entry is
+    /// therefore still cleaned instead of silently dropping out of a
+    /// re-derived selection.
+    ///
+    /// `running` alone is fetched fresh with ONE pgrep right before the
+    /// deletion (PBI 93's measure-at-delete-time philosophy): the quit
+    /// decision is "is it running now", never the offer-time flag. An
+    /// entry without a process_name skips the pgrep entirely and is never
+    /// running.
     fn static_sub_hint(&self, name: &str) -> Option<ProcessHint> {
         let entry = find_known_entry(name)?;
         let base = base_path(&self.home, entry.base_dir);

@@ -881,7 +881,6 @@ impl PathCleaner {
                 }
                 continue;
             }
-            //; the print stays byte-identical.
             items.push((d.clone(), size));
             if dry_run {
                 println!("[dry-run] would remove: {}", d.display());

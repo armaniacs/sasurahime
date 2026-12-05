@@ -29,7 +29,7 @@ pub use explore::{
     explore_clean_safety_check, match_explore_clean_items, resolve_explore_candidate_path,
     to_explore_item_views, ExploreCleanExecuted, ExploreCleanMatchError, ExploreUnsafePath,
 };
-pub use jobs::confirmation_requirements;
+pub use jobs::{confirmation_requirements, preview_approvals};
 pub use runners::{run_batch, run_job, run_preview_job};
 pub use snapshot::refresh_snapshot;
 pub use snapshot::refresh_snapshot_with_progress;

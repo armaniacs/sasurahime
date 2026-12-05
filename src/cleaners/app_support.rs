@@ -299,7 +299,7 @@ impl AppSupportCleaner {
     }
 
     #[cfg(test)]
-    fn with_min_app_bytes(mut self, n: u64) -> Self {
+    pub(crate) fn with_min_app_bytes(mut self, n: u64) -> Self {
         self.min_app_bytes = Some(n);
         self
     }

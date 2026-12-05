@@ -221,6 +221,19 @@ pub fn confirmation_requirements(
     deduped
 }
 
+/// The app-quit approvals a preview assumes for its dry run. A real run is
+/// only accepted once every requirement is approved, so a plan that skipped
+/// the running apps would under-report what that run deletes. Never feed this
+/// to a real run: those carry only what the user approved.
+pub fn preview_approvals(requirements: &[ConfirmationRequirement]) -> Vec<String> {
+    requirements
+        .iter()
+        .map(|r| &r.id)
+        .filter(|id| id.starts_with("app_support_quit:") || id.starts_with("hints_quit:"))
+        .cloned()
+        .collect()
+}
+
 pub(super) fn resolve_confirmations(
     target: &str,
     sub: Option<&str>,
@@ -511,7 +524,7 @@ pub(super) fn handle_jobs_create(req: &RawRequest, state: &AppState) -> RawRespo
     let params = WebCleanParams {
         sub,
         selected_items: items,
-        approved_confirmations: Vec::new(),
+        approved_confirmations: preview_approvals(&confirmations),
         apfs_thin: thin,
     };
     let outcome = invoke_clean(&state.deps, &target, &params, true, &reporter);
@@ -1325,6 +1338,124 @@ mod tests {
         assert_eq!(v["error"]["code"], "unknown_target");
     }
 
+    /// Every pgrep succeeds (the app is running); programs are recorded.
+    struct RunningAppRunner(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl crate::command::CommandRunner for RunningAppRunner {
+        fn run(&self, program: &str, _args: &[&str]) -> anyhow::Result<std::process::Output> {
+            self.0.lock().unwrap().push(program.to_string());
+            Ok(std::process::Output {
+                status: Default::default(),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            })
+        }
+        fn exists(&self, _: &str) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn previews_of_a_selected_running_app_plan_its_bytes_without_quitting() {
+        use crate::cleaner::{CleanOptions, Cleaner};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cache = tmp.path().join("Library/Application Support/Slack/Cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("a.bin"), vec![0u8; 4096]).unwrap();
+        let expected = crate::format::dir_size(&cache);
+
+        let calls: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let home = tmp.path().to_path_buf();
+        let recorded = Arc::clone(&calls);
+        let build = move || {
+            crate::cleaners::app_support::AppSupportCleaner::new(
+                &home,
+                Box::new(RunningAppRunner(Arc::clone(&recorded))),
+            )
+            .with_min_app_bytes(0)
+        };
+        let mut deps = test_deps_in(&tmp);
+        deps.target_list = vec![("app-support".to_string(), "App support".to_string())];
+        let list = build.clone();
+        deps.list_cleaners = Arc::new(move || vec![Box::new(list()) as Box<dyn Cleaner>]);
+        deps.clean_with_options = Some(Arc::new(move |_, params, dry, rep| {
+            assert!(dry, "only previews run here");
+            let opts = CleanOptions {
+                selected_items: params.selected_items.clone(),
+                approved_confirmations: params.approved_confirmations.clone(),
+                ..Default::default()
+            };
+            build().clean(dry, rep, &opts)
+        }));
+        let state = test_state_with_deps(deps);
+        let token = state.token.hex();
+        let items = vec!["Slack/Cache".to_string()];
+
+        let body = br#"{"target":"app-support","items":["Slack/Cache"],"dry_run":true}"#.to_vec();
+        let resp = handle_api(&post("/api/jobs", body, 8471, &token), &state, 0);
+        assert_eq!(resp.status, 202);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["preview"]["freed_bytes"], expected);
+        assert_eq!(v["preview"]["skipped"], 0);
+        assert_eq!(
+            v["preview"]["confirmations_required"][0]["id"],
+            "app_support_quit:Slack"
+        );
+
+        let id = state
+            .jobs
+            .lock()
+            .unwrap()
+            .submit_preview_with_options("app-support", None, Some(items.clone()), None, vec![])
+            .unwrap();
+        crate::web::api::run_preview_job(&state, id);
+        let view = state.jobs.lock().unwrap().get(id).unwrap();
+        assert_eq!(view.freed_bytes, expected);
+
+        let batch = state
+            .batches
+            .lock()
+            .unwrap()
+            .create(vec![crate::web::jobs::BatchItemSpec {
+                target: "app-support".to_string(),
+                sub: None,
+                items: Some(items),
+                thin: None,
+            }])
+            .unwrap();
+        crate::web::api::run_batch(&state, batch);
+        let view = state.batches.lock().unwrap().get(batch).unwrap();
+        let preview = view.results[0].preview.as_ref().expect("item preview");
+        assert_eq!(preview.freed_bytes, expected);
+        assert_eq!(preview.skipped, 0);
+        assert_eq!(preview.confirmations_required.len(), 1);
+
+        assert!(cache.join("a.bin").exists());
+        let calls = calls.lock().unwrap();
+        assert!(calls.iter().all(|p| p == "pgrep"), "{calls:?}");
+    }
+
+    #[test]
+    fn preview_approvals_assume_only_app_quits() {
+        let req = |id: &str| crate::cleaner::ConfirmationRequirement {
+            id: id.to_string(),
+            target: String::new(),
+            title: String::new(),
+            message: String::new(),
+        };
+        let reqs = [
+            req("app_support_quit:Slack"),
+            req("hints_quit:Microsoft Edge"),
+            req("colima_full_delete"),
+            req("xcode_running"),
+            req("apfs_snapshot_urgency_4"),
+        ];
+        assert_eq!(
+            super::preview_approvals(&reqs),
+            ["app_support_quit:Slack", "hints_quit:Microsoft Edge"]
+        );
+    }
+
     #[test]
     fn jobs_create_with_valid_sub_previews() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1349,10 +1480,8 @@ mod tests {
 
     #[test]
     fn jobs_preview_reports_the_not_computed_zero_signal() {
-        // The other half of the dry-run convention: a
-        // tool-delegated cleaner keeps CleanResult::empty, and its 0 flows
-        // through unchanged — the wizard renders that 0 as the
-        // not-estimated note instead of "0 B".
+        // A tool-delegated cleaner keeps CleanResult::empty, and its 0 flows
+        // through unchanged for the wizard to word as "no estimate".
         let tmp = tempfile::TempDir::new().unwrap();
         let mut deps = test_deps_in(&tmp);
         deps.target_list = vec![("hints".to_string(), "Known app hints".to_string())];

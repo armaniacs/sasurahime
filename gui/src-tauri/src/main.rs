@@ -24,8 +24,8 @@ use sasurahime::history::{compute_stats, default_history_dir, load_history};
 use sasurahime::web::api::{
     apply_config_patch, config_version, explore_clean_delete_items, explore_clean_execute,
     explore_clean_preview, explore_clean_safety_check, match_explore_clean_items,
-    resolve_explore_candidate_path, to_explore_item_views, ConfigPatch, ConfigPatchError,
-    ExploreCleanMatchError,
+    preview_approvals, resolve_explore_candidate_path, to_explore_item_views, ConfigPatch,
+    ConfigPatchError, ExploreCleanMatchError,
 };
 // GUI parity seam (explore view): the scan ticks flow through the SAME
 // throttling collector web's SSE stream uses, and the stored results keep the
@@ -430,6 +430,21 @@ fn selectable_items_for(cleaners: &[Box<dyn Cleaner>], name: &str) -> Vec<Select
         .unwrap_or_default()
 }
 
+/// The dry run's options: the app-quit approvals the real run will require
+/// are assumed ([`preview_approvals`]), so the plan includes running apps.
+fn preview_options(
+    cleaners: &[Box<dyn Cleaner>],
+    config: &Config,
+    name: &str,
+    sub: Option<&str>,
+    selected_items: Option<Vec<String>>,
+    apfs_thin: Option<(u64, u32)>,
+) -> sasurahime::cleaner::CleanOptions {
+    let requirements =
+        required_confirmations_with(cleaners, name, sub, selected_items.as_deref(), apfs_thin);
+    build_clean_options(config, selected_items, preview_approvals(&requirements))
+}
+
 /// Runs one target through the shared registry seam. This is the whole clean
 /// path of the GUI: config already re-read per call by the command body,
 /// options mapped, everything else (spinner-free progress, `CleanCancelled`,
@@ -469,7 +484,18 @@ fn execute_clean(
             }));
         }
     }
-    let opts = build_clean_options(config, selected_items, approved_confirmations);
+    let opts = if dry_run {
+        preview_options(
+            &all_cleaners(home, config),
+            config,
+            name,
+            sub,
+            selected_items,
+            apfs_thin,
+        )
+    } else {
+        build_clean_options(config, selected_items, approved_confirmations)
+    };
     clean_by_name_with_thin(home, config, name, sub, apfs_thin, dry_run, reporter, &opts)
 }
 
@@ -1092,7 +1118,7 @@ async fn run_scan(app: AppHandle, state: State<'_, GuiState>) -> Result<String, 
 
 /// Dry-run preview of one target. This command carries ONLY the dry-run
 /// path: `execute_clean` receives `dry_run = true` and the seam guarantees
-/// no deletion. `approved_confirmations` stays empty on the preview path.
+/// no deletion. The frontend sends no approvals on the preview path.
 #[tauri::command]
 async fn preview_target(
     app: AppHandle,
@@ -1774,11 +1800,8 @@ mod tests {
 
     #[test]
     fn preview_via_the_seam_reports_the_planned_bytes() {
-        // The dry-run seam reports the deletion PLAN's
-        // bytes, so a preview of a target whose directories exist flows a
-        // real estimate (> 0) — and the non-destruction contract holds:
-        // every planned file survives the dry run. The 0 case stays the
-        // not-computed signal (missing directories plan nothing).
+        // The dry-run seam reports the deletion plan's bytes, and every planned
+        // file survives. 0 means nothing was planned or nothing is computable.
         let tmp = tempfile::TempDir::new().expect("temp dir");
         let reporter = NullProgressReporter;
         let cache = tmp.path().join(".cargo/registry/cache/pkg");
@@ -1926,6 +1949,49 @@ mod tests {
             unapproved_titles(&requirements, &[]),
             vec!["colima の削除確認".to_string()]
         );
+    }
+
+    /// Every pgrep succeeds (the app is running); programs are recorded.
+    struct RunningAppRunner(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl sasurahime::command::CommandRunner for RunningAppRunner {
+        fn run(&self, program: &str, _args: &[&str]) -> anyhow::Result<std::process::Output> {
+            self.0.lock().unwrap().push(program.to_string());
+            Ok(std::process::Output {
+                status: Default::default(),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            })
+        }
+        fn exists(&self, _: &str) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn preview_of_a_selected_running_app_plans_its_bytes_without_quitting() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let cache = tmp.path().join("Library/Caches/Microsoft Edge");
+        fs::create_dir_all(&cache).expect("cache dir");
+        fs::write(cache.join("data.bin"), vec![0u8; 4096]).expect("cache file");
+        let calls = std::sync::Arc::default();
+        let cleaners: Vec<Box<dyn Cleaner>> =
+            vec![Box::new(sasurahime::hint::KnownAppHintsCleaner::new(
+                tmp.path(),
+                Box::new(RunningAppRunner(std::sync::Arc::clone(&calls))),
+            ))];
+        let selected = Some(vec!["Microsoft Edge".to_string()]);
+
+        let opts = preview_options(&cleaners, &Config::default(), "hints", None, selected, None);
+        let result = cleaners[0]
+            .clean(true, &NullProgressReporter, &opts)
+            .expect("dry run");
+
+        assert_eq!(result.bytes_freed, sasurahime::format::dir_size(&cache));
+        assert!(result.skipped.is_empty());
+        assert!(cache.join("data.bin").exists());
+        let calls = calls.lock().unwrap();
+        assert!(calls.iter().all(|p| p == "pgrep"), "{calls:?}");
     }
 
     #[test]

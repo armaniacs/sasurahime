@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use super::jobs::{
-    build_skipped_details, classify_error_summary, extract_apfs_sudo_commands,
+    build_skipped_details, classify_error_summary, extract_apfs_sudo_commands, preview_approvals,
     resolve_confirmations,
 };
 use super::reporters::{run_with_heartbeat, BatchProgressReporter, WebProgressReporter};
@@ -225,13 +225,21 @@ fn finish_clean_outcome(
 }
 
 pub fn run_preview_job(state: &AppState, id: u64) {
-    let (target, params) = match state.jobs.lock() {
+    let (target, mut params) = match state.jobs.lock() {
         Ok(jobs) => match jobs.clean_params(id) {
             Some(pair) => pair,
             None => return,
         },
         Err(_) => return,
     };
+    let confirmations = resolve_confirmations(
+        &target,
+        params.sub.as_deref(),
+        params.selected_items.as_deref(),
+        params.apfs_thin,
+        &state.deps,
+    );
+    params.approved_confirmations = preview_approvals(&confirmations);
     let start = Instant::now();
     let collector = Mutex::new(DigestCollector::new("preview", &target));
     if let Ok(mut c) = collector.lock() {
@@ -250,13 +258,6 @@ pub fn run_preview_job(state: &AppState, id: u64) {
             let reporter = WebProgressReporter::new(state, id, &collector, start);
             invoke_clean(&state.deps, &target, &params, true, &reporter)
         },
-    );
-    let confirmations = resolve_confirmations(
-        &target,
-        params.sub.as_deref(),
-        params.selected_items.as_deref(),
-        params.apfs_thin,
-        &state.deps,
     );
     let _ = finish_clean_outcome(
         state.jobs.lock().ok().as_deref_mut(),
@@ -340,7 +341,7 @@ pub fn run_batch(state: &AppState, id: u64) {
                         let params = WebCleanParams {
                             sub: item.sub.clone(),
                             selected_items: item.items.clone(),
-                            approved_confirmations: Vec::new(),
+                            approved_confirmations: preview_approvals(&confirmations),
                             apfs_thin: item.thin,
                         };
                         let outcome =
