@@ -33,7 +33,7 @@
 - 対象を `~/.cargo/registry/{cache,src}` + `~/.cargo/git/{db,checkouts}` の4固定パスに変更。
 - 各パスの `dir_size` を個別に測り、`detect()` は合計を `Pruneable(total)` で返す。`--verbose` 時の `primary_target` は従来通り `registry/cache`。
 - `clean()` は存在するパスのみ `delete_ledger` へ渡す。
-- 鮮度判定の既定なし。その代わり `CleanOptions` のフィルタを `cargo` でも履行する (現行 `cargo.rs` は `opts` を無視しているため本PBIで是正): 各パスのディレクトリmtimeが `older_than_days` (グローバル `--older-than` と `[cleaner.cargo] older_than_days` の厳しい方) より新しい場合はスキップ、`dir_size` が `larger_than_mb` (同様に厳しい方) 未満の場合はスキップ。除外されたパスは `SkippedEntry` (理由付き) として報告し、予定バイト数に含めない。フィルタ未指定時は全パスが対象。
+- 鮮度判定の既定なし。その代わり `CleanOptions` のフィルタを `cargo` でも履行する (現行 `cargo.rs` は `opts` を無視しているため本PBIで是正): 各パスのディレクトリmtimeが `older_than_days` (グローバル `--older-than` と `[cleaner.cargo] older_than_days` の厳しい方) より新しい場合はスキップ、`dir_size` が `larger_than_mb` (同様に厳しい方) 未満の場合はスキップ。除外されたパスはスキップ理由を行表示し、予定バイト数に含めない（SkippedEntry化は削除フェーズの拒否のみ）。フィルタ未指定時は全パスが対象。
 - 新規 config キーなし。
 
 ### 3.2 `ProjectArtifactsCleaner` (`src/cleaners/project_artifacts.rs`)
@@ -53,7 +53,7 @@
 
 ## 5. エラーハンドリング
 
-- `cargo`: 4パスのうち存在しないパスは無視 (残りで集計。全滅時のみ `Clean`)。`~/.cargo` 自体が無い環境では scan スキップ。権限エラー・Trash 拒否は `SkippedEntry(Delete)` 化し残りを継続。部分成功は exit 0、全スキップは exit 1 (`clean all` 契約と同一)。
+- `cargo`: 4パスのうち存在しないパスは無視 (残りで集計。全滅時のみ `Clean`)。`~/.cargo` 自体が無い環境でも `Clean` を返す (`is_available` によるスキップはしない)。権限エラー・Trash 拒否は `SkippedEntry(Delete)` 化し残りを継続。部分成功は exit 0、全スキップは exit 1 (`clean all` 契約と同一)。
 - `project-artifacts`: 変更なし。`roots` 不存在はスキップ、サイズ0は除外、symlink manifest は検出しない、max_depth 外のソースは保守的に recent 扱い。
 - 外部コマンド委譲なしのため `CommandRunner::NotFound` 経路は触らない。
 

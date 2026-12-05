@@ -1,14 +1,17 @@
-use crate::cleaner::{CleanResult, Cleaner, ScanResult, ScanStatus};
+use crate::cleaner::{CleanResult, Cleaner, PerCleanerFilters, ScanResult, ScanStatus};
 use crate::command::CommandRunner;
 use crate::format::dir_size;
 use crate::progress::ProgressReporter;
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
+pub const CARGO_SUBDIRS: &[&str] = &["registry/cache", "registry/src", "git/db", "git/checkouts"];
+
 pub struct CargoCleaner {
     home: PathBuf,
     runner: Box<dyn CommandRunner>,
-    target_cache: std::sync::OnceLock<Vec<(PathBuf, u64)>>,
+    older_than_days: Option<u32>,
+    larger_than_mb: Option<u64>,
 }
 
 impl CargoCleaner {
@@ -16,35 +19,51 @@ impl CargoCleaner {
         Self {
             home: home.to_path_buf(),
             runner,
-            target_cache: std::sync::OnceLock::new(),
+            older_than_days: None,
+            larger_than_mb: None,
         }
     }
 
-    /// Returns the cached target dirs, computing them on first call.
-    fn get_target_dirs(&self) -> &Vec<(PathBuf, u64)> {
-        self.target_cache
-            .get_or_init(|| Self::find_target_dirs(&self.home))
+    pub fn with_older_than(mut self, days: u32) -> Self {
+        self.older_than_days = Some(days);
+        self
     }
 
-    fn find_target_dirs(home: &Path) -> Vec<(PathBuf, u64)> {
-        let mut targets = vec![];
-        for entry in walkdir::WalkDir::new(home)
-            .max_depth(5)
-            .follow_links(false)
-            .into_iter()
-            .filter_map(|e| e.ok())
-        {
-            let fname = entry.file_name().to_string_lossy();
-            if fname == "target" && entry.file_type().is_dir() {
-                let path = entry.path();
-                if path.components().any(|c| c.as_os_str() == ".cargo") {
-                    continue;
-                }
-                let size = dir_size(path);
-                targets.push((path.to_path_buf(), size));
+    pub fn with_larger_than(mut self, mb: u64) -> Self {
+        self.larger_than_mb = Some(mb);
+        self
+    }
+
+    pub fn with_config(self, config: &crate::config::Config) -> Self {
+        let mut c = self;
+        if let Some(pcc) = config.per_cleaner.get("cargo") {
+            if let Some(d) = pcc.older_than_days {
+                c = c.with_older_than(d);
+            }
+            if let Some(m) = pcc.larger_than_mb {
+                c = c.with_larger_than(m);
             }
         }
-        targets
+        c
+    }
+
+    fn cargo_dirs(&self) -> Vec<PathBuf> {
+        CARGO_SUBDIRS
+            .iter()
+            .map(|s| self.home.join(".cargo").join(s))
+            .collect()
+    }
+
+    fn effective_filters(&self, opts: &crate::cleaner::CleanOptions) -> (Option<u32>, Option<u64>) {
+        let older = match (self.older_than_days, opts.older_than_days) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        let larger = match (self.larger_than_mb, opts.larger_than_mb) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        (older, larger)
     }
 }
 
@@ -53,23 +72,17 @@ impl Cleaner for CargoCleaner {
         "cargo"
     }
 
+    fn per_cleaner_filters(&self) -> PerCleanerFilters {
+        PerCleanerFilters::Both
+    }
+
     fn detect(&self) -> ScanResult {
-        let reg = self.home.join(".cargo/registry/cache");
-        let reg_size = if reg.exists() {
-            let s = dir_size(&reg);
-            log::info!("[cargo] registry cache: {}", crate::format::format_bytes(s));
-            s
-        } else {
-            0
-        };
-
-        let targets = self.get_target_dirs();
-        let target_size: u64 = targets.iter().map(|(_, s)| s).sum();
-        if !targets.is_empty() {
-            log::info!("[cargo] found {} target/ directory(ies)", targets.len());
+        let mut total = 0u64;
+        for d in self.cargo_dirs() {
+            if d.exists() {
+                total += crate::scan_cache::cached_dir_size(&d);
+            }
         }
-
-        let total = reg_size + target_size;
         let mut r = ScanResult::new(
             self.name(),
             if total > 0 {
@@ -79,8 +92,12 @@ impl Cleaner for CargoCleaner {
             },
         );
         if crate::context::is_verbose() {
-            // Report the Cargo registry cache as primary target.
-            r = r.with_target(reg.to_string_lossy().to_string());
+            r = r.with_target(
+                self.home
+                    .join(".cargo/registry/cache")
+                    .to_string_lossy()
+                    .to_string(),
+            );
         }
         r
     }
@@ -91,43 +108,45 @@ impl Cleaner for CargoCleaner {
         reporter: &dyn ProgressReporter,
         opts: &crate::cleaner::CleanOptions,
     ) -> Result<CleanResult> {
-        let reg = self.home.join(".cargo/registry/cache");
-        // Registry first, then the target dirs, in one ledger call: the
-        // registry's single delete rides the same per-entry contracts as
-        // the target dirs, and now gets the standard progress too.
+        use crate::cleaners::generic::{meets_age_filter, meets_size_filter};
+        let (older, larger) = self.effective_filters(opts);
         let mut items: Vec<(PathBuf, u64)> = Vec::new();
-        if reg.exists() {
-            items.push((reg.clone(), dir_size(&reg)));
-        }
-        let targets = self.get_target_dirs();
-        items.extend(targets.iter().cloned());
-
-        if dry_run {
-            if reg.exists() {
-                let size = dir_size(&reg);
+        for d in self.cargo_dirs() {
+            if !d.exists() {
+                continue;
+            }
+            let age_ok = std::fs::metadata(&d)
+                .map(|m| meets_age_filter(&m, older))
+                .unwrap_or(false);
+            if !age_ok {
+                if let Some(days) = older {
+                    println!("Skipped {}: younger than {} day(s)", d.display(), days);
+                }
+                continue;
+            }
+            let size = dir_size(&d);
+            if !meets_size_filter(size, larger) {
+                if let Some(mb) = larger {
+                    println!("Skipped {}: smaller than {} MB", d.display(), mb);
+                }
+                continue;
+            }
+            if dry_run {
                 println!(
-                    "[dry-run] [cargo] would remove registry cache: {} ({})",
-                    reg.display(),
+                    "[dry-run] [cargo] would remove: {} ({})",
+                    d.display(),
                     crate::format::format_bytes(size)
                 );
             }
-            for (path, size) in targets.iter() {
-                println!(
-                    "[dry-run] [cargo] would remove target dir: {} ({})",
-                    path.display(),
-                    crate::format::format_bytes(*size)
-                );
-            }
+            items.push((d, size));
+        }
+        if dry_run {
             return Ok(crate::trash::planned_result(
                 self.name(),
                 &items,
                 opts.trash_mode == crate::trash::TrashMode::Trash,
             ));
         }
-
-        // The delete ledger owns the per-item contracts (progress, skip
-        // records, freed sums, CleanResult assembly); a fatal per-item
-        // error no longer aborts the remaining deletions.
         Ok(crate::trash::delete_ledger(
             self.name(),
             reporter,
@@ -183,70 +202,6 @@ mod tests {
     }
 
     #[test]
-    fn find_target_dirs_empty_home_returns_empty() {
-        let tmp = TempDir::new().unwrap();
-        let result = CargoCleaner::find_target_dirs(tmp.path());
-        assert!(result.is_empty());
-    }
-
-    #[test]
-    fn find_target_dirs_finds_single_target_dir() {
-        let tmp = TempDir::new().unwrap();
-        let target = tmp.path().join("my-project/target");
-        fs::create_dir_all(&target).unwrap();
-        fs::write(target.join("dummy.o"), b"x").unwrap();
-        let result = CargoCleaner::find_target_dirs(tmp.path());
-        assert_eq!(result.len(), 1);
-        assert!(result[0].0.ends_with("my-project/target"));
-    }
-
-    #[test]
-    fn find_target_dirs_excludes_cargo_registry() {
-        let tmp = TempDir::new().unwrap();
-        // Create .cargo/registry (should be excluded)
-        let reg = tmp.path().join(".cargo/registry/cache/pkg");
-        fs::create_dir_all(&reg).unwrap();
-        fs::write(reg.join("dummy.crate"), b"x").unwrap();
-        // And a real project target dir
-        let real = tmp.path().join("my-project/target");
-        fs::create_dir_all(&real).unwrap();
-        fs::write(real.join("dummy.o"), b"x").unwrap();
-
-        let result = CargoCleaner::find_target_dirs(tmp.path());
-        assert!(!result.is_empty());
-        for (path, _) in &result {
-            assert!(
-                !path.to_string_lossy().contains(".cargo"),
-                "paths containing .cargo must be excluded: {}",
-                path.display()
-            );
-        }
-    }
-
-    #[test]
-    fn find_target_dirs_respects_max_depth() {
-        let tmp = TempDir::new().unwrap();
-        // Create a shallow target dir at depth 2
-        let shallow = tmp.path().join("a/target");
-        fs::create_dir_all(&shallow).unwrap();
-        fs::write(shallow.join("x.o"), b"x").unwrap();
-        // Create a deep target dir at depth 6 (beyond max_depth=5)
-        let deep = tmp.path().join("a/b/c/d/e/target");
-        fs::create_dir_all(&deep).unwrap();
-        fs::write(deep.join("y.o"), b"x").unwrap();
-
-        let result = CargoCleaner::find_target_dirs(tmp.path());
-        assert!(
-            result.iter().any(|(p, _)| p.ends_with("a/target")),
-            "shallow target at depth 2 should be found"
-        );
-        assert!(
-            !result.iter().any(|(p, _)| p.ends_with("a/b/c/d/e/target")),
-            "deep target at depth 6 must be excluded by max_depth=5"
-        );
-    }
-
-    #[test]
     fn clean_records_skipped_entry_when_the_trash_backend_refuses() {
         // Failure-path coverage (review 2026-10-29): cargo deletes via
         // safe_delete directly, so a skipped Trash move must be recorded as
@@ -282,16 +237,25 @@ mod tests {
     #[test]
     fn dry_run_reports_planned_bytes_without_deleting() {
         let tmp = TempDir::new().unwrap();
-        let reg = tmp.path().join(".cargo/registry/cache/pkg");
-        fs::create_dir_all(&reg).unwrap();
-        fs::write(reg.join("dummy.crate"), vec![0u8; 1024]).unwrap();
+        // 4 fixed ~/.cargo paths; a stray project target/ must be ignored.
+        for sub in [
+            "registry/cache/pkg",
+            "registry/src/pkg",
+            "git/db/repo",
+            "git/checkouts/co",
+        ] {
+            let d = tmp.path().join(".cargo").join(sub);
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("blob.bin"), vec![0u8; 1024]).unwrap();
+        }
         let target = tmp.path().join("project/target");
         fs::create_dir_all(&target).unwrap();
         fs::write(target.join("dummy.o"), vec![0u8; 2048]).unwrap();
-        let reg_size = dir_size(&tmp.path().join(".cargo/registry/cache"));
-        let target_size = dir_size(&target);
-        assert!(reg_size > 0 && target_size > 0);
-        let expected = reg_size + target_size;
+        let expected: u64 = ["registry/cache", "registry/src", "git/db", "git/checkouts"]
+            .iter()
+            .map(|s| dir_size(&tmp.path().join(".cargo").join(s)))
+            .sum();
+        assert!(expected > 0);
 
         let cleaner = CargoCleaner::new(tmp.path(), Box::new(SystemCommandRunner));
         let r = cleaner
@@ -303,7 +267,21 @@ mod tests {
             .unwrap();
         assert_eq!(r.bytes_freed, expected);
         assert!(r.uses_trash, "default opts resolve to Trash mode");
-        assert!(reg.join("dummy.crate").exists(), "dry-run deletes nothing");
+        for sub in [
+            "registry/cache/pkg",
+            "registry/src/pkg",
+            "git/db/repo",
+            "git/checkouts/co",
+        ] {
+            assert!(
+                tmp.path()
+                    .join(".cargo")
+                    .join(sub)
+                    .join("blob.bin")
+                    .exists(),
+                "dry-run deletes nothing"
+            );
+        }
         assert!(target.join("dummy.o").exists(), "dry-run deletes nothing");
 
         let perm_opts = crate::cleaner::CleanOptions {
@@ -315,6 +293,166 @@ mod tests {
             .unwrap();
         assert_eq!(r_perm.bytes_freed, expected);
         assert!(!r_perm.uses_trash);
-        assert!(reg.join("dummy.crate").exists(), "dry-run deletes nothing");
+        for sub in [
+            "registry/cache/pkg",
+            "registry/src/pkg",
+            "git/db/repo",
+            "git/checkouts/co",
+        ] {
+            assert!(
+                tmp.path()
+                    .join(".cargo")
+                    .join(sub)
+                    .join("blob.bin")
+                    .exists(),
+                "dry-run deletes nothing"
+            );
+        }
+    }
+
+    #[test]
+    fn detect_sums_four_fixed_paths_and_ignores_target_dirs() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        // ~/.cargo layout under fake HOME
+        for sub in [
+            "registry/cache/pkg",
+            "registry/src/pkg",
+            "git/db/repo",
+            "git/checkouts/co",
+        ] {
+            let d = tmp.path().join(".cargo").join(sub);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("blob.bin"), vec![0u8; 1024]).unwrap();
+        }
+        // A stale project target/ that must NOT be counted anymore
+        let target = tmp.path().join("myproj/target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("big.o"), vec![0u8; 8192]).unwrap();
+
+        let cleaner = CargoCleaner::new(tmp.path(), Box::new(crate::command::SystemCommandRunner));
+        let result = cleaner.detect();
+        let expect: u64 = ["registry/cache", "registry/src", "git/db", "git/checkouts"]
+            .iter()
+            .map(|s| crate::format::dir_size(&tmp.path().join(".cargo").join(s)))
+            .sum();
+        assert_eq!(result.bytes_for_test(), expect);
+        assert!(result.bytes_for_test() < expect + 8192);
+    }
+
+    #[test]
+    fn dry_run_honors_older_than_filter_without_skipped_entries() {
+        // Pin: `clean --older-than 30 --dry-run` keeps a fresh registry/src
+        // out of the plan (println-only skip, no SkippedEntry) and reports
+        // old-paths-only bytes (PBI Scenario 3).
+        fn touch(path: &Path, stamp: &str) {
+            let status = std::process::Command::new("touch")
+                .args(["-t", stamp])
+                .arg(path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        fn touch_days_ago(path: &Path, days: u64) {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                - days * 86_400;
+            let (y, mo, d, h, mi) = epoch_to_touch(secs);
+            touch(path, &format!("{y:04}{mo:02}{d:02}{h:02}{mi:02}"));
+        }
+
+        let tmp = TempDir::new().unwrap();
+        for sub in [
+            "registry/cache/pkg",
+            "registry/src/pkg",
+            "git/db/repo",
+            "git/checkouts/co",
+        ] {
+            let d = tmp.path().join(".cargo").join(sub);
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("blob.bin"), vec![0u8; 1024]).unwrap();
+        }
+        let cargo_home = tmp.path().join(".cargo");
+        // Old paths: clearly older than 30 days; registry/src stays fresh
+        // (2 days old) so the age gate filters it out.
+        for sub in ["registry/cache", "git/db", "git/checkouts"] {
+            touch(&cargo_home.join(sub), "202001010000");
+        }
+        touch_days_ago(&cargo_home.join("registry/src"), 2);
+
+        let expected_old: u64 = ["registry/cache", "git/db", "git/checkouts"]
+            .iter()
+            .map(|s| dir_size(&cargo_home.join(s)))
+            .sum();
+        let filtered: u64 = dir_size(&cargo_home.join("registry/src"));
+        let total: u64 = expected_old + filtered;
+        assert!(expected_old > 0 && filtered > 0);
+
+        let cleaner = CargoCleaner::new(tmp.path(), Box::new(SystemCommandRunner));
+        let opts = crate::cleaner::CleanOptions {
+            older_than_days: Some(30),
+            trash_mode: crate::trash::TrashMode::Trash,
+            ..Default::default()
+        };
+        let r = cleaner
+            .clean(true, &crate::progress::DeepSuppressReporter, &opts)
+            .unwrap();
+        assert_eq!(
+            r.bytes_freed, expected_old,
+            "dry-run plan must sum old paths only"
+        );
+        assert_eq!(
+            r.bytes_freed + filtered,
+            total,
+            "the fresh registry/src must be absent from the plan"
+        );
+        assert!(
+            r.skipped.is_empty(),
+            "filter skips are println-only, never SkippedEntry: {:?}",
+            r.skipped
+        );
+        for sub in [
+            "registry/cache/pkg",
+            "registry/src/pkg",
+            "git/db/repo",
+            "git/checkouts/co",
+        ] {
+            assert!(
+                cargo_home.join(sub).join("blob.bin").exists(),
+                "dry-run deletes nothing"
+            );
+        }
+
+        // Mirror: a size gate above the ~1KiB fixtures filters everything.
+        let size_opts = crate::cleaner::CleanOptions {
+            larger_than_mb: Some(1),
+            trash_mode: crate::trash::TrashMode::Trash,
+            ..Default::default()
+        };
+        let r_size = cleaner
+            .clean(true, &crate::progress::DeepSuppressReporter, &size_opts)
+            .unwrap();
+        assert_eq!(r_size.bytes_freed, 0, "all paths are smaller than 1 MB");
+        assert!(r_size.skipped.is_empty());
+    }
+
+    /// Formats seconds since epoch as a `touch -t` stamp parts (YYYYMMDDHHMM).
+    fn epoch_to_touch(secs: u64) -> (u64, u64, u64, u64, u64) {
+        let days = secs / 86_400;
+        let rem = secs % 86_400;
+        let (h, mi) = (rem / 3600, (rem % 3600) / 60);
+        // Civil-from-days (Howard Hinnant's algorithm).
+        let z = days as i64 + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z.rem_euclid(146_097);
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let y = if m <= 2 { y + 1 } else { y };
+        (y as u64, m as u64, d as u64, h, mi)
     }
 }
