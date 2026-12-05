@@ -24,6 +24,8 @@ fn clean_orphan_containers_dry_run_lists_orphans_and_keeps_files() {
     make_container(tmp.path(), "Containers", "com.apple.sasurahimetest");
 
     let output = sasurahime(tmp.path())
+        // Keeps the result independent of the apps installed on this machine.
+        .env("CI", "true")
         .args(["--permanent", "clean", "orphan-containers", "--dry-run"])
         .output()
         .unwrap();
@@ -142,4 +144,76 @@ fn info_plist_values_other_than_identity_never_reach_output_or_logs() {
         );
     }
     assert!(keeper.exists() && gone.exists(), "dry-run must not delete");
+}
+
+/// Builds `~/Applications/<name>.app` and ad-hoc signs it with the given
+/// application groups, so the real `codesign` output is what gets parsed.
+fn make_signed_app(home: &Path, name: &str, groups: &[&str]) {
+    let contents = home.join(format!("Applications/{name}.app/Contents"));
+    fs::create_dir_all(contents.join("MacOS")).unwrap();
+    fs::write(
+        contents.join("Info.plist"),
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\
+             <key>CFBundleIdentifier</key><string>com.example.sasurahimetest.{name}</string>\
+             <key>CFBundleExecutable</key><string>{name}</string></dict></plist>\n"
+        ),
+    )
+    .unwrap();
+    fs::copy("/usr/bin/true", contents.join("MacOS").join(name)).unwrap();
+    let strings: String = groups
+        .iter()
+        .map(|g| format!("<string>{g}</string>"))
+        .collect();
+    let entitlements = home.join(format!("{name}.entitlements"));
+    fs::write(
+        &entitlements,
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\
+             <key>com.apple.security.application-groups</key><array>{strings}</array>\
+             </dict></plist>\n"
+        ),
+    )
+    .unwrap();
+    let status = std::process::Command::new("/usr/bin/codesign")
+        .args(["--force", "--sign", "-", "--entitlements"])
+        .arg(&entitlements)
+        .arg(contents.parent().unwrap())
+        .status()
+        .unwrap();
+    assert!(status.success(), "fixture signing failed");
+}
+
+#[test]
+fn declared_application_groups_are_not_listed_but_true_orphans_are() {
+    let tmp = TempDir::new().unwrap();
+    make_signed_app(tmp.path(), "declarer", &["group.sasurahimetest.shared"]);
+    make_container(
+        tmp.path(),
+        "Group Containers",
+        "group.sasurahimetest.shared",
+    );
+    make_container(tmp.path(), "Group Containers", "group.is.workflow.my.app");
+    make_container(
+        tmp.path(),
+        "Group Containers",
+        "group.is.workflow.shortcuts",
+    );
+    make_container(tmp.path(), "Group Containers", "group.sasurahimetest.gone");
+
+    let output = sasurahime(tmp.path())
+        .env("CI", "true")
+        .args(["--permanent", "clean", "orphan-containers", "--dry-run"])
+        .output()
+        .unwrap();
+
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("group.sasurahimetest.gone"),
+        "stdout:\n{stdout}"
+    );
+    for kept in ["group.sasurahimetest.shared", "group.is.workflow"] {
+        assert!(!stdout.contains(kept), "{kept} was listed:\n{stdout}");
+    }
 }

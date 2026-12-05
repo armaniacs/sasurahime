@@ -1,6 +1,7 @@
 //! Owns everything the cleaners know about installed apps: `.app`
 //! enumeration, `Info.plist` identity reads, the installed set, and the
 //! canonical install roots. `orphan-containers` consumes the installed set
+//! and the declared application groups
 //! to spare owned containers; `app-support` consumes the identities to tell
 //! leftovers of uninstalled apps from the data of installed apps. A cleaner
 //! that needs installed apps must go through this module, not around it.
@@ -145,6 +146,168 @@ pub fn collect_installed_ids(app_dirs: &[PathBuf], runner: &dyn CommandRunner) -
         .collect()
 }
 
+const APP_GROUPS_KEY: &str = "com.apple.security.application-groups";
+
+/// Parses the XML that `codesign -d --entitlements - --xml` prints. Empty
+/// output means the code carries no entitlements. `None` means the output is
+/// not understood, which callers must not treat as "declares nothing".
+pub fn parse_application_groups(xml: &str) -> Option<Vec<String>> {
+    let xml = xml.trim();
+    if xml.is_empty() {
+        return Some(Vec::new());
+    }
+    if !xml.contains("<plist") || !xml.ends_with("</plist>") {
+        return None;
+    }
+    let key_tag = format!("<key>{APP_GROUPS_KEY}</key>");
+    let mut groups = Vec::new();
+    for after in xml.split(&key_tag).skip(1) {
+        let after = after.trim_start();
+        if after.starts_with("<array/>") {
+            continue;
+        }
+        if after.starts_with("<string>") {
+            groups.push(take_string(after)?.0);
+            continue;
+        }
+        let mut rest = after.strip_prefix("<array>")?.trim_start();
+        while !rest.starts_with("</array>") {
+            let (value, tail) = take_string(rest)?;
+            groups.push(value);
+            rest = tail.trim_start();
+        }
+    }
+    Some(groups)
+}
+
+fn take_string(xml: &str) -> Option<(String, &str)> {
+    let (value, tail) = xml.strip_prefix("<string>")?.split_once("</string>")?;
+    if value.contains('<') {
+        return None;
+    }
+    Some((value.to_string(), tail))
+}
+
+/// Application groups claimed by installed apps.
+#[derive(Debug, Default)]
+pub struct DeclaredGroups {
+    pub ids: HashSet<String>,
+    /// Code (or folders inside a bundle) whose declarations are unknown. While
+    /// this is non-empty, `ids` is incomplete.
+    pub unverified: Vec<PathBuf>,
+}
+
+/// `app` and every code bundle nested in it at any depth: helpers and app
+/// extensions can declare groups that the outer app does not. Symlinks are not
+/// followed, so versioned framework aliases are walked once.
+fn code_bundles(app: &Path, unverified: &mut Vec<PathBuf>) -> Vec<PathBuf> {
+    const NESTED_EXTENSIONS: &[&str] = &["app", "appex", "xpc", "systemextension"];
+    let mut bundles = vec![app.to_path_buf()];
+    let mut pending = vec![app.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            unverified.push(dir);
+            continue;
+        };
+        for entry in entries {
+            let Ok((path, file_type)) = entry.and_then(|e| Ok((e.path(), e.file_type()?))) else {
+                unverified.push(dir.clone());
+                continue;
+            };
+            if !file_type.is_dir() {
+                continue;
+            }
+            let is_bundle = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| NESTED_EXTENSIONS.iter().any(|n| e.eq_ignore_ascii_case(n)));
+            if is_bundle {
+                bundles.push(path.clone());
+            }
+            pending.push(path);
+        }
+    }
+    bundles
+}
+
+/// `None` when the declarations of `bundle` cannot be determined.
+fn read_application_groups(
+    bundle: &Path,
+    nested: bool,
+    runner: &dyn CommandRunner,
+) -> Option<Vec<String>> {
+    let path = bundle.to_str()?;
+    let out = runner
+        .run("codesign", &["-d", "--entitlements", "-", "--xml", path])
+        .ok()?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        // Unsigned code has no entitlements. Some apps ship build leftovers
+        // that only look like nested bundles; treating those as unknown would
+        // disable the check for good on any machine that has one.
+        let declares_nothing = stderr.contains("code object is not signed at all")
+            || (nested && stderr.contains("bundle format unrecognized"));
+        return declares_nothing.then(Vec::new);
+    }
+    let stdout = std::str::from_utf8(&out.stdout).ok()?;
+    // codesign can exit 0 without output when it rejects the entitlements blob.
+    if stdout.trim().is_empty() && stderr.contains("entitlements") {
+        return None;
+    }
+    parse_application_groups(stdout)
+}
+
+/// Application groups declared in the code signatures of the apps under
+/// `app_dirs` and of the bundles nested in them. Read-only. The `codesign`
+/// calls run in parallel because a machine easily has several hundred bundles.
+pub fn collect_declared_groups(app_dirs: &[PathBuf], runner: &dyn CommandRunner) -> DeclaredGroups {
+    let mut declared = DeclaredGroups::default();
+    let mut targets = Vec::new();
+    for app in list_app_bundles(app_dirs) {
+        for (i, bundle) in code_bundles(&app, &mut declared.unverified)
+            .into_iter()
+            .enumerate()
+        {
+            targets.push((bundle, i > 0));
+        }
+    }
+    if targets.is_empty() {
+        return declared;
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(8);
+    let chunk_size = targets.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = targets
+            .chunks(chunk_size)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|(bundle, nested)| {
+                            (bundle, read_application_groups(bundle, *nested, runner))
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        for handle in handles {
+            let results = handle
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            for (bundle, groups) in results {
+                match groups {
+                    Some(groups) => declared.ids.extend(groups),
+                    None => declared.unverified.push(bundle.clone()),
+                }
+            }
+        }
+    });
+    declared.unverified.sort();
+    declared
+}
+
 /// The canonical install roots, shared by `orphan-containers` and
 /// `app-support`, so the README read-scope promise and the installed set
 /// agree. The real system roots (`/Applications`, `/System/Applications`,
@@ -266,6 +429,161 @@ mod tests {
         let contents = apps_dir.join(rel).join("Contents");
         fs::create_dir_all(&contents).unwrap();
         fs::write(contents.join("Info.plist"), b"bplist00\x00\x01\x02").unwrap();
+    }
+
+    fn entitlements(body: &str) -> String {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"https://www.apple.com/DTDs/PropertyList-1.0.dtd\"><plist version=\"1.0\"><dict>{body}</dict></plist>"
+        )
+    }
+
+    const GROUPS_KEY: &str = "<key>com.apple.security.application-groups</key>";
+
+    #[test]
+    fn parse_application_groups_reads_arrays_and_single_strings() {
+        let xml = entitlements(&format!(
+            "<key>a</key><true/>{GROUPS_KEY}<array><string>group.a</string>\n\t<string>TEAM123456.b</string></array><key>z</key><array><string>no</string></array>"
+        ));
+        assert_eq!(
+            parse_application_groups(&xml),
+            Some(vec!["group.a".to_string(), "TEAM123456.b".to_string()])
+        );
+        let single = entitlements(&format!("{GROUPS_KEY}<string>group.one</string>"));
+        assert_eq!(
+            parse_application_groups(&single),
+            Some(vec!["group.one".to_string()])
+        );
+    }
+
+    #[test]
+    fn parse_application_groups_empty_forms_declare_nothing() {
+        for xml in [
+            String::new(),
+            entitlements(""),
+            entitlements(&format!("{GROUPS_KEY}<array/>")),
+            entitlements(&format!("{GROUPS_KEY}<array></array>")),
+        ] {
+            assert_eq!(parse_application_groups(&xml), Some(vec![]), "{xml}");
+        }
+    }
+
+    #[test]
+    fn parse_application_groups_rejects_broken_output() {
+        let truncated = format!("<plist version=\"1.0\"><dict>{GROUPS_KEY}<array><string>g");
+        for xml in [
+            "garbage".to_string(),
+            truncated,
+            entitlements(&format!("{GROUPS_KEY}<array><string>g</array>")),
+            entitlements(&format!("{GROUPS_KEY}<array><integer>1</integer></array>")),
+            entitlements(&format!("{GROUPS_KEY}<true/>")),
+        ] {
+            assert_eq!(parse_application_groups(&xml), None, "{xml}");
+        }
+    }
+
+    /// Answers `codesign` by the file name of the inspected bundle.
+    struct CodesignStub(Vec<(&'static str, i32, String, &'static str)>);
+
+    impl CommandRunner for CodesignStub {
+        fn run(&self, program: &str, args: &[&str]) -> anyhow::Result<std::process::Output> {
+            assert_eq!(program, "codesign");
+            assert_eq!(args[..4], ["-d", "--entitlements", "-", "--xml"]);
+            let name = Path::new(args[4]).file_name().unwrap().to_str().unwrap();
+            let Some((_, code, stdout, stderr)) = self.0.iter().find(|r| r.0 == name) else {
+                anyhow::bail!("command did not complete")
+            };
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(code << 8),
+                stdout: stdout.as_bytes().to_vec(),
+                stderr: stderr.as_bytes().to_vec(),
+            })
+        }
+
+        fn exists(&self, _: &str) -> bool {
+            true
+        }
+    }
+
+    fn declaring(group: &str) -> String {
+        entitlements(&format!(
+            "{GROUPS_KEY}<array><string>{group}</string></array>"
+        ))
+    }
+
+    #[test]
+    fn collect_declared_groups_includes_nested_bundles() {
+        let tmp = TempDir::new().unwrap();
+        let apps = tmp.path().join("Applications");
+        fs::create_dir_all(apps.join("A.app/Contents/PlugIns/E.appex")).unwrap();
+        fs::create_dir_all(
+            apps.join("A.app/Contents/Frameworks/F.framework/Versions/1/Helpers/H.app"),
+        )
+        .unwrap();
+        let runner = CodesignStub(vec![
+            ("A.app", 0, declaring("group.outer"), ""),
+            ("E.appex", 0, declaring("group.extension"), ""),
+            ("H.app", 0, declaring("group.helper"), ""),
+        ]);
+        let declared = collect_declared_groups(&[apps], &runner);
+        assert!(declared.unverified.is_empty(), "{:?}", declared.unverified);
+        assert_eq!(
+            declared.ids,
+            set(&["group.outer", "group.extension", "group.helper"])
+        );
+    }
+
+    #[test]
+    fn collect_declared_groups_tells_no_declaration_from_unknown() {
+        let tmp = TempDir::new().unwrap();
+        let apps = tmp.path().join("Applications");
+        for app in [
+            "Unsigned.app",
+            "Bare.app/Contents/Resources/Leftover.app",
+            "Broken.app",
+            "Rejected.app",
+            "Garbled.app",
+            "Timeout.app",
+        ] {
+            fs::create_dir_all(apps.join(app)).unwrap();
+        }
+        let unrecognized = "x: bundle format unrecognized, invalid, or unsuitable";
+        let runner = CodesignStub(vec![
+            (
+                "Unsigned.app",
+                1,
+                String::new(),
+                "x: code object is not signed at all",
+            ),
+            ("Bare.app", 0, String::new(), "Executable=/x"),
+            ("Leftover.app", 1, String::new(), unrecognized),
+            ("Broken.app", 1, String::new(), unrecognized),
+            (
+                "Rejected.app",
+                0,
+                String::new(),
+                "warning: invalid entitlements blob",
+            ),
+            ("Garbled.app", 0, "garbage".to_string(), ""),
+        ]);
+        let declared = collect_declared_groups(std::slice::from_ref(&apps), &runner);
+        assert_eq!(
+            declared.unverified,
+            ["Broken.app", "Garbled.app", "Rejected.app", "Timeout.app"].map(|n| apps.join(n))
+        );
+    }
+
+    #[test]
+    fn collect_declared_groups_reports_unlistable_folders_as_unknown() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let apps = tmp.path().join("Applications");
+        let locked = apps.join("A.app/Contents");
+        fs::create_dir_all(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let runner = CodesignStub(vec![("A.app", 0, String::new(), "")]);
+        let declared = collect_declared_groups(&[apps], &runner);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(declared.unverified, vec![locked]);
     }
 
     #[test]
