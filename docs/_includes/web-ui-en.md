@@ -5,6 +5,8 @@
 
 <p class="wip-note">🚧 <strong>Under development</strong>: sasurahime web is still in active development. Screens, flags, and behavior may change between releases without notice. Found something odd? Please tell us on <a href="https://github.com/armaniacs/sasurahime/issues">GitHub Issues</a>.</p>
 
+> **Deprecated:** `sasurahime web` will be removed in a future release — please use the Tauri GUI app or the CLI (`sasurahime scan` / `sasurahime clean`) instead.
+
 **sasurahime web** is a browser UI that mirrors the command-line tool: the same
 scan, targets, history, and doctor views, plus charts, a per-app cleanup
 breakdown, and policy previews that are easier to show on screen than to print

@@ -1836,7 +1836,6 @@ fn run_clean_flow(
 /// pipes keep working. Task 2 wires the single `eprintln!` at the
 /// `run_web_flow` entry (and removes the `allow(dead_code)` below); the
 /// wording is pinned by unit test below.
-#[allow(dead_code)]
 pub(crate) const WEB_DEPRECATION_WARNING: &str = "warning: `sasurahime web` is deprecated and will be removed in a future release (将来のリリースで削除予定です). 代替手段として Tauri GUI アプリまたは CLI (`sasurahime scan` / `sasurahime clean`) をご利用ください.";
 
 /// The `web` flow: builds the loopback server state and blocks in `serve`
@@ -1854,6 +1853,7 @@ fn run_web_flow(
     frozen: bool,
     dev_dir: Option<PathBuf>,
 ) -> anyhow::Result<()> {
+    eprintln!("{WEB_DEPRECATION_WARNING}");
     let home_owned = home.to_path_buf();
     let config_owned = config.clone();
     let home_for_list = home_owned.clone();
