@@ -1,7 +1,7 @@
 //! E2E/integration tests for the `ai-agents` cleaner — the BDD acceptance
 //! scenarios of PBI 2026-12-02-01 pinned from the outside (PBI Task 2).
 //!
-//! Layer split (tests/AGENTS.md):
+//! Layer split (Outside-In):
 //!
 //! - **E2E**: the binary spawned with a tempdir as `HOME` — `scan --json`,
 //!   `clean ai-agents --dry-run`, `clean ai-agents`, `--yes`, `clean all`,

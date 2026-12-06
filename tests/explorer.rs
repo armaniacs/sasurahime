@@ -6,7 +6,7 @@
 // mis-solved path just silently drops the entry from the managed
 // classification (no crash, no output change). The array is hand-grown one
 // line per new cleaner, so the shape contract is guarded at the source
-// (tests/AGENTS.md: a source pin is the last resort for drift that cannot
+// (a source pin is the last resort for drift that cannot
 // surface as behaviour).
 
 #[test]

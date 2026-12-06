@@ -7,8 +7,8 @@
 //   TTY-gated and drives dialoguer directly — the pseudo-TTY harness that
 //   could walk it is PBI-103's territory;
 // - so the Outside-In entry is the top-level `Cleaner::clean()` of an
-//   interactive-gated cleaner, called with a tempdir as HOME (the
-//   tests/AGENTS.md "call the top-level function with a tempdir as HOME"
+//   interactive-gated cleaner, called with a tempdir as HOME (the canonical
+//   "call the top-level function with a tempdir as HOME"
 //   shape). `CleanPrompt::with_port` replaces the ambient TTY resolution so
 //   the select resolves through a mock port that never asks for a real TTY;
 // - the growth-variant mock grows the fixture INSIDE `multi_select` (the
