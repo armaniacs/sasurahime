@@ -114,7 +114,7 @@ impl Cleaner for BrewCleaner {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let freed = Self::parse_brew_freed_bytes(&stdout);
 
-        if freed > 0 {
+        if freed > 0 && !dry_run {
             println!("Freed: {}", format_bytes(freed));
         } else if !dry_run {
             // The second walk runs only when the freed-bytes line did not
@@ -136,7 +136,13 @@ impl Cleaner for BrewCleaner {
             name: self.name(),
             bytes_freed: freed,
             uses_trash: false,
-            removal: crate::cleaner::Removal::from_evidence(freed, false),
+            // A dry run deletes nothing: the parsed plan bytes stay in
+            // `bytes_freed`, but removal must not assert anything removed.
+            removal: if dry_run {
+                crate::cleaner::Removal::Nothing
+            } else {
+                crate::cleaner::Removal::from_evidence(freed, false)
+            },
             skipped: vec![],
         })
     }
@@ -174,6 +180,29 @@ mod tests {
     #[test]
     fn parse_brew_freed_bytes_no_match_returns_zero() {
         assert_eq!(BrewCleaner::parse_brew_freed_bytes("no freed here"), 0);
+    }
+
+    #[test]
+    fn dry_run_reports_plan_bytes_but_no_removal() {
+        // `brew cleanup --dry-run` deletes nothing: the parsed plan bytes
+        // stay in `bytes_freed`, but removal stays `Nothing` and no
+        // "Freed:" completion line is printed (stdout assertion rides on
+        // the removal pin; the print gate is reviewed alongside).
+        let tmp = tempfile::TempDir::new().unwrap();
+        let runner = crate::test_helpers::MockRunner::new().with_stdout(
+            "brew",
+            "This operation has freed approximately 16.6GB of disk space.",
+        );
+        let cleaner = BrewCleaner::new(tmp.path(), Box::new(runner));
+        let reporter = crate::progress::DeepSuppressReporter;
+        let opts = crate::cleaner::CleanOptions::default();
+        let dry = cleaner.clean(true, &reporter, &opts).unwrap();
+        assert!(dry.bytes_freed > 0, "the plan is still reported");
+        assert!(
+            matches!(dry.removal, crate::cleaner::Removal::Nothing),
+            "a dry run must not claim a removal: {:?}",
+            dry.removal
+        );
     }
 
     // ── GAP-003: lowercase / space-separated / edge-case unit forms ─────────

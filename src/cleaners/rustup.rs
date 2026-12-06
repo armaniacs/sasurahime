@@ -177,7 +177,7 @@ impl Cleaner for RustupCleaner {
                 println!("[rustup] removed toolchain: {toolchain}");
             }
         }
-        if freed == 0 && !dry_run {
+        if freed == 0 && skipped.is_empty() && !dry_run {
             println!("[rustup] no unused toolchains found");
         }
         Ok(CleanResult {

@@ -36,6 +36,14 @@ All notable changes to sasurahime will be documented in this file. The format is
   references the real config key `older_than_days` (not `keep_days`,
   which belongs to `[logs]`) and the scan statuses `NotFound`, `Clean`,
   and `Pruneable`, matching the English section.
+- **`clean cargo` no longer sweeps per-project `target/` directories.**
+  Cargo owns only the four `~/.cargo` paths (registry cache/src, git db
+  and checkouts); `target/` belongs to `project-artifacts`, whose default
+  roots are `~/Playground` (max depth 5, 7-day recency gate). A project
+  outside those roots that `clean cargo` used to empty is now deleted by
+  nothing under the default config — set `[project-artifacts] roots`
+  explicitly if you relied on the old walk. Fail-closed by design, but
+  call it out so the coverage change is not a surprise.
 
 ---
 

@@ -314,16 +314,29 @@ impl OrphanContainersCleaner {
     }
 
     pub fn scan(&self) -> OrphanScan {
-        let installed = collect_installed_ids(&self.app_dirs, self.runner.as_ref());
+        // Bundles whose identity could not be read are unverified, not
+        // absent: a folder cannot be called a leftover while installed code
+        // that may own it stays unreadable.
+        let (installed, unreadable_top) =
+            collect_installed_ids(&self.app_dirs, self.runner.as_ref());
         let inventory = OnceCell::new();
         scan_roots(&self.roots(), &installed, |kind| {
             let code = inventory.get_or_init(|| list_code_bundles(&self.app_dirs));
             match kind {
-                ContainerKind::Containers => Claims {
-                    installed_ids: collect_nested_ids(code, self.runner.as_ref()),
-                    unverified: code.unlisted.clone(),
-                    ..Default::default()
-                },
+                ContainerKind::Containers => {
+                    let (nested_ids, unreadable_nested) =
+                        collect_nested_ids(code, self.runner.as_ref());
+                    let mut unverified = code.unlisted.clone();
+                    unverified.extend(unreadable_top.iter().cloned());
+                    unverified.extend(unreadable_nested);
+                    unverified.sort();
+                    unverified.dedup();
+                    Claims {
+                        installed_ids: nested_ids,
+                        unverified,
+                        ..Default::default()
+                    }
+                }
                 ContainerKind::GroupContainers => {
                     let declared = collect_declared_groups(code, self.runner.as_ref());
                     Claims {
@@ -486,6 +499,22 @@ impl OrphanContainersCleaner {
         if selected.is_empty() {
             println!("[orphan-containers] nothing selected");
             print_scan_hints(&scan);
+            return Ok(CleanResult::empty(self.name()));
+        }
+
+        // The selection prompt can wait on a human indefinitely: an app
+        // installed (or a root newly unverified) while choosing must not be
+        // deleted. Re-scan and keep only the candidates that are still
+        // reported; a root that turned unverified drops out on its own.
+        let fresh = self.scan();
+        let still: HashSet<&PathBuf> = fresh.candidates.iter().map(|c| &c.path).collect();
+        let selected: Vec<OrphanCandidate> = selected
+            .into_iter()
+            .filter(|c| still.contains(&c.path))
+            .collect();
+        if selected.is_empty() {
+            println!("[orphan-containers] nothing selected (re-scan dropped every choice)");
+            print_scan_hints(&fresh);
             return Ok(CleanResult::empty(self.name()));
         }
 
@@ -799,6 +828,25 @@ mod tests {
             Box::new(MockRunner::new().with_success("codesign")),
         )
         .with_app_dirs(vec![tmp.path().join("Applications")])
+    }
+
+    #[test]
+    fn scan_withholds_container_when_top_level_identity_is_unreadable() {
+        // Fail-closed: an app whose Info.plist exists but cannot be read
+        // may still own its container, so nothing under that root is
+        // reported — the same guarantee the walk-failure path gives.
+        let tmp = TempDir::new().unwrap();
+        let apps = tmp.path().join("Applications");
+        let broken_contents = apps.join("Broken.app/Contents");
+        fs::create_dir_all(&broken_contents).unwrap();
+        fs::write(broken_contents.join("Info.plist"), b"\xff\xfe\x00broken").unwrap();
+        write_container(tmp.path(), "Containers", "com.example.broken");
+
+        let scan = cleaner_for(&tmp).scan();
+
+        assert!(scan.candidates.is_empty(), "{:?}", scan.candidates);
+        assert_eq!(scan.withheld, 1);
+        assert_eq!(scan.unverified_apps, vec![apps.join("Broken.app")]);
     }
 
     #[test]
