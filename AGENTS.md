@@ -1,6 +1,6 @@
 # AGENTS.md
 
-This file provides guidance to AI coding agents (Claude Code, Codex, Cursor, Gemini CLI, etc.) when working with code in this repository. `CLAUDE.md` is a symlink to this file so Claude Code keeps picking it up. Area-specific guidance lives in nested `AGENTS.md` files (see the map at the bottom).
+Guidance for AI coding agents (Claude Code, Codex, Cursor, Gemini CLI, etc.) working in this repository. `CLAUDE.md` is a symlink to this file. Area-specific guidance lives in nested `AGENTS.md` files (`src/`, `tests/`, `pbi/`) and loads automatically when working in those directories.
 
 ## Project overview
 
@@ -9,21 +9,16 @@ sasurahime is a macOS developer cache cleaner written in Rust. See `README.md` f
 ## Commands
 
 ```bash
-cargo build                  # build
-cargo test                   # run all tests
-make test-nextest            # per-test timing + retries 2 for flake attribution (also runs doc-tests)
-cargo test <test_name>       # run a single test by name
-cargo clippy --tests -- -D warnings  # lint (must pass with zero warnings)
-cargo fmt --check            # check formatting
+make test            # everyday loop: cargo test --workspace (covers the gui/ member too)
+make ci              # canonical gate (fmt + clippy + tests + e2e — what CI runs)
+make test-nextest    # per-test timing + retries 2 for flake attribution (also runs doc-tests)
 ```
 
-Target platform: macOS (arm64 + x86_64). Do not add Linux/Windows support unless explicitly requested.
+Plain `cargo test` at the root misses the `gui/src-tauri` workspace member; go through `make`.
 
 ## Safety rules
 
-- mise runtime deletion **must** cross-check global `~/.config/mise/config.toml` AND any `.mise.toml` found within HOME (max depth 5) before removing a version.
-- When deleting on macOS, handle `uchg` immutable flags: run `chflags -R nouchg <path>` before `rm -rf`.
-- External tools (uv, brew, bun, go, pip) are invoked via `std::process::Command`. If the tool is not in PATH, return a `NotFound` status rather than erroring.
+Deletion safety is enforced by tests, not prose. `tests/arch_seams.rs` fails CI on direct `fs` removals outside the `src/trash.rs` / `src/safety.rs` seam, direct `Command::new` spawns outside `src/command.rs`, and non-macOS `cfg` gates; route through the seam the error message names instead of editing a pin. Safety-critical behavior (mise pin cross-check, `uchg` clearing, `NotFound` for missing tools) is pinned by the unit/E2E tests of the owning modules — trust the tests, not prose summaries.
 
 ## Implementation workflow (subagent-driven)
 
@@ -33,8 +28,4 @@ Implementation must always be subagent-driven (サブエージェント駆動). 
 
 | Topic | File |
 |---|---|
-| Cleaner trait, cleaners map, entry points | `src/AGENTS.md` |
 | Tauri GUI (thin IPC layer, zero-build frontend) | `gui/src-tauri/` (backend), `gui/dist/` (frontend) |
-| Testing strategy (Outside-In TDD, `CommandRunner` mock) | `tests/AGENTS.md` |
-| Backlog, PBI process, branch/commit rules | `pbi/AGENTS.md`, `pbi/README.md` |
-| User-facing docs | `README.md`, `docs/SUPPORTED.md`, `docs/HOWTO-ADD-target.md` |
