@@ -182,6 +182,33 @@ mod tests {
     }
 
     #[test]
+    fn every_file_on_disk_is_registered_in_the_asset_table() {
+        // disk -> table direction (the table -> embedded direction needs no
+        // pin: a missing include_str! fails the build, and
+        // all_allowlisted_paths_resolve serves every row). A new file
+        // dropped into src/web/assets/ would 404 until registered — an
+        // orphan on disk must fail here.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/web/assets");
+        let registered: std::collections::HashSet<&str> =
+            ASSET_TABLE.iter().map(|(_, _, file)| *file).collect();
+        let mut on_disk = Vec::new();
+        for entry in std::fs::read_dir(&dir).expect("assets dir must be readable") {
+            let entry = entry.expect("asset dir entry");
+            if entry.file_type().expect("file type").is_file() {
+                on_disk.push(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+        assert!(!on_disk.is_empty(), "the assets dir must not be empty");
+        on_disk.sort();
+        for file in &on_disk {
+            assert!(
+                registered.contains(file.as_str()),
+                "orphan asset on disk: {file} is not registered in ASSET_TABLE"
+            );
+        }
+    }
+
+    #[test]
     fn mime_types_match_suffix() {
         let html = serve_asset("/", None).unwrap();
         assert!(html.headers.iter().any(|(_, v)| v.contains("text/html")));
