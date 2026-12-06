@@ -1,7 +1,9 @@
 # sasurahime Web UI 仕様 (`sasurahime web`)
 
+> **⚠️ 非推奨 (Deprecated):** `sasurahime web` は将来のリリースで削除予定です。代替として Tauri GUI アプリまたは CLI(`sasurahime scan` / `sasurahime clean`)を使用してください。本書は設計時点の履歴記録であり、現在の実装と一致しない場合があります。
+
 対象: `sasurahime` (macOS 専用 Rust 製キャッシュ掃除 CLI) の本地実行 Web UI。
-本書は設計の単一情報源であり、実装 PBI は本書を参照する。
+本書は設計時の単一情報源であり、実装 PBI は本書を参照した。
 参考資料: `/Users/yaar/.agents/skills/rust-local-webui/references/` 配下の 4 文書
 (backend-architecture, security-checklist, frontend-packaging, testing-gates)。
 
