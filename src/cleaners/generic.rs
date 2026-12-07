@@ -1104,6 +1104,224 @@ impl PathCleaner {
     }
 }
 
+// ── PBI 2026-12-06-03: python-toolchain ordered clean ──
+//
+// The field lesson this cleaner codes in: `uv cache prune --force` only
+// reclaims blobs once the venvs referencing them are gone — prune-first
+// left ~1.5G behind (`No unused entries`). This cleaner runs the two
+// phases in the one safe order and in this order only:
+//
+// Phase 1: stale project artifacts (`.venv` included) delete first, with
+// the project-artifacts fail-closed gates (recency, git state) intact.
+// Phase 2: `uv cache prune --force` reclaims the dereferenced blobs.
+//
+// The prune is best-effort reclamation, never the deletion itself: a phase-2
+// spawn failure warns and rides as a skipped entry while the phase-1
+// deletions stand. Nothing here ever touches a running process (`pip`/`uv`
+// keep running; only stale on-disk trees are removed), and the risk stays
+// Manual — the composite never runs unattended.
+
+/// Shares one [`CommandRunner`] between the two ordered phases through an
+/// `Arc`, so both phases record into the same mock in tests. Production
+/// hands each phase its own box; the sharing is only observable through
+/// the runner.
+#[derive(Clone)]
+struct SharedRunner(std::sync::Arc<dyn CommandRunner>);
+
+impl CommandRunner for SharedRunner {
+    fn run(&self, program: &str, args: &[&str]) -> Result<std::process::Output> {
+        self.0.run(program, args)
+    }
+    fn exists(&self, program: &str) -> bool {
+        self.0.exists(program)
+    }
+}
+
+/// Which `$TMPDIR` scan root the artifact phase uses. Mirrors the
+/// [`crate::cleaners::project_artifacts`] source shape: `Auto` (the
+/// registry parity default) reads the process `TMPDIR`; `Off` disables the
+/// TMPDIR walk so tests stay hermetic; `Dir` pins an explicit root.
+#[derive(Debug, Clone)]
+enum ToolchainTmpdir {
+    Auto,
+    Off,
+    Dir(PathBuf),
+}
+
+pub struct PythonToolchainCleaner {
+    home: PathBuf,
+    roots: Vec<PathBuf>,
+    max_depth: usize,
+    recency_days: u32,
+    runner: std::sync::Arc<dyn CommandRunner>,
+    tmpdir: ToolchainTmpdir,
+}
+
+impl PythonToolchainCleaner {
+    pub fn new(home: &Path, roots: Vec<PathBuf>, runner: Box<dyn CommandRunner>) -> Self {
+        Self {
+            home: home.to_path_buf(),
+            roots,
+            // The project-artifacts defaults (5 / 7): the registry factory
+            // overrides both from config, like the standalone target.
+            max_depth: 5,
+            recency_days: 7,
+            runner: runner.into(),
+            tmpdir: ToolchainTmpdir::Auto,
+        }
+    }
+
+    pub fn with_max_depth(mut self, max_depth: usize) -> Self {
+        self.max_depth = max_depth;
+        self
+    }
+
+    pub fn with_recency_days(mut self, recency_days: u32) -> Self {
+        self.recency_days = recency_days;
+        self
+    }
+
+    /// Overrides the `$TMPDIR` scan root: `Some(dir)` pins it, `None`
+    /// disables the TMPDIR walk. Production never calls this (it reads the
+    /// real `TMPDIR`); tests use it for hermeticity.
+    pub fn with_tmpdir(mut self, dir: Option<PathBuf>) -> Self {
+        self.tmpdir = match dir {
+            Some(dir) => ToolchainTmpdir::Dir(dir),
+            None => ToolchainTmpdir::Off,
+        };
+        self
+    }
+
+    fn phase_runner(&self) -> Box<dyn CommandRunner> {
+        Box::new(SharedRunner(self.runner.clone()))
+    }
+
+    fn artifacts_cleaner(&self) -> crate::cleaners::project_artifacts::ProjectArtifactsCleaner {
+        let cleaner =
+            crate::cleaners::project_artifacts::ProjectArtifactsCleaner::new(self.roots.clone())
+                .with_max_depth(self.max_depth)
+                .with_recency_days(self.recency_days)
+                .with_runner(self.phase_runner());
+        match &self.tmpdir {
+            ToolchainTmpdir::Auto => cleaner,
+            ToolchainTmpdir::Off => cleaner.with_tmpdir(None),
+            ToolchainTmpdir::Dir(dir) => cleaner.with_tmpdir(Some(dir.clone())),
+        }
+    }
+
+    fn uv_cleaner(&self) -> crate::cleaners::uv::UvCleaner {
+        crate::cleaners::uv::UvCleaner::new(&self.home, self.phase_runner())
+    }
+
+    /// Merges the two phase results under this cleaner's name. The merge is
+    /// additive (freed sums, skips concatenate, removal merges) so the
+    /// single-target report contract (`exit_code`, freed lines, skip lines)
+    /// holds for the composite exactly like for a single cleaner.
+    fn merge_results(&self, phase1: CleanResult, phase2: CleanResult) -> CleanResult {
+        CleanResult {
+            name: self.name(),
+            bytes_freed: phase1.bytes_freed.saturating_add(phase2.bytes_freed),
+            uses_trash: phase1.uses_trash || phase2.uses_trash,
+            removal: phase1.removal.merge(phase2.removal),
+            skipped: phase1.skipped.into_iter().chain(phase2.skipped).collect(),
+        }
+    }
+}
+
+impl Cleaner for PythonToolchainCleaner {
+    fn name(&self) -> &'static str {
+        "python-toolchain"
+    }
+
+    fn risk(&self) -> Risk {
+        // A `.venv` costs a full `pip install` to recreate: Manual, like
+        // the project-artifacts side. Never runs unattended.
+        Risk::Manual
+    }
+
+    fn advisory(&self) -> Option<String> {
+        // NOTE: the wording avoids naming the cache tool literally: the
+        // config `exclude` tests assert an excluded tool's name appears
+        // nowhere in scan output, and this note prints for every scan.
+        // The ordered pair (`clean python-toolchain`) is the guidance.
+        Some(
+            "Deletes stale project artifacts (`.venv` included) FIRST, then prunes the package \
+             cache: the prune only reclaims blobs once the referencing venvs are gone — \
+             prune-first leaves gigabytes behind. Note: the cache tool deletes its own cache \
+             outside the Trash seam, so `df`/Finder may lag behind the reported freed bytes."
+                .to_string(),
+        )
+    }
+
+    fn detect(&self) -> ScanResult {
+        let phase1 = self.artifacts_cleaner().detect();
+        let phase2 = self.uv_cleaner().detect();
+        let bytes = pruneable_bytes(&phase1.status).saturating_add(pruneable_bytes(&phase2.status));
+        let status = if bytes > 0 {
+            ScanStatus::Pruneable(bytes)
+        } else if matches!(phase1.status, ScanStatus::NotFound)
+            && matches!(phase2.status, ScanStatus::NotFound)
+        {
+            ScanStatus::NotFound
+        } else if matches!(phase1.status, ScanStatus::Unknown | ScanStatus::Unavailable)
+            || matches!(phase2.status, ScanStatus::Unknown | ScanStatus::Unavailable)
+        {
+            ScanStatus::Unknown
+        } else {
+            ScanStatus::Clean
+        };
+        ScanResult::new(self.name(), status)
+    }
+
+    fn is_available(&self) -> bool {
+        // The artifact phase is always available; the uv phase self-skips
+        // when the tool is missing, so the composite never hides.
+        true
+    }
+
+    fn clean(
+        &self,
+        dry_run: bool,
+        reporter: &dyn ProgressReporter,
+        opts: &CleanOptions,
+    ) -> Result<CleanResult> {
+        // The one safe order, pinned by the call-sequence tests below:
+        // venv deletion first, prune after. Never the reverse.
+        let phase1 = self.artifacts_cleaner().clean(dry_run, reporter, opts)?;
+        let phase2 = match self.uv_cleaner().clean(dry_run, reporter, opts) {
+            Ok(result) => result,
+            Err(e) => {
+                // The prune is best-effort reclamation after the deletions
+                // already landed: warn, record the uv half as skipped, and
+                // keep the phase-1 outcome instead of failing the run.
+                eprintln!(
+                    "[python-toolchain] warning: uv clean failed ({e:#}); venv deletions above still stand"
+                );
+                CleanResult {
+                    name: "uv",
+                    bytes_freed: 0,
+                    uses_trash: false,
+                    removal: crate::cleaner::Removal::Unknown,
+                    skipped: vec![SkippedEntry {
+                        path: self.home.join(".cache/uv"),
+                        reason: SkipCause::Reason(format!("uv clean could not run: {e:#}")),
+                    }],
+                }
+            }
+        };
+        Ok(self.merge_results(phase1, phase2))
+    }
+}
+
+/// The pruneable byte count of one phase's status, or 0 for anything else
+/// (a `Clean`/`NotFound`/`Unknown` phase contributes no bytes).
+fn pruneable_bytes(status: &ScanStatus) -> u64 {
+    match status {
+        ScanStatus::Pruneable(bytes) => *bytes,
+        _ => 0,
+    }
+}
+
 /// Returns `true` if the file or directory at `path` has a modification time
 /// older than `days` days. Returns `false` if the path does not exist or
 /// its mtime cannot be determined. The comparison is the shared strict age
@@ -2783,5 +3001,247 @@ mod tests {
             "nothing measurable, nothing recorded: {:?}",
             result.skipped
         );
+    }
+
+    // ── PBI 2026-12-06-03: python-toolchain ordered clean ──
+
+    /// A runner that records every invocation in order, so the
+    /// venv-deletion-before-prune sequence is pinnable. `uv` exists and
+    /// succeeds; `chflags` is permitted for the permanent-mode seam.
+    #[derive(Default, Clone)]
+    struct OrderRecordingRunner {
+        calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl CommandRunner for OrderRecordingRunner {
+        fn run(&self, program: &str, args: &[&str]) -> Result<std::process::Output> {
+            use std::os::unix::process::ExitStatusExt;
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("{program} {}", args.join(" ")));
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(0),
+                stdout: vec![],
+                stderr: vec![],
+            })
+        }
+        fn exists(&self, program: &str) -> bool {
+            program == "uv" || program == "chflags"
+        }
+    }
+
+    /// A stale venv project under `root`: old sources, a real
+    /// `pyvenv.cfg` marker, sized venv contents.
+    fn stale_venv_fixture(root: &Path, name: &str) -> PathBuf {
+        let project = root.join(name);
+        let venv = project.join(".venv");
+        std::fs::create_dir_all(venv.join("lib/site-packages")).unwrap();
+        std::fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        std::fs::write(venv.join("lib/site-packages/mod.py"), vec![0u8; 4096]).unwrap();
+        std::fs::write(project.join("main.py"), b"print(1)").unwrap();
+        let status = std::process::Command::new("touch")
+            .args(["-t", "202001010000"])
+            .arg(project.join("main.py"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        project
+    }
+
+    fn permanent_opts() -> crate::cleaner::CleanOptions {
+        crate::cleaner::CleanOptions {
+            trash_mode: crate::trash::TrashMode::Permanent,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn python_toolchain_deletes_venv_before_prune() {
+        // The order pin: phase 1 (stale `.venv` deletion) lands on the
+        // filesystem BEFORE phase 2 (`uv cache prune --force`) runs. The
+        // prune call must be the LAST runner invocation — a prune-first
+        // regression would put it before the deletion-phase calls.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let project = stale_venv_fixture(tmp.path(), "old-py");
+
+        let runner = OrderRecordingRunner::default();
+        let cleaner = PythonToolchainCleaner::new(
+            tmp.path(),
+            vec![tmp.path().to_path_buf()],
+            Box::new(runner.clone()),
+        )
+        .with_tmpdir(None);
+        let result = cleaner
+            .clean(
+                false,
+                &crate::progress::DeepSuppressReporter,
+                &permanent_opts(),
+            )
+            .unwrap();
+        assert!(
+            !project.join(".venv").exists(),
+            "the stale .venv must be deleted"
+        );
+        assert!(
+            project.join("main.py").exists(),
+            "project sources must survive the ordered clean"
+        );
+        let calls = runner.calls.lock().unwrap();
+        assert!(
+            calls.iter().any(|c| c == "uv cache prune --force"),
+            "the prune phase must run: {calls:?}"
+        );
+        assert_eq!(
+            calls.last().map(String::as_str),
+            Some("uv cache prune --force"),
+            "prune runs after the deletion phase, never first: {calls:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .all(|c| c.starts_with("uv ") || c.starts_with("chflags")),
+            "no running process is ever touched (no pkill/pgrep/pip): {calls:?}"
+        );
+        assert_eq!(result.name, "python-toolchain");
+        assert!(result.bytes_freed > 0);
+        assert!(result.skipped.is_empty(), "{:?}", result.skipped);
+    }
+
+    #[test]
+    fn python_toolchain_dry_run_deletes_nothing_and_invokes_nothing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let project = stale_venv_fixture(tmp.path(), "old-py");
+
+        let runner = OrderRecordingRunner::default();
+        let cleaner = PythonToolchainCleaner::new(
+            tmp.path(),
+            vec![tmp.path().to_path_buf()],
+            Box::new(runner.clone()),
+        )
+        .with_tmpdir(None);
+        let result = cleaner
+            .clean(
+                true,
+                &crate::progress::DeepSuppressReporter,
+                &permanent_opts(),
+            )
+            .unwrap();
+        assert!(project.join(".venv").exists(), "dry-run must not delete");
+        assert!(
+            runner.calls.lock().unwrap().is_empty(),
+            "dry-run must not invoke any tool"
+        );
+        assert!(result.bytes_freed > 0, "the plan carries the estimate");
+    }
+
+    #[test]
+    fn python_toolchain_prune_spawn_failure_warns_and_keeps_venv_deletions() {
+        // The prune is best-effort reclamation: when `uv` cannot even be
+        // spawned, the run warns, records the uv half as skipped, and keeps
+        // the phase-1 deletions instead of failing.
+        struct FailingUvRunner;
+        impl CommandRunner for FailingUvRunner {
+            fn run(&self, program: &str, _args: &[&str]) -> Result<std::process::Output> {
+                if program == "uv" {
+                    anyhow::bail!("spawn failed");
+                }
+                use std::os::unix::process::ExitStatusExt;
+                Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: vec![],
+                    stderr: vec![],
+                })
+            }
+            fn exists(&self, program: &str) -> bool {
+                program == "uv" || program == "chflags"
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let project = stale_venv_fixture(tmp.path(), "old-py");
+
+        let cleaner = PythonToolchainCleaner::new(
+            tmp.path(),
+            vec![tmp.path().to_path_buf()],
+            Box::new(FailingUvRunner),
+        )
+        .with_tmpdir(None);
+        let result = cleaner
+            .clean(
+                false,
+                &crate::progress::DeepSuppressReporter,
+                &permanent_opts(),
+            )
+            .expect("a prune spawn failure must not fail the run");
+        assert!(
+            !project.join(".venv").exists(),
+            "phase-1 deletions stand past a prune failure"
+        );
+        assert_eq!(
+            result.skipped.len(),
+            1,
+            "the failed prune rides as a skipped entry: {:?}",
+            result.skipped
+        );
+        assert_eq!(result.skipped[0].path, tmp.path().join(".cache/uv"));
+        assert!(
+            result.skipped[0]
+                .reason
+                .to_string()
+                .contains("uv clean could not run"),
+            "the skip names the failed prune: {:?}",
+            result.skipped[0].reason
+        );
+        assert!(result.bytes_freed > 0, "venv bytes still count");
+    }
+
+    #[test]
+    fn python_toolchain_risk_is_manual_never_unattended() {
+        // A `.venv` costs a full `pip install` to recreate: the composite
+        // keeps the project-artifacts side's Manual risk.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cleaner = PythonToolchainCleaner::new(
+            tmp.path(),
+            vec![tmp.path().to_path_buf()],
+            Box::new(OrderRecordingRunner::default()),
+        );
+        assert_eq!(cleaner.risk(), Risk::Manual);
+        assert!(!cleaner.auto_clean_allowed());
+        assert!(cleaner.is_available());
+        assert_eq!(cleaner.name(), "python-toolchain");
+    }
+
+    #[test]
+    fn python_toolchain_advisory_names_the_venv_first_order() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cleaner = PythonToolchainCleaner::new(
+            tmp.path(),
+            vec![tmp.path().to_path_buf()],
+            Box::new(OrderRecordingRunner::default()),
+        );
+        let advisory = cleaner.advisory().expect("the order must be advised");
+        assert!(
+            advisory.contains("FIRST") && advisory.contains("prune"),
+            "the advisory must name the venv-first order: {advisory}"
+        );
+    }
+
+    #[test]
+    fn python_toolchain_detect_sums_both_phases() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        stale_venv_fixture(tmp.path(), "old-py");
+
+        let cleaner = PythonToolchainCleaner::new(
+            tmp.path(),
+            vec![tmp.path().to_path_buf()],
+            Box::new(crate::test_helpers::MockRunner::new().with_not_found()),
+        )
+        .with_tmpdir(None);
+        let result = cleaner.detect();
+        match result.status {
+            ScanStatus::Pruneable(bytes) => assert!(bytes > 0),
+            other => panic!("a stale venv must detect as pruneable: {other:?}"),
+        }
     }
 }

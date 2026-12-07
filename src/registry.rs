@@ -223,6 +223,9 @@ define_cleaners! {
     Uv : "uv" => "Stale simple-vN index directories + uv cache prune";
     (|home, _config| cleaners::uv::UvCleaner::new(home, Box::new(SystemCommandRunner))),
 
+    PythonToolchain : "python-toolchain" => "Stale .venv artifacts, then uv cache prune (venv-first order)";
+    (|home, config| cleaners::generic::PythonToolchainCleaner::new(home, crate::registry::project_artifact_roots(home, config), Box::new(SystemCommandRunner)).with_max_depth(config.project_artifacts.max_depth).with_recency_days(config.project_artifacts.recency_days)),
+
     Brew : "brew" => "Homebrew download cache";
     (|home, _config| cleaners::brew::BrewCleaner::new(home, Box::new(SystemCommandRunner))),
 
@@ -333,6 +336,9 @@ define_cleaners! {
 
     TreeSitter : "tree-sitter" => "tree-sitter parser compilation cache";
     (|home, config| cleaners::generic::PathCleaner::tree_sitter(home, Box::new(SystemCommandRunner)).with_config(config)),
+
+    Sccache : "sccache" => "sccache compiler cache (~/Library/Caches/Mozilla.sccache)";
+    (|home, config| cleaners::sccache::SccacheCleaner::new(home, Box::new(SystemCommandRunner)).with_config(config)),
 
     OrphanContainers : "orphan-containers" => "Leftover Containers / Group Containers of uninstalled apps (interactive)";
     (|home, _config| cleaners::orphan_containers::OrphanContainersCleaner::new(home, Box::new(SystemCommandRunner))),

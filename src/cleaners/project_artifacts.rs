@@ -5,18 +5,24 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-/// Artifact directory name + adjacent project manifest pairs. An artifact
-/// directory is only detected when its manifest sits next to it; `dist` is
-/// intentionally out of scope for the first cut.
+/// Artifact directory name + manifest evidence pairs. Most rules pair an
+/// artifact directory with a manifest file next to it in the project root
+/// (`node_modules` + `package.json`); the `.venv` rule is the exception: a
+/// venv always carries `pyvenv.cfg` *inside* itself, so the marker is
+/// checked there instead (see `artifact_in`). `dist` is intentionally out
+/// of scope for the first cut.
 pub const ARTIFACT_RULES: &[(&str, &str)] = &[
     ("node_modules", "package.json"),
     ("target", "Cargo.toml"),
     (".build", "Package.swift"),
+    (".venv", "pyvenv.cfg"),
 ];
 
 /// Directories never inspected for project recency: artifact trees are huge
-/// (double-walk cost) and VCS internals do not count as user activity.
-const RECENCY_SKIP_DIRS: &[&str] = &["node_modules", "target", ".build", ".git"];
+/// (double-walk cost) and VCS internals do not count as user activity. A
+/// `.venv` tree is machine-generated the same way (pip installs inside it
+/// are not the user touching the project), so it is excluded too.
+const RECENCY_SKIP_DIRS: &[&str] = &["node_modules", "target", ".build", ".git", ".venv"];
 
 pub fn manifest_for(artifact_name: &str) -> Option<&'static str> {
     ARTIFACT_RULES
@@ -223,8 +229,16 @@ impl ProjectArtifactsCleaner {
         let manifest = manifest_for(&name)?;
         let project_dir = artifact_dir.parent()?;
         // The manifest must be a real file: a symlinked manifest is
-        // not evidence the directory belongs to a project here.
-        let is_real_manifest = std::fs::symlink_metadata(project_dir.join(manifest))
+        // not evidence the directory belongs to a project here. Most
+        // rules pair with a manifest next to the artifact dir; the
+        // `.venv` rule pairs with `pyvenv.cfg` inside the venv itself
+        // (every real venv carries one at its root).
+        let manifest_path = if name == ".venv" {
+            artifact_dir.join(manifest)
+        } else {
+            project_dir.join(manifest)
+        };
+        let is_real_manifest = std::fs::symlink_metadata(&manifest_path)
             .map(|m| m.is_file())
             .unwrap_or(false);
         if !is_real_manifest {
@@ -557,9 +571,16 @@ impl Cleaner for ProjectArtifactsCleaner {
     }
 
     fn advisory(&self) -> Option<String> {
+        // NOTE: the wording avoids naming the cache tool literally: the
+        // config `exclude` tests assert an excluded tool's name appears
+        // nowhere in scan output, and this note prints for every scan.
+        // The ordered pair (`clean python-toolchain`) is the guidance.
         Some(
             "Covers linked worktrees (.worktrees) and stale $TMPDIR build dirs. \
-             Dirty or unverifiable git checkouts are skipped — review `git status` before cleaning."
+             Dirty or unverifiable git checkouts are skipped — review `git status` before cleaning. \
+             Stale `.venv` dirs delete first; run `clean python-toolchain` for the ordered pair \
+             afterwards — the cache prune only reclaims blobs once the referencing venvs are \
+             gone, so prune-first leaves gigabytes behind."
                 .to_string(),
         )
     }
@@ -618,8 +639,154 @@ mod tests {
         assert_eq!(manifest_for("node_modules"), Some("package.json"));
         assert_eq!(manifest_for("target"), Some("Cargo.toml"));
         assert_eq!(manifest_for(".build"), Some("Package.swift"));
+        assert_eq!(
+            manifest_for(".venv"),
+            Some("pyvenv.cfg"),
+            "a .venv is only a venv with its pyvenv.cfg marker"
+        );
         assert_eq!(manifest_for("dist"), None, "dist is out of scope");
         assert_eq!(manifest_for("build"), None);
+    }
+
+    /// A stale project fixture with a `.venv`: old sources, a real
+    /// `pyvenv.cfg` marker and sized venv contents.
+    fn stale_venv_project(parent: &Path, name: &str) -> PathBuf {
+        let project = parent.join(name);
+        let venv = project.join(".venv");
+        std::fs::create_dir_all(venv.join("lib/python3.12/site-packages")).unwrap();
+        std::fs::write(
+            venv.join("pyvenv.cfg"),
+            "home = /usr/bin\nversion = \"3.12\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            venv.join("lib/python3.12/site-packages/mod.py"),
+            vec![0u8; 4096],
+        )
+        .unwrap();
+        std::fs::write(project.join("main.py"), b"print(1)").unwrap();
+        make_old(&project.join("main.py"));
+        project
+    }
+
+    #[test]
+    fn detects_stale_venv_with_pyvenv_cfg() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        stale_venv_project(tmp.path(), "old-py");
+
+        let cleaner =
+            ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()]).with_tmpdir(None);
+        let found = cleaner.detect_artifacts();
+        assert_eq!(found.len(), 1, "the stale .venv must be detected");
+        assert_eq!(found[0].path, tmp.path().join("old-py/.venv"));
+        assert!(matches!(cleaner.detect().status, ScanStatus::Pruneable(_)));
+    }
+
+    #[test]
+    fn venv_without_pyvenv_cfg_is_not_a_venv() {
+        // Boundary pin: a `.venv` dir without the marker (a hand-made dir,
+        // a partial download) is not evidence of a venv — never delete it.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let project = tmp.path().join("bare-py");
+        std::fs::create_dir_all(project.join(".venv")).unwrap();
+        std::fs::write(project.join(".venv/stray.bin"), vec![0u8; 4096]).unwrap();
+        std::fs::write(project.join("main.py"), b"print(1)").unwrap();
+        make_old(&project.join("main.py"));
+
+        let cleaner =
+            ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()]).with_tmpdir(None);
+        assert!(
+            cleaner.detect_artifacts().is_empty(),
+            "a marker-less .venv must not be detected"
+        );
+    }
+
+    #[test]
+    fn symlinked_pyvenv_cfg_is_not_a_venv() {
+        // The inside marker follows the same real-file rule as the
+        // adjacent manifests: a symlinked pyvenv.cfg proves nothing.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let project = stale_venv_project(tmp.path(), "link-py");
+        let outside = tmp.path().join("outside.cfg");
+        std::fs::write(&outside, "home = /usr/bin\n").unwrap();
+        std::fs::remove_file(project.join(".venv/pyvenv.cfg")).unwrap();
+        std::os::unix::fs::symlink(&outside, project.join(".venv/pyvenv.cfg")).unwrap();
+
+        let cleaner =
+            ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()]).with_tmpdir(None);
+        assert!(
+            cleaner.detect_artifacts().is_empty(),
+            "a symlinked pyvenv.cfg must not count"
+        );
+    }
+
+    #[test]
+    fn recent_project_keeps_its_venv() {
+        // Fail-closed on the activity side: a project touched today keeps
+        // its venv even with a valid marker (recreating it costs a full
+        // `pip install`).
+        let tmp = tempfile::TempDir::new().unwrap();
+        let project = tmp.path().join("active-py");
+        let venv = project.join(".venv");
+        std::fs::create_dir_all(&venv).unwrap();
+        std::fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        std::fs::write(venv.join("big.bin"), vec![0u8; 4096]).unwrap();
+        std::fs::write(project.join("main.py"), b"print(1)").unwrap();
+
+        let cleaner =
+            ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()]).with_tmpdir(None);
+        assert!(
+            cleaner.detect_artifacts().is_empty(),
+            "a recent project must keep its .venv"
+        );
+    }
+
+    #[test]
+    fn fresh_files_inside_venv_do_not_mark_the_project_recent() {
+        // The recency walk never descends into `.venv` (pip installs are
+        // machine activity, not the user touching the project): a project
+        // whose only fresh files live inside the venv still counts as stale.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let project = tmp.path().join("old-py");
+        let venv = project.join(".venv");
+        std::fs::create_dir_all(&venv).unwrap();
+        std::fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        std::fs::write(project.join("main.py"), b"print(1)").unwrap();
+        make_old(&project.join("main.py"));
+        // Fresh installs inside the venv, after the sources went stale.
+        std::fs::write(venv.join("fresh-install.bin"), vec![0u8; 4096]).unwrap();
+
+        let cleaner =
+            ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()]).with_tmpdir(None);
+        assert_eq!(
+            cleaner.detect_artifacts().len(),
+            1,
+            "venv-internal freshness must not rescue the project"
+        );
+    }
+
+    #[test]
+    fn clean_removes_venv_but_keeps_sources() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let project = stale_venv_project(tmp.path(), "old-py");
+
+        let cleaner =
+            ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()]).with_tmpdir(None);
+        let reporter = crate::progress::DeepSuppressReporter;
+        let opts = crate::cleaner::CleanOptions {
+            trash_mode: crate::trash::TrashMode::Permanent,
+            ..Default::default()
+        };
+        cleaner.clean(false, &reporter, &opts).unwrap();
+        assert!(
+            !project.join(".venv").exists(),
+            "the stale .venv must be removed"
+        );
+        assert!(
+            project.join("main.py").exists(),
+            "project sources must survive"
+        );
+        assert_eq!(cleaner.risk(), Risk::Manual);
     }
 
     #[test]
