@@ -23,6 +23,7 @@ pub mod pre_commit;
 pub mod project_artifacts;
 pub mod retention;
 pub mod rustup;
+pub mod sccache;
 pub mod uv;
 pub mod varfolders_clone;
 pub mod vm_swap;

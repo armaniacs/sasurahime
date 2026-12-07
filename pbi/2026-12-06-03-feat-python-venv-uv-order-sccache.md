@@ -21,10 +21,10 @@ Scenario: sccache残骸を掃除する
 ```
 
 ## 受け入れ基準
-- [ ] `.venv`（`pyvenv.cfg`組）が stale project-artifact として検出される（7日mtime＋manifest組）
-- [ ] `uv` cleanが `.venv` 削除後に実行される順序になる（単体clean順序または `clean all`/batch順序で保証、少なくともadvisoryで順序案内）
-- [ ] `sccache` targetが `scan`/`targets` に載る（`~/Library/Caches/Mozilla.sccache`）
-- [ ] ソース・`.git`は保持。`pip`/`uv`稼働中の誤削除なし
+- [x] `.venv`（`pyvenv.cfg`組）が stale project-artifact として検出される（7日mtime＋manifest組） — `ARTIFACT_RULES` に `(".venv", "pyvenv.cfg")` を追加、`artifact_in` で venv 内側マーカー判定、`RECENCY_SKIP_DIRS` に `.venv` を追加。E2E `scan_detects_stale_venv_as_project_artifact` + 単体境界テスト（マーカーなし/シンボリック/最近接/venv内fresh）で green
+- [x] `uv` cleanが `.venv` 削除後に実行される順序になる（単体clean順序または `clean all`/batch順序で保証、少なくともadvisoryで順序案内） — 新規 `clean python-toolchain`（`PythonToolchainCleaner` in `generic.rs`）が phase1 venv削除→phase2 `uv cache prune --force` を構造保証＋両 cleaner の advisory で順序案内。E2E `clean_python_toolchain_prunes_only_after_venv_deletion`（PRUNE_FIRST ガード）+ 単体呼出順ピンで green
+- [x] `sccache` targetが `scan`/`targets` に載る（`~/Library/Caches/Mozilla.sccache`） — 新規 `src/cleaners/sccache.rs`（`SccacheCleaner`、ディレクトリ単位・Trash経由、Moderate）＋ registry 行。E2E `targets_lists_python_toolchain_and_sccache` / `scan_detects_sccache_cache_dir` で green
+- [x] ソース・`.git`は保持。`pip`/`uv`稼働中の誤削除なし — E2E `clean_project_artifacts_removes_only_the_venv`（main.py保持）、`venv_project_with_git_dir_is_fail_closed`（未検証gitはskip＋exit 1）、単体「runner呼出⊆{chflags, uv}」ピンで green。`Risk::Manual` 維持（project-artifacts 側・composite とも）
 
 ## テスト戦略（t_wadaスタイル）
 ### E2Eテスト
@@ -59,7 +59,7 @@ grep -rn "CliCleaner::uv\|CliCleaner::npm" src/cleaners/generic.rs | head -20
 - 外部自削除の `uses_trash` 自己申告に頼らない（C3）。注記は `gated_post_clean_note` 経路に乗せること
 
 ## Definition of Done
-- [ ] 全BDDシナリオが自動テストとして実装されパスする
-- [ ] 呼出順序の回帰テストあり
-- [ ] clippy 0、fmt clean
-- [ ] ドキュメント更新済み
+- [x] 全BDDシナリオが自動テストとして実装されパスする（`tests/python_toolchain.rs` 10件 + `project_artifacts`/`generic`/`sccache` 単体テスト）
+- [x] 呼出順序の回帰テストあり（E2E の PRUNE_FIRST ガード + `OrderRecordingRunner` による prune-last ピン）
+- [x] clippy 0、fmt clean（`cargo clippy --workspace --all-targets -- -D warnings` / `cargo fmt --check` green）
+- [ ] ドキュメント更新済み — 未対応: `docs/`・`README.md`・`CHANGELOG.md` は本タスクの編集禁止ファイルのため未更新（`docs/HOWTO-ADD-target.md` の手順4以降が残作業）
