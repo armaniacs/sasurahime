@@ -27,6 +27,10 @@ All notable changes to sasurahime will be documented in this file. The format is
   with running-state branching, `brew services` awareness, and a
   VM-disk-checked double-confirmed fallback full-delete (non-TTY
   refused, never unattended).
+- **Python toolchain recovery in the right order.** Stale `.venv`
+  directories (pyvenv.cfg-paired) are detected as project artifacts and
+  removed before `uv cache prune --force` runs, plus a `Mozilla.sccache`
+  target for the browser-build cache remnants.
 
 ### Fixed
 
