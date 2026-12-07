@@ -1,5 +1,7 @@
-use crate::cleaner::{CleanResult, Cleaner, Risk, ScanResult, ScanStatus};
+use crate::cleaner::{CleanResult, Cleaner, Risk, ScanResult, ScanStatus, SkipCause, SkippedEntry};
+use crate::command::{CommandRunner, SystemCommandRunner};
 use anyhow::Result;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -40,6 +42,21 @@ fn now() -> SystemTime {
 pub struct DetectedArtifact {
     pub path: PathBuf,
     pub size: u64,
+    /// True when the artifact lives in a linked git worktree (a checkout
+    /// under a `.worktrees/` dir, or a project dir whose `.git` is a file).
+    /// Surfaced through `selectable_items` so API consumers can tell
+    /// worktree build dirs apart from main-checkout ones.
+    pub worktree: bool,
+}
+
+/// Where the `$TMPDIR` scan root comes from. `Auto` (the default) reads the
+/// process `TMPDIR` at construction; `Off` disables the TMPDIR walk so tests
+/// stay hermetic; `Dir` pins an explicit root (tests, E2E fixtures).
+#[derive(Debug, Clone)]
+enum TmpdirSource {
+    Auto,
+    Off,
+    Dir(PathBuf),
 }
 
 pub struct ProjectArtifactsCleaner {
@@ -48,6 +65,28 @@ pub struct ProjectArtifactsCleaner {
     recency_days: u32,
     /// Global size filter: projects smaller than this are skipped.
     larger_than_mb: Option<u64>,
+    /// Runs the `git` probes for the clean-time fail-closed gate. Shared
+    /// ownership so `clean()` can rebuild the effective cleaner without
+    /// cloning a trait object.
+    runner: std::sync::Arc<dyn CommandRunner>,
+    tmpdir: TmpdirSource,
+}
+
+/// The canonical ID for one detected artifact: an opaque `pa-` prefixed
+/// FNV-1a hash of the display path. Opaque on purpose — selection input
+/// must never be trusted as a path, so `clean` re-enumerates and matches
+/// IDs instead of resolving input strings (a forged or stale ID simply
+/// matches nothing and deletes nothing). FNV-1a is stable across
+/// processes (unlike the default hasher), so a scan-time ID still matches
+/// at clean time; same-named artifacts in different parents hash
+/// differently, so `node_modules` in two projects never collide.
+pub fn artifact_id(path: &Path) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in path.to_string_lossy().bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_0001_00b3);
+    }
+    format!("pa-{hash:016x}")
 }
 
 impl ProjectArtifactsCleaner {
@@ -57,6 +96,8 @@ impl ProjectArtifactsCleaner {
             max_depth: 5,
             recency_days: 7,
             larger_than_mb: None,
+            runner: std::sync::Arc::new(SystemCommandRunner),
+            tmpdir: TmpdirSource::Auto,
         }
     }
 
@@ -70,63 +111,240 @@ impl ProjectArtifactsCleaner {
         self
     }
 
+    /// Injects the runner for the `git` gate probes (tests pin `git`
+    /// outputs through a mock; production keeps the system runner).
+    pub fn with_runner(mut self, runner: Box<dyn CommandRunner>) -> Self {
+        self.runner = runner.into();
+        self
+    }
+
+    /// Overrides the `$TMPDIR` scan root: `Some(dir)` pins it, `None`
+    /// disables the TMPDIR walk. Production never calls this (it reads the
+    /// real `TMPDIR`); tests use it for hermeticity.
+    pub fn with_tmpdir(mut self, dir: Option<PathBuf>) -> Self {
+        self.tmpdir = match dir {
+            Some(dir) => TmpdirSource::Dir(dir),
+            None => TmpdirSource::Off,
+        };
+        self
+    }
+
+    /// The process `TMPDIR`, when set and non-empty.
+    fn tmpdir_from_env() -> Option<PathBuf> {
+        std::env::var_os("TMPDIR")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+    }
+
+    /// Whether `dir` contains `home`: `home` living under the TMPDIR root
+    /// means this process is a test harness (HOME pointed at a tempdir), so
+    /// the shared TMPDIR walk would cross test boundaries — fail closed and
+    /// skip it. In normal use HOME never lives under TMPDIR. Canonicalized
+    /// on both sides so `/var` vs `/private/var` spellings agree (and a
+    /// missing tail is resolved against the longest existing prefix, so
+    /// not-yet-created roots still compare correctly).
+    fn tmpdir_contains_home(dir: &Path, home: &Path) -> bool {
+        fn canon(p: &Path) -> PathBuf {
+            let mut missing: Vec<std::ffi::OsString> = Vec::new();
+            let mut cur = p.to_path_buf();
+            while std::fs::symlink_metadata(&cur).is_err() {
+                let Some(name) = cur.file_name().map(|s| s.to_os_string()) else {
+                    break;
+                };
+                missing.push(name);
+                if !cur.pop() {
+                    break;
+                }
+            }
+            let base = std::fs::canonicalize(&cur).unwrap_or(cur);
+            missing.iter().rev().fold(base, |mut acc, c| {
+                acc.push(c);
+                acc
+            })
+        }
+        canon(home).starts_with(canon(dir))
+    }
+
+    /// The extra scan root from the `TMPDIR` source: `Auto` reads the
+    /// environment, `Off` yields nothing, `Dir` pins the override. An
+    /// `Auto` root that contains HOME is skipped (test-harness
+    /// hermeticity, see [`Self::tmpdir_contains_home`]); an explicit `Dir`
+    /// is always honoured.
+    fn effective_tmpdir(&self) -> Option<PathBuf> {
+        match &self.tmpdir {
+            TmpdirSource::Off => None,
+            TmpdirSource::Dir(dir) => Some(dir.clone()),
+            TmpdirSource::Auto => {
+                let dir = Self::tmpdir_from_env()?;
+                let home = crate::config::resolved_home_dir()?;
+                if Self::tmpdir_contains_home(&dir, &home) {
+                    return None;
+                }
+                Some(dir)
+            }
+        }
+    }
+
+    /// Config roots plus the `$TMPDIR` root, if any.
+    fn effective_roots(&self) -> Vec<PathBuf> {
+        let mut roots = self.roots.clone();
+        if let Some(tmp) = self.effective_tmpdir() {
+            roots.push(tmp);
+        }
+        roots
+    }
+
     fn detect_artifacts(&self) -> Vec<DetectedArtifact> {
         self.detect_artifacts_inner(true)
+    }
+
+    /// Whether `artifact_path` (inside `project_dir`) belongs to a linked
+    /// git worktree: either the walk passed through a `.worktrees/`
+    /// component, or the project dir carries a `.git` FILE (a linked
+    /// worktree's gitdir pointer — a main checkout has a `.git` directory).
+    fn is_worktree_artifact(artifact_path: &Path, project_dir: &Path) -> bool {
+        if artifact_path
+            .components()
+            .any(|c| c.as_os_str() == ".worktrees")
+        {
+            return true;
+        }
+        std::fs::symlink_metadata(project_dir.join(".git"))
+            .map(|m| m.is_file())
+            .unwrap_or(false)
+    }
+
+    /// The one per-artifact-dir check both scan passes share: the directory
+    /// name must be a known artifact, the adjacent manifest must be a real
+    /// file, the project must be stale, and the size must clear the
+    /// filters. Returns `None` for anything that must be kept.
+    fn artifact_in(&self, artifact_dir: &Path, use_cache: bool) -> Option<DetectedArtifact> {
+        let name = artifact_dir.file_name()?.to_string_lossy().to_string();
+        let manifest = manifest_for(&name)?;
+        let project_dir = artifact_dir.parent()?;
+        // The manifest must be a real file: a symlinked manifest is
+        // not evidence the directory belongs to a project here.
+        let is_real_manifest = std::fs::symlink_metadata(project_dir.join(manifest))
+            .map(|m| m.is_file())
+            .unwrap_or(false);
+        if !is_real_manifest {
+            return None;
+        }
+        if self.project_is_recent(project_dir) {
+            return None;
+        }
+        let size = if use_cache {
+            crate::scan_cache::cached_dir_size(artifact_dir)
+        } else {
+            crate::format::dir_size(artifact_dir)
+        };
+        if size == 0 {
+            return None;
+        }
+        if let Some(mb) = self.larger_than_mb {
+            if size < mb.saturating_mul(1_048_576) {
+                return None;
+            }
+        }
+        Some(DetectedArtifact {
+            path: artifact_dir.to_path_buf(),
+            size,
+            worktree: Self::is_worktree_artifact(artifact_dir, project_dir),
+        })
+    }
+
+    /// One bounded walk over `root` for artifact dirs anywhere inside it.
+    fn scan_root(
+        &self,
+        root: &Path,
+        use_cache: bool,
+        out: &mut Vec<DetectedArtifact>,
+        seen: &mut HashSet<PathBuf>,
+    ) {
+        if !root.exists() {
+            return;
+        }
+        let mut it = walkdir::WalkDir::new(root)
+            .max_depth(self.max_depth)
+            .into_iter();
+        while let Some(entry) = it.next() {
+            let Ok(entry) = entry else { continue };
+            if !entry.file_type().is_dir() {
+                continue;
+            }
+            if manifest_for(&entry.file_name().to_string_lossy()).is_none() {
+                continue;
+            }
+            // Do not descend into a detected artifact tree.
+            it.skip_current_dir();
+            if !seen.insert(entry.path().to_path_buf()) {
+                continue;
+            }
+            if let Some(detected) = self.artifact_in(entry.path(), use_cache) {
+                out.push(detected);
+            }
+        }
+    }
+
+    /// The checkouts directly under every `.worktrees/` dir found in the
+    /// bounded walk over `root`. Linked worktrees nest deeper than the
+    /// configured `max_depth` allows (repo at depth 3 already pushes the
+    /// worktree's `target/` past depth 5), so they are enumerated
+    /// explicitly and checked with the same [`Self::artifact_in`] gate.
+    fn linked_worktree_projects(&self, root: &Path) -> Vec<PathBuf> {
+        if !root.exists() {
+            return Vec::new();
+        }
+        let mut projects = Vec::new();
+        let mut it = walkdir::WalkDir::new(root)
+            .max_depth(self.max_depth)
+            .into_iter();
+        while let Some(entry) = it.next() {
+            let Ok(entry) = entry else { continue };
+            if !entry.file_type().is_dir() {
+                continue;
+            }
+            if entry.file_name().to_string_lossy() != ".worktrees" {
+                continue;
+            }
+            // The worktree checkouts are handled directly: keep the bounded
+            // walk out of them (depth budget and double-counting).
+            it.skip_current_dir();
+            let Ok(children) = std::fs::read_dir(entry.path()) else {
+                continue;
+            };
+            for child in children.filter_map(|c| c.ok()) {
+                let path = child.path();
+                if path.is_dir() {
+                    projects.push(path);
+                }
+            }
+        }
+        projects
     }
 
     /// `use_cache` is false for the deletion path: removed sizes and the
     /// size==0 skip must never ride on scan-cache freshness.
     fn detect_artifacts_inner(&self, use_cache: bool) -> Vec<DetectedArtifact> {
         let mut out = Vec::new();
-        for root in &self.roots {
-            if !root.exists() {
-                continue;
-            }
-            let mut it = walkdir::WalkDir::new(root)
-                .max_depth(self.max_depth)
-                .into_iter();
-            while let Some(entry) = it.next() {
-                let Ok(entry) = entry else { continue };
-                if !entry.file_type().is_dir() {
-                    continue;
-                }
-                let name = entry.file_name().to_string_lossy().to_string();
-                let Some(manifest) = manifest_for(&name) else {
-                    continue;
-                };
-                // Do not descend into a detected artifact tree.
-                it.skip_current_dir();
-                let Some(project_dir) = entry.path().parent() else {
-                    continue;
-                };
-                // The manifest must be a real file: a symlinked manifest is
-                // not evidence the directory belongs to a project here.
-                let is_real_manifest = std::fs::symlink_metadata(project_dir.join(manifest))
-                    .map(|m| m.is_file())
-                    .unwrap_or(false);
-                if !is_real_manifest {
-                    continue;
-                }
-                if self.project_is_recent(project_dir) {
-                    continue;
-                }
-                let size = if use_cache {
-                    crate::scan_cache::cached_dir_size(entry.path())
-                } else {
-                    crate::format::dir_size(entry.path())
-                };
-                if size == 0 {
-                    continue;
-                }
-                if let Some(mb) = self.larger_than_mb {
-                    if size < mb.saturating_mul(1_048_576) {
+        let mut seen = HashSet::new();
+        for root in self.effective_roots() {
+            self.scan_root(&root, use_cache, &mut out, &mut seen);
+            // Linked worktrees nest past the depth budget: enumerate their
+            // checkouts explicitly and run the same per-artifact gate.
+            for project_dir in self.linked_worktree_projects(&root) {
+                for (artifact_name, _) in ARTIFACT_RULES {
+                    let artifact_dir = project_dir.join(artifact_name);
+                    if !artifact_dir.is_dir() {
                         continue;
                     }
+                    if !seen.insert(artifact_dir.clone()) {
+                        continue;
+                    }
+                    if let Some(detected) = self.artifact_in(&artifact_dir, use_cache) {
+                        out.push(detected);
+                    }
                 }
-                out.push(DetectedArtifact {
-                    path: entry.path().to_path_buf(),
-                    size,
-                });
             }
         }
         out
@@ -136,16 +354,21 @@ impl ProjectArtifactsCleaner {
     /// mtimes are contaminated by artifact creation (creating node_modules
     /// updates the parent dir's mtime). Artifact trees and VCS internals are
     /// never descended into. Unknown mtimes count as recent (conservative).
+    /// A `.git` FILE (a linked worktree's gitdir pointer) is not user
+    /// activity either, so it is excluded like the `.git` directory.
     fn project_is_recent(&self, project_dir: &Path) -> bool {
         let now = now();
         let newest = walkdir::WalkDir::new(project_dir)
             .max_depth(self.max_depth)
             .into_iter()
             .filter_entry(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name == ".git" {
+                    return false;
+                }
                 if !e.file_type().is_dir() {
                     return true;
                 }
-                let name = e.file_name().to_string_lossy().to_string();
                 !RECENCY_SKIP_DIRS.contains(&name.as_str())
             })
             .filter_map(|e| e.ok())
@@ -160,16 +383,72 @@ impl ProjectArtifactsCleaner {
         }
     }
 
+    /// The fail-closed git gate for one project dir. Returns `None` when the
+    /// artifact may be deleted, `Some(reason)` when it must be skipped.
+    ///
+    /// Pass: no `.git` entry (not a git checkout — the legacy mtime-only
+    /// path decides, without touching the runner), or both `git status
+    /// --porcelain` (empty) and `git worktree list --porcelain` succeeding.
+    /// Skip: non-empty status (dirty worktree, with a `git status` pointer),
+    /// or any `git` failure / non-zero exit / non-UTF-8 path (state UNKNOWN —
+    /// never delete). The worktree-list probe must succeed too: it proves
+    /// the worktree metadata the clean must leave intact is coherent.
+    fn git_gate(&self, project_dir: &Path) -> Option<String> {
+        if std::fs::symlink_metadata(project_dir.join(".git")).is_err() {
+            return None;
+        }
+        let Some(dir) = project_dir.to_str() else {
+            return Some(format!(
+                "fail-closed: cannot verify git state of non-UTF-8 path {} — \
+                 review `git status` there before cleaning",
+                project_dir.display()
+            ));
+        };
+        let gate_failed = |what: &str| {
+            format!(
+                "fail-closed: `git {what}` did not succeed for {} (unknown git state) — \
+                 review `git status` there before cleaning",
+                project_dir.display()
+            )
+        };
+        match self
+            .runner
+            .run("git", &["-C", dir, "status", "--porcelain"])
+        {
+            Ok(output) if output.status.success() => {
+                if !output.stdout.iter().all(|b| b.is_ascii_whitespace()) {
+                    return Some(format!(
+                        "dirty worktree: uncommitted changes in {} — \
+                         review `git status` there before cleaning",
+                        project_dir.display()
+                    ));
+                }
+            }
+            _ => return Some(gate_failed("status --porcelain")),
+        }
+        match self
+            .runner
+            .run("git", &["-C", dir, "worktree", "list", "--porcelain"])
+        {
+            Ok(output) if output.status.success() => None,
+            _ => Some(gate_failed("worktree list --porcelain")),
+        }
+    }
+
     /// The shared clean body. `mode` is the deletion mode for the seam:
     /// `Global` reads the process-global mode; `Trash` / `Permanent` pin it
     /// so the seam outcome and the deletion agree. The reporter is threaded
     /// through to the delete ledger, which owns the per-entry contracts
     /// (progress, skip records, freed sums, CleanResult assembly).
+    /// `selected` carries the Web UI item IDs: re-resolved against a fresh
+    /// enumeration (never trusted as paths), so forged or stale IDs match
+    /// nothing and delete nothing.
     fn clean_with_mode(
         &self,
         dry_run: bool,
         reporter: &dyn crate::progress::ProgressReporter,
         mode: crate::trash::TrashMode,
+        selected: Option<&[String]>,
     ) -> Result<CleanResult> {
         // Caller-specific decisions stay here: the artifact walk and the
         // dry-run printing. There is no caller-side unsafe-path guard here:
@@ -177,30 +456,60 @@ impl ProjectArtifactsCleaner {
         // and the ledger records the refusal as a skipped entry (prose
         // reason) and continues — the skip channel and the deleted-path
         // audit trail stay consistent with every other ledger user.
-        let items: Vec<(PathBuf, u64)> = self
-            .detect_artifacts_inner(false)
-            .into_iter()
-            .map(|a| (a.path, a.size))
-            .collect();
+        let mut artifacts = self.detect_artifacts_inner(false);
+        if let Some(ids) = selected {
+            let keep: HashSet<&str> = ids.iter().map(String::as_str).collect();
+            artifacts.retain(|a| keep.contains(artifact_id(&a.path).as_str()));
+        }
+        // The git gate partitions before the ledger: gated entries ride as
+        // prose SkippedEntries, deletable ones ride the seam ledger.
+        let mut gated: Vec<SkippedEntry> = Vec::new();
+        let mut deletable: Vec<(PathBuf, u64)> = Vec::new();
+        for artifact in artifacts {
+            let project = artifact.path.parent().map(Path::to_path_buf);
+            match project.as_deref().map(|p| self.git_gate(p)) {
+                Some(Some(reason)) => gated.push(SkippedEntry {
+                    path: artifact.path,
+                    reason: SkipCause::Reason(reason),
+                }),
+                _ => deletable.push((artifact.path, artifact.size)),
+            }
+        }
         if dry_run {
-            for (path, _) in &items {
+            for (path, _) in &deletable {
                 println!("[dry-run] would remove: {}", path.display());
             }
-            return Ok(crate::trash::planned_result(
+            for skip in &gated {
+                println!(
+                    "[dry-run] would skip: {} ({})",
+                    skip.path.display(),
+                    skip.reason
+                );
+            }
+            let mut plan = crate::trash::planned_result(
                 self.name(),
-                &items,
+                &deletable,
                 mode == crate::trash::TrashMode::Trash,
-            ));
+            );
+            plan.skipped = gated.into_iter().map(SkippedEntry::into_planned).collect();
+            return Ok(plan);
         }
-        // The cleaner has no runner field: the seam only needs one for the
-        // permanent-mode uchg clear, which the system runner performs.
-        Ok(crate::trash::delete_entries(
+        let mut result = crate::trash::delete_entries(
             self.name(),
-            &crate::command::SystemCommandRunner,
+            self.runner.as_ref(),
             reporter,
             mode,
-            &items,
-        ))
+            &deletable,
+        );
+        result.skipped.extend(gated);
+        if result.skipped.iter().any(|s| !s.reason.is_planned())
+            && !matches!(result.removal, crate::cleaner::Removal::Something)
+        {
+            // Nothing about a gated entry was verified removed: keep the
+            // removal claim at Unknown instead of Nothing.
+            result.removal = crate::cleaner::Removal::Unknown;
+        }
+        Ok(result)
     }
 }
 
@@ -224,12 +533,14 @@ impl Cleaner for ProjectArtifactsCleaner {
                 .recency_days
                 .max(opts.older_than_days.unwrap_or(self.recency_days)),
             larger_than_mb: opts.larger_than_mb,
+            runner: self.runner.clone(),
+            tmpdir: self.tmpdir.clone(),
         };
         // The pinned `opts.trash_mode` must reach the deletion seam so
         // `uses_trash` and the actual deletion can never disagree; `None`
         // keeps the resolved mode.
         let mode = opts.trash_mode;
-        effective.clean_with_mode(dry_run, reporter, mode)
+        effective.clean_with_mode(dry_run, reporter, mode, opts.selected_items.as_deref())
     }
 
     fn detect(&self) -> ScanResult {
@@ -247,13 +558,40 @@ impl Cleaner for ProjectArtifactsCleaner {
 
     fn advisory(&self) -> Option<String> {
         Some(
-            "Protected by mtime only: uncommitted changes are NOT checked. Review `git status` before cleaning."
+            "Covers linked worktrees (.worktrees) and stale $TMPDIR build dirs. \
+             Dirty or unverifiable git checkouts are skipped — review `git status` before cleaning."
                 .to_string(),
         )
     }
 
     fn risk(&self) -> Risk {
         Risk::Manual
+    }
+
+    fn supports_item_selection(&self) -> bool {
+        true
+    }
+
+    /// One item per detected artifact, keyed by the canonical opaque
+    /// [`artifact_id`]. The `detail` carries the worktree membership note
+    /// (linked-worktree build dirs read differently from main-checkout
+    /// ones); the display path is a label only and is never trusted back
+    /// as input — `clean` re-resolves IDs against a fresh enumeration.
+    fn selectable_items(&self) -> Result<Vec<crate::cleaner::SelectableItem>> {
+        let mut artifacts = self.detect_artifacts_inner(true);
+        artifacts.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(artifacts
+            .into_iter()
+            .map(|a| crate::cleaner::SelectableItem {
+                id: artifact_id(&a.path),
+                label: a.path.display().to_string(),
+                detail: a.worktree.then_some("linked worktree".to_string()),
+                size_bytes: Some(a.size),
+                default_selected: true,
+                running: false,
+                warning: None,
+            })
+            .collect())
     }
 }
 
@@ -306,7 +644,8 @@ mod tests {
         make_old(&project.join("src.rs"));
         make_old(&project.join("package.json"));
 
-        let cleaner = ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()]);
+        let cleaner =
+            ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()]).with_tmpdir(None);
         let result = cleaner.detect();
         assert!(matches!(result.status, ScanStatus::Pruneable(_)));
         assert!(result.bytes_for_test() > 0);
@@ -321,7 +660,8 @@ mod tests {
         write_file(&orphan.join("node_modules"), "x.js", 4096);
         // No package.json next to node_modules.
 
-        let cleaner = ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()]);
+        let cleaner =
+            ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()]).with_tmpdir(None);
         assert!(matches!(cleaner.detect().status, ScanStatus::NotFound));
     }
 
@@ -335,7 +675,8 @@ mod tests {
         // Fresh mtimes: updated 2 "days" ago is not testable without a clock,
         // but files created now are within any threshold.
 
-        let cleaner = ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()]);
+        let cleaner =
+            ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()]).with_tmpdir(None);
         assert!(matches!(cleaner.detect().status, ScanStatus::NotFound));
     }
 
@@ -351,10 +692,13 @@ mod tests {
         make_old(&deep.join("package.json"));
         make_old(&deep.join("src.rs"));
 
-        let cleaner = ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()]);
+        let cleaner =
+            ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()]).with_tmpdir(None);
         assert!(matches!(cleaner.detect().status, ScanStatus::NotFound));
 
-        let wider = ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()]).with_max_depth(10);
+        let wider = ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()])
+            .with_tmpdir(None)
+            .with_max_depth(10);
         assert!(matches!(wider.detect().status, ScanStatus::Pruneable(_)));
     }
 
@@ -367,7 +711,8 @@ mod tests {
         write_file(&project.join("node_modules"), "x.js", 4096);
         make_old(&project.join("package.json"));
 
-        let cleaner = ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()]);
+        let cleaner =
+            ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()]).with_tmpdir(None);
         let reporter = crate::progress::DeepSuppressReporter;
         let result = cleaner
             .clean(true, &reporter, &crate::cleaner::CleanOptions::default())
@@ -381,7 +726,8 @@ mod tests {
 
     #[test]
     fn risk_is_manual_and_not_auto_clean_allowed() {
-        let cleaner = ProjectArtifactsCleaner::new(vec![PathBuf::from("/nonexistent")]);
+        let cleaner =
+            ProjectArtifactsCleaner::new(vec![PathBuf::from("/nonexistent")]).with_tmpdir(None);
         assert_eq!(cleaner.risk(), Risk::Manual);
         assert!(!cleaner.auto_clean_allowed());
         assert!(cleaner.is_available());
@@ -398,7 +744,8 @@ mod tests {
         std::fs::write(project.join("package.json"), b"{}").unwrap();
         make_old(&project.join("package.json"));
         make_old(&project.join("node_modules"));
-        let cleaner = ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()]);
+        let cleaner =
+            ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()]).with_tmpdir(None);
         assert_eq!(
             cleaner.detect_artifacts().len(),
             1,
@@ -433,7 +780,8 @@ mod tests {
         cache.record(&project.join("node_modules"), 0);
         cache.save(&cache_path);
         crate::scan_cache::init(&cache_path);
-        let cleaner = ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()]);
+        let cleaner =
+            ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()]).with_tmpdir(None);
         let reporter = crate::progress::DeepSuppressReporter;
         let opts = crate::cleaner::CleanOptions {
             trash_mode: crate::trash::TrashMode::Permanent,
@@ -460,14 +808,16 @@ mod tests {
         std::fs::create_dir_all(&deep).unwrap();
         std::fs::write(deep.join("old.rs"), b"code").unwrap();
         make_old(&deep.join("old.rs"));
-        let cleaner = ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()]);
+        let cleaner =
+            ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()]).with_tmpdir(None);
         assert!(
             cleaner.project_is_recent(&project),
             "a source beyond max_depth counts as recent (conservative)"
         );
         // Within max_depth the file is seen and the project counts as old.
-        let cleaner3 =
-            ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()]).with_max_depth(4);
+        let cleaner3 = ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()])
+            .with_tmpdir(None)
+            .with_max_depth(4);
         std::fs::create_dir_all(project.join("a/b/c")).unwrap();
         std::fs::write(project.join("a/b/c/old.rs"), b"code").unwrap();
         make_old(&project.join("a/b/c/old.rs"));
@@ -507,7 +857,8 @@ mod tests {
             .unwrap();
         assert!(status.success());
 
-        let cleaner = ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()]);
+        let cleaner =
+            ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()]).with_tmpdir(None);
         let reporter = crate::progress::DeepSuppressReporter;
         let permanent = crate::cleaner::CleanOptions {
             trash_mode: crate::trash::TrashMode::Permanent,
@@ -532,7 +883,8 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
-        let cleaner = ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()]);
+        let cleaner =
+            ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()]).with_tmpdir(None);
         let opts = crate::cleaner::CleanOptions {
             all: true,
             include_manual: true,
@@ -581,7 +933,8 @@ mod tests {
             touch_days_ago(&proj.join("src.rs"), age_days);
         }
 
-        let cleaner = ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()]);
+        let cleaner =
+            ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()]).with_tmpdir(None);
         let reporter = crate::progress::DeepSuppressReporter;
         let opts = crate::cleaner::CleanOptions {
             older_than_days: Some(30),
@@ -610,7 +963,7 @@ mod tests {
         std::fs::write(project.join("package.json"), b"{}").unwrap();
         make_old(&project.join("package.json"));
         make_old(&project.join("node_modules"));
-        ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()])
+        ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()]).with_tmpdir(None)
     }
 
     #[test]
@@ -738,7 +1091,8 @@ mod tests {
         make_old(&project.join("package.json"));
         make_old(&project.join("node_modules"));
 
-        let cleaner = ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()]);
+        let cleaner =
+            ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()]).with_tmpdir(None);
         let reporter = RecordingReporter::default();
         let opts = crate::cleaner::CleanOptions {
             trash_mode: crate::trash::TrashMode::Permanent,
@@ -774,7 +1128,8 @@ mod tests {
         make_old(&project.join("package.json"));
         make_old(&project.join("node_modules"));
 
-        let cleaner = ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()]);
+        let cleaner =
+            ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()]).with_tmpdir(None);
         let reporter = crate::progress::DeepSuppressReporter;
         let opts = crate::cleaner::CleanOptions {
             trash_mode: crate::trash::TrashMode::Permanent,
@@ -803,6 +1158,444 @@ mod tests {
             1,
             "the refusal must surface through the exit code"
         );
+    }
+
+    // ── PBI 2026-12-06-01: worktree / TMPDIR detection + git gate ──
+
+    /// A stale rust project (old sources, real manifest, sized target).
+    fn stale_rust_project(parent: &Path, name: &str) -> PathBuf {
+        let project = parent.join(name);
+        std::fs::create_dir_all(project.join("target/debug")).unwrap();
+        std::fs::write(
+            project.join("Cargo.toml"),
+            "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(project.join("src.rs"), b"fn main() {}").unwrap();
+        std::fs::write(project.join("target/debug/app.bin"), vec![0u8; 4096]).unwrap();
+        make_old(&project.join("Cargo.toml"));
+        make_old(&project.join("src.rs"));
+        make_old(&project.join("target"));
+        project
+    }
+
+    #[test]
+    fn artifact_id_is_stable_opaque_and_collision_free() {
+        let a = PathBuf::from("/r/a/node_modules");
+        let b = PathBuf::from("/r/b/node_modules");
+        assert_eq!(artifact_id(&a), artifact_id(&a), "stable across calls");
+        assert_ne!(
+            artifact_id(&a),
+            artifact_id(&b),
+            "same-named artifacts in different parents must not collide"
+        );
+        for id in [artifact_id(&a), artifact_id(&b)] {
+            assert!(id.starts_with("pa-"), "opaque prefix: {id}");
+            assert!(
+                !id.contains("..") && !id.contains('\0') && !id.contains('/'),
+                "id must survive the web item validation: {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn tmpdir_root_containing_home_is_skipped() {
+        // Pure hermeticity rule (no env involved): a TMPDIR root that
+        // contains HOME means the harness pointed HOME at a tempdir, so the
+        // shared TMPDIR walk would cross test boundaries.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let fake = tmp.path().join("fake-tmp");
+        assert!(
+            ProjectArtifactsCleaner::tmpdir_contains_home(tmp.path(), &home),
+            "the shared TMPDIR contains the harness HOME"
+        );
+        assert!(
+            !ProjectArtifactsCleaner::tmpdir_contains_home(&fake, &home),
+            "siblings do not contain each other"
+        );
+        assert!(
+            !ProjectArtifactsCleaner::tmpdir_contains_home(
+                Path::new("/var/folders/xx/T"),
+                Path::new("/Users/someone")
+            ),
+            "a real HOME never lives under TMPDIR"
+        );
+    }
+
+    #[test]
+    fn detects_tmpdir_targets_only_when_configured() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let fake_tmp = tmp.path().join("fake-tmp");
+        std::fs::create_dir_all(&fake_tmp).unwrap();
+        let run = fake_tmp.join("opencode/aca2-runs/a");
+        stale_rust_project(&fake_tmp.join("opencode/aca2-runs"), "a");
+        assert!(run.join("target").is_dir());
+
+        let pinned = ProjectArtifactsCleaner::new(vec![tmp.path().join("nothing-here")])
+            .with_tmpdir(Some(fake_tmp.clone()));
+        assert!(
+            pinned
+                .detect_artifacts()
+                .iter()
+                .any(|a| a.path == run.join("target")),
+            "a pinned TMPDIR root must surface manifest-paired targets"
+        );
+
+        let off =
+            ProjectArtifactsCleaner::new(vec![tmp.path().join("nothing-here")]).with_tmpdir(None);
+        assert!(
+            off.detect_artifacts().is_empty(),
+            "a disabled TMPDIR must stay invisible"
+        );
+    }
+
+    #[test]
+    fn worktree_targets_require_manifest_pairs_like_all_others() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let wt = tmp.path().join("repo/.worktrees/w1");
+        std::fs::create_dir_all(wt.join("target")).unwrap();
+        std::fs::write(wt.join("target/blob.o"), b"code").unwrap();
+        // No Cargo.toml next to the worktree target.
+        let cleaner =
+            ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()]).with_tmpdir(None);
+        assert!(
+            cleaner.detect_artifacts().is_empty(),
+            "a worktree target without a manifest must stay invisible"
+        );
+    }
+
+    #[test]
+    fn enumerates_worktree_targets_beyond_max_depth() {
+        // repo at depth 3 pushes the worktree target to depth 6, past the
+        // depth-4 budget of the flat walk: only the explicit worktree
+        // enumeration finds it (`.worktrees` itself sits at depth 4).
+        let tmp = tempfile::TempDir::new().unwrap();
+        let wt = tmp.path().join("a/b/foo/.worktrees/w1");
+        std::fs::create_dir_all(wt.join("target/debug")).unwrap();
+        std::fs::write(wt.join("Cargo.toml"), "[package]\nname = \"w1\"\n").unwrap();
+        std::fs::write(wt.join("src.rs"), b"fn main() {}").unwrap();
+        std::fs::write(wt.join("target/debug/app.bin"), vec![0u8; 4096]).unwrap();
+        make_old(&wt.join("Cargo.toml"));
+        make_old(&wt.join("src.rs"));
+        assert!(wt.join("target").is_dir());
+
+        let cleaner = ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()])
+            .with_tmpdir(None)
+            .with_max_depth(4);
+        let found: Vec<_> = cleaner
+            .detect_artifacts()
+            .into_iter()
+            .filter(|a| a.path == wt.join("target"))
+            .collect();
+        assert_eq!(
+            found.len(),
+            1,
+            "the linked-worktree target must be enumerated past max_depth"
+        );
+        assert!(found[0].worktree, "the worktree flag must be set");
+    }
+
+    #[test]
+    fn flags_git_file_projects_as_worktree_artifacts() {
+        // A linked worktree stored outside `.worktrees/` still carries a
+        // `.git` FILE (vs a main checkout's `.git` directory).
+        let tmp = tempfile::TempDir::new().unwrap();
+        let project = stale_rust_project(tmp.path(), "w1-external");
+        std::fs::write(project.join(".git"), "gitdir: /main/.git/worktrees/w1\n").unwrap();
+        let cleaner =
+            ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()]).with_tmpdir(None);
+        let found: Vec<_> = cleaner
+            .detect_artifacts()
+            .into_iter()
+            .filter(|a| a.path == project.join("target"))
+            .collect();
+        assert_eq!(found.len(), 1);
+        assert!(
+            found[0].worktree,
+            "a `.git`-file project counts as a linked worktree"
+        );
+    }
+
+    #[test]
+    fn project_is_recent_ignores_a_fresh_git_file() {
+        // A linked worktree's `.git` FILE is refreshed by git bookkeeping,
+        // not by user activity: it must not keep the project recent.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let project = stale_rust_project(tmp.path(), "w1");
+        std::fs::write(project.join(".git"), "gitdir: /main/.git/worktrees/w1\n").unwrap();
+        // Fresh mtime on the pointer file (created just now).
+        let cleaner =
+            ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()]).with_tmpdir(None);
+        assert!(
+            !cleaner.project_is_recent(&project),
+            "a fresh `.git` file must not count as project activity"
+        );
+        assert!(
+            cleaner
+                .detect_artifacts()
+                .iter()
+                .any(|a| a.path == project.join("target")),
+            "the stale worktree target must be detected"
+        );
+    }
+
+    #[test]
+    fn same_name_artifacts_do_not_collide() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        stale_rust_project(tmp.path(), "one");
+        std::fs::create_dir_all(tmp.path().join("two/target")).unwrap();
+        let two = tmp.path().join("two");
+        std::fs::write(two.join("Cargo.toml"), "[package]\nname=\"two\"\n").unwrap();
+        std::fs::write(two.join("x.rs"), b"x").unwrap();
+        std::fs::write(two.join("target/blob.o"), b"code").unwrap();
+        make_old(&two.join("Cargo.toml"));
+        make_old(&two.join("x.rs"));
+
+        let cleaner =
+            ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()]).with_tmpdir(None);
+        let items = cleaner.selectable_items().unwrap();
+        assert_eq!(items.len(), 2, "both same-named artifacts: {items:?}");
+        assert_ne!(items[0].id, items[1].id, "IDs must not collide");
+        assert!(
+            items.iter().all(|i| i.detail.is_none()),
+            "non-worktree items carry no worktree note: {items:?}"
+        );
+    }
+
+    #[test]
+    fn selectable_items_note_linked_worktrees() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        stale_rust_project(tmp.path(), "main-app");
+        let wt = tmp.path().join("main-app/.worktrees/w1");
+        stale_rust_project(&tmp.path().join("main-app/.worktrees"), "w1");
+        assert!(wt.join("target").is_dir());
+
+        let cleaner =
+            ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()]).with_tmpdir(None);
+        assert!(cleaner.supports_item_selection());
+        let items = cleaner.selectable_items().unwrap();
+        let wt_item = items
+            .iter()
+            .find(|i| i.label.contains(".worktrees"))
+            .expect("the worktree item must be listed");
+        assert_eq!(
+            wt_item.detail.as_deref(),
+            Some("linked worktree"),
+            "the machine-readable worktree note: {wt_item:?}"
+        );
+        assert_eq!(wt_item.id, artifact_id(&wt.join("target")));
+        assert!(wt_item.default_selected);
+    }
+
+    // ── git-gate integration (MockRunner pins `git` outputs) ──
+
+    fn gate_cleaner(
+        tmp: &tempfile::TempDir,
+        runner: crate::test_helpers::MockRunner,
+    ) -> ProjectArtifactsCleaner {
+        stale_rust_project(tmp.path(), "proj");
+        ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()])
+            .with_tmpdir(None)
+            .with_runner(Box::new(runner))
+    }
+
+    fn permanent_opts() -> crate::cleaner::CleanOptions {
+        crate::cleaner::CleanOptions {
+            trash_mode: crate::trash::TrashMode::Permanent,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn git_gate_passes_projects_without_a_git_checkout() {
+        // No `.git` entry: the runner must never be consulted (a bare
+        // MockRunner bails on any call), the mtime path decides alone.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cleaner = gate_cleaner(&tmp, crate::test_helpers::MockRunner::new());
+        let result = cleaner
+            .clean(
+                false,
+                &crate::progress::DeepSuppressReporter,
+                &permanent_opts(),
+            )
+            .unwrap();
+        assert!(
+            !tmp.path().join("proj/target").exists(),
+            "a non-git project cleans without any git probe"
+        );
+        assert!(result.skipped.is_empty());
+    }
+
+    #[test]
+    fn git_gate_skips_dirty_worktrees_fail_closed() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join("proj/.git")).unwrap();
+        let runner = crate::test_helpers::MockRunner::new().with_stdout("git", " M src.rs\n");
+        let cleaner = gate_cleaner(&tmp, runner);
+        let result = cleaner
+            .clean(
+                false,
+                &crate::progress::DeepSuppressReporter,
+                &permanent_opts(),
+            )
+            .unwrap();
+        assert!(
+            tmp.path().join("proj/target").exists(),
+            "the dirty worktree target must survive"
+        );
+        assert_eq!(result.bytes_freed, 0);
+        assert_eq!(result.skipped.len(), 1);
+        assert_eq!(result.skipped[0].path, tmp.path().join("proj/target"));
+        let reason = result.skipped[0].reason.to_string();
+        assert!(
+            reason.contains("dirty worktree") && reason.contains("git status"),
+            "the skip names the reason and the `git status` pointer: {reason}"
+        );
+        assert_eq!(result.exit_code(), 1);
+    }
+
+    #[test]
+    fn git_gate_skips_when_git_is_unknown() {
+        // A failing `git` (missing binary, timeout) means unknown state:
+        // never delete.
+        for runner in [
+            crate::test_helpers::MockRunner::new().with_failure("git"),
+            crate::test_helpers::MockRunner::new().with_exit_code("git", 1 << 8),
+        ] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            std::fs::create_dir_all(tmp.path().join("proj/.git")).unwrap();
+            let cleaner = gate_cleaner(&tmp, runner);
+            let result = cleaner
+                .clean(
+                    false,
+                    &crate::progress::DeepSuppressReporter,
+                    &permanent_opts(),
+                )
+                .unwrap();
+            assert!(
+                tmp.path().join("proj/target").exists(),
+                "unknown git state must survive"
+            );
+            assert_eq!(result.skipped.len(), 1, "one fail-closed skip");
+            assert!(
+                result.skipped[0].reason.to_string().contains("fail-closed"),
+                "the skip says fail-closed: {:?}",
+                result.skipped[0].reason
+            );
+        }
+    }
+
+    #[test]
+    fn git_gate_cleans_pristine_checkouts() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join("proj/.git")).unwrap();
+        let runner = crate::test_helpers::MockRunner::new()
+            .with_stdout("git", "")
+            .with_success("chflags");
+        let cleaner = gate_cleaner(&tmp, runner);
+        let result = cleaner
+            .clean(
+                false,
+                &crate::progress::DeepSuppressReporter,
+                &permanent_opts(),
+            )
+            .unwrap();
+        assert!(
+            !tmp.path().join("proj/target").exists(),
+            "a pristine checkout cleans"
+        );
+        assert!(result.skipped.is_empty());
+        assert!(result.bytes_freed > 0);
+    }
+
+    #[test]
+    fn git_gate_dry_run_marks_gate_skips_as_planned() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join("proj/.git")).unwrap();
+        let runner = crate::test_helpers::MockRunner::new().with_stdout("git", " M src.rs\n");
+        let cleaner = gate_cleaner(&tmp, runner);
+        let result = cleaner
+            .clean(
+                true,
+                &crate::progress::DeepSuppressReporter,
+                &permanent_opts(),
+            )
+            .unwrap();
+        assert!(
+            tmp.path().join("proj/target").exists(),
+            "dry-run deletes nothing"
+        );
+        assert_eq!(result.skipped.len(), 1);
+        assert!(
+            result.skipped[0].reason.is_planned(),
+            "a dry-run gate skip is a prediction, not a failure: {:?}",
+            result.skipped[0].reason
+        );
+        assert_eq!(result.exit_code(), 0, "predictions never fail the run");
+    }
+
+    #[test]
+    fn clean_selected_items_reresolve_ids_and_ignore_forgeries() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        stale_rust_project(tmp.path(), "one");
+        stale_rust_project(tmp.path(), "two");
+        let runner = crate::test_helpers::MockRunner::new().with_success("chflags");
+        let cleaner = ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()])
+            .with_tmpdir(None)
+            .with_runner(Box::new(runner));
+
+        let items = cleaner.selectable_items().unwrap();
+        assert_eq!(items.len(), 2);
+        let one_id = items
+            .iter()
+            .find(|i| i.label.ends_with("one/target"))
+            .unwrap()
+            .id
+            .clone();
+
+        // Selecting one ID deletes exactly that artifact (re-resolved, never
+        // trusted as a path).
+        let mut opts = permanent_opts();
+        opts.selected_items = Some(vec![one_id.clone()]);
+        let result = cleaner
+            .clean(false, &crate::progress::DeepSuppressReporter, &opts)
+            .unwrap();
+        assert!(result.bytes_freed > 0, "the selection frees the entry");
+        assert!(
+            !tmp.path().join("one/target").exists(),
+            "the selected artifact is deleted"
+        );
+        assert!(
+            tmp.path().join("two/target").exists(),
+            "the unselected artifact survives"
+        );
+
+        // A forged ID matches nothing and deletes nothing.
+        let runner = crate::test_helpers::MockRunner::new().with_success("chflags");
+        let cleaner = ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()])
+            .with_tmpdir(None)
+            .with_runner(Box::new(runner));
+        let mut opts = permanent_opts();
+        opts.selected_items = Some(vec!["pa-0000000000000000".to_string()]);
+        let result = cleaner
+            .clean(false, &crate::progress::DeepSuppressReporter, &opts)
+            .unwrap();
+        assert_eq!(result.bytes_freed, 0);
+        assert!(tmp.path().join("two/target").exists());
+
+        // An empty selection deletes nothing.
+        let runner = crate::test_helpers::MockRunner::new().with_success("chflags");
+        let cleaner = ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()])
+            .with_tmpdir(None)
+            .with_runner(Box::new(runner));
+        let mut opts = permanent_opts();
+        opts.selected_items = Some(vec![]);
+        let result = cleaner
+            .clean(false, &crate::progress::DeepSuppressReporter, &opts)
+            .unwrap();
+        assert_eq!(result.bytes_freed, 0);
+        assert!(tmp.path().join("two/target").exists());
     }
 
     /// Formats seconds since epoch as a `touch -t` stamp (YYYYMMDDHHMM).
