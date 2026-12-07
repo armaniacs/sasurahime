@@ -1,7 +1,7 @@
 //! `ai-agents` cleaner: AI coding agent leftovers, driven by the agent
-//! table below. The table carries four rows today — Claude Code under
-//! `~/.claude` (PBI 2026-12-02-01) plus OpenCode, Codex CLI and Gemini
-//! CLI (PBI 2026-12-02-02).
+//! table below. The table carries five rows today — Claude Code under
+//! `~/.claude` (PBI 2026-12-02-01), OpenCode, Codex CLI and Gemini CLI
+//! (PBI 2026-12-02-02), plus Kilo (PBI 2026-12-06-04).
 //!
 //! Hybrid deletion policy (PBI 2026-12-02-01):
 //! - **Session candidates** (`~/.claude/projects/<encoded>/<uuid>.jsonl` plus
@@ -29,7 +29,8 @@
 //! the not-installed gates and the config lookup are shared).
 
 use crate::cleaner::{
-    CleanOptions, CleanResult, Cleaner, PerCleanerFilters, ScanResult, ScanStatus, SelectableItem,
+    running_state_for, CleanOptions, CleanResult, Cleaner, PerCleanerFilters, ProcessName,
+    RunningState, ScanResult, ScanStatus, SelectableItem, SkipCause, SkippedEntry,
 };
 use crate::cleaners::age::is_older_than;
 use crate::command::CommandRunner;
@@ -145,6 +146,31 @@ pub const GEMINI_SHAPES: AgentShapes = AgentShapes {
     session_suffix: ".jsonl",
 };
 
+/// Kilo's layout under `~/.local/share/kilo` (PBI 2026-12-06-04,
+/// field-surveyed: `indexing` 1.2G + `snapshot` 342M + `log` 35M beside
+/// `kilo.db` 1.7G). Only `indexing/` and `snapshot/` are allowlisted —
+/// regenerable derived data the tool rebuilds on demand. `log/` is owned
+/// by the `logs` cleaner (`log.rs` lists it as a builtin target), so it
+/// must never appear here — that would double-count one path in two
+/// targets (the OPENCODE_SHAPES precedent). `kilo.db` (the conversation
+/// store), `storage/` (workspace state) and `auth.json` (credentials) are
+/// protected: they match no shape.
+pub const KILO_SHAPES: AgentShapes = AgentShapes {
+    cache_dirs: &["indexing", "snapshot"],
+    aged_file_dirs: &[],
+    // No session candidates (see OPENCODE_SHAPES).
+    projects_dir: "__unused__",
+    session_suffix: ".jsonl",
+};
+
+/// Kilo's liveness probe (PBI 2026-12-06-04): the `kilo` server binary,
+/// the same name the `zed-agents` kilo row vets. `Running` and `Unknown`
+/// (pgrep missing / spawn failure) both hold every kilo candidate — the
+/// cleaner never kills a live agent to delete its caches. This is the
+/// quit-vs-skip strategy split the PBI pins: app-support quits a running
+/// app and relaunches it, ai-agents skips instead (never a kill-to-delete).
+pub const KILO_PROCESSES: &[ProcessName<'static>] = &[ProcessName::Exact("kilo")];
+
 /// One row of the agent table: a single AI coding agent whose leftovers
 /// this cleaner may remove. Root, display name and allowlist shapes ride
 /// the row (the `AppSupportTarget` pattern), so a second agent is one
@@ -196,6 +222,12 @@ pub const AGENTS: &[AgentTarget] = &[
         display: "Gemini CLI",
         root: ".gemini",
         shapes: &GEMINI_SHAPES,
+    },
+    AgentTarget {
+        id: "kilo",
+        display: "Kilo",
+        root: ".local/share/kilo",
+        shapes: &KILO_SHAPES,
     },
 ];
 
@@ -430,6 +462,22 @@ fn prefixed_id(agent: &AgentTarget, rel: &Path) -> String {
     format!("{}/{}", agent.id, rel.to_string_lossy())
 }
 
+/// Whether a candidate id belongs to the kilo row — the only row with a
+/// liveness hold. Opaque ids only (B10): the `kilo/` prefix the scan
+/// itself emits, never a filesystem path.
+fn is_kilo_id(id: &str) -> bool {
+    id.starts_with("kilo/")
+}
+
+/// The hold reason for kilo candidates while the probe is not Stopped
+/// (Running or Unknown, both fail-closed skips).
+fn kilo_hold_reason(state: RunningState) -> String {
+    match state {
+        RunningState::Running => "kilo は実行中です（スキップされます）".to_string(),
+        _ => "kilo の稼働確認ができませんでした（pgrep失敗：安全のためスキップします）".to_string(),
+    }
+}
+
 /// Scans `<agent root>/projects/<encoded>/` for aged `<uuid>.jsonl`
 /// session recordings. Every candidate is re-resolved through the
 /// fail-closed gate, so a symlinked `projects/`, a symlinked encoded dir
@@ -650,6 +698,22 @@ impl AiAgentsCleaner {
         self.keep_days.max(opts.older_than_days.unwrap_or(0))
     }
 
+    /// The kilo liveness probe, fresh on every call
+    /// (measure-at-delete-time). Only `Stopped` releases kilo candidates;
+    /// `Running` and `Unknown` both hold them (fail-closed). Gated on the
+    /// kilo root existing, so a non-installed kilo costs no probe — callers
+    /// without a kilo tree never see a pgrep call.
+    fn kilo_state(&self) -> RunningState {
+        let installed = self
+            .agents
+            .iter()
+            .any(|a| a.id == "kilo" && self.home.join(a.root).exists());
+        if !installed {
+            return RunningState::Stopped;
+        }
+        running_state_for(KILO_PROCESSES, self.runner.as_ref())
+    }
+
     /// Scans every installed agent row; a not-installed row contributes
     /// nothing (its scan finds no allowlisted candidates).
     fn scan_all(
@@ -684,6 +748,8 @@ impl AiAgentsCleaner {
     /// The Web UI / selection-seam path: only ids the scan itself produced
     /// can match (fail-closed against forged ids, including forged
     /// agent-prefixed ids), `dry_run` sums without touching anything.
+    /// Kilo candidates selected while the kilo probe is held (Running or
+    /// Unknown) become skips with the hold reason — never deletions.
     fn clean_selected(
         &self,
         ids: &[String],
@@ -696,29 +762,63 @@ impl AiAgentsCleaner {
             return Ok(CleanResult::empty(NAME));
         }
         let (sessions, caches) = self.scan_all(SystemTime::now(), keep_days);
+        let kilo_state = self.kilo_state();
+        let kilo_held = !kilo_state.is_proven_stopped();
         let mut selected: Vec<DeleteUnit> = Vec::new();
+        let mut held: Vec<PathBuf> = Vec::new();
         for c in &caches {
             if ids.contains(&c.id) {
-                selected.push(cache_unit(c));
+                if kilo_held && is_kilo_id(&c.id) {
+                    held.push(c.path.clone());
+                } else {
+                    selected.push(cache_unit(c));
+                }
             }
         }
         for s in &sessions {
             if ids.contains(&s.id) {
-                selected.push(session_unit(s));
+                if kilo_held && is_kilo_id(&s.id) {
+                    held.push(s.jsonl.clone());
+                } else {
+                    selected.push(session_unit(s));
+                }
             }
         }
-        if selected.is_empty() {
+        if selected.is_empty() && held.is_empty() {
             return Ok(CleanResult::empty(NAME));
         }
         if dry_run {
             let bytes_freed = selected.iter().map(|u| u.size()).sum();
-            return Ok(CleanResult::freed(
-                NAME,
-                bytes_freed,
-                mode == crate::trash::TrashMode::Trash,
-            ));
+            let mut result =
+                CleanResult::freed(NAME, bytes_freed, mode == crate::trash::TrashMode::Trash);
+            result.skipped = held
+                .into_iter()
+                .map(|path| SkippedEntry {
+                    path,
+                    reason: SkipCause::Planned(kilo_hold_reason(kilo_state)),
+                })
+                .collect();
+            return Ok(result);
         }
-        Ok(self.delete_units(&selected, reporter, mode))
+        if selected.is_empty() {
+            let mut result = CleanResult::empty(NAME);
+            result.skipped = held
+                .into_iter()
+                .map(|path| SkippedEntry {
+                    path,
+                    reason: SkipCause::Reason(kilo_hold_reason(kilo_state)),
+                })
+                .collect();
+            return Ok(result);
+        }
+        let mut result = self.delete_units(&selected, reporter, mode);
+        result
+            .skipped
+            .extend(held.into_iter().map(|path| SkippedEntry {
+                path,
+                reason: SkipCause::Reason(kilo_hold_reason(kilo_state)),
+            }));
+        Ok(result)
     }
 
     /// The interactive path: one multi-select over both candidate
@@ -740,6 +840,17 @@ impl AiAgentsCleaner {
             println!("[{NAME}] nothing to clean");
             return Ok(CleanResult::empty(NAME));
         }
+        let kilo_state = self.kilo_state();
+        let kilo_held = !kilo_state.is_proven_stopped();
+        // The hold is reported before the TTY gate: a non-interactive run
+        // still names the held row and its reason (the running-skip
+        // display the PBI demands), then takes the standard remedy skip.
+        if kilo_held && caches.iter().any(|c| is_kilo_id(&c.id)) {
+            println!(
+                "[{NAME}] {} (partial candidates held)",
+                kilo_hold_reason(kilo_state)
+            );
+        }
         if dry_run {
             println!(
                 "[{NAME}] dry-run: {} sessions, {} cache entries",
@@ -747,7 +858,16 @@ impl AiAgentsCleaner {
                 caches.len()
             );
             let mut planned_items: Vec<(std::path::PathBuf, u64)> = Vec::new();
+            let mut planned_skips: Vec<SkippedEntry> = Vec::new();
             for s in &sessions {
+                if kilo_held && is_kilo_id(&s.id) {
+                    println!("  would skip (kilo hold): {}", s.jsonl.display());
+                    planned_skips.push(SkippedEntry {
+                        path: s.jsonl.clone(),
+                        reason: SkipCause::Planned(kilo_hold_reason(kilo_state)),
+                    });
+                    continue;
+                }
                 println!("  would remove: {} (session)", s.jsonl.display());
                 planned_items.push((s.jsonl.clone(), dir_size(&s.jsonl)));
                 if let Some(d) = &s.sibling_dir {
@@ -756,35 +876,62 @@ impl AiAgentsCleaner {
                 }
             }
             for c in &caches {
+                if kilo_held && is_kilo_id(&c.id) {
+                    println!("  would skip (kilo hold): {}", c.path.display());
+                    planned_skips.push(SkippedEntry {
+                        path: c.path.clone(),
+                        reason: SkipCause::Planned(kilo_hold_reason(kilo_state)),
+                    });
+                    continue;
+                }
                 println!("  would remove: {} (cache)", c.path.display());
                 planned_items.push((c.path.clone(), dir_size(&c.path)));
             }
-            return Ok(crate::trash::planned_result(
+            let mut result = crate::trash::planned_result(
                 NAME,
                 &planned_items,
                 mode == crate::trash::TrashMode::Trash,
-            ));
+            );
+            result.skipped = planned_skips;
+            return Ok(result);
         }
         let mut labels = Vec::new();
         let mut defaults = Vec::new();
         let mut units = Vec::new();
+        let mut unit_is_held = Vec::new();
         for c in &caches {
-            labels.push(format!(
-                "{:<52} {:>10}  キャッシュ(既定で選択)",
-                c.id,
-                format_bytes(c.size)
-            ));
-            defaults.push(true);
+            let held = kilo_held && is_kilo_id(&c.id);
+            labels.push(if held {
+                format!(
+                    "{:<52} {:>10}  キャッシュ(実行中のためスキップされます)",
+                    c.id,
+                    format_bytes(c.size)
+                )
+            } else {
+                format!(
+                    "{:<52} {:>10}  キャッシュ(既定で選択)",
+                    c.id,
+                    format_bytes(c.size)
+                )
+            });
+            defaults.push(!held);
             units.push(cache_unit(c));
+            unit_is_held.push(held);
         }
         for s in &sessions {
-            labels.push(format!(
-                "{:<52} {:>10}  セッション記録",
-                s.id,
-                format_bytes(s.size)
-            ));
+            let held = kilo_held && is_kilo_id(&s.id);
+            labels.push(if held {
+                format!(
+                    "{:<52} {:>10}  セッション記録(実行中のためスキップされます)",
+                    s.id,
+                    format_bytes(s.size)
+                )
+            } else {
+                format!("{:<52} {:>10}  セッション記録", s.id, format_bytes(s.size))
+            });
             defaults.push(false);
             units.push(session_unit(s));
+            unit_is_held.push(held);
         }
         let Some(picked) =
             crate::prompt::multi_select_or_skip(NAME, reporter, None, &labels, &defaults)?
@@ -794,8 +941,32 @@ impl AiAgentsCleaner {
         if picked.is_empty() {
             return Ok(CleanResult::empty(NAME));
         }
-        let selected: Vec<DeleteUnit> = picked.into_iter().map(|i| units[i].clone()).collect();
-        let result = self.delete_units(&selected, reporter, mode);
+        let mut result = CleanResult::empty(NAME);
+        let deletable: Vec<DeleteUnit> = picked
+            .iter()
+            .filter(|i| !unit_is_held[**i])
+            .map(|i| units[*i].clone())
+            .collect();
+        let held_paths: Vec<PathBuf> = picked
+            .iter()
+            .filter(|i| unit_is_held[**i])
+            .map(|i| {
+                units[*i]
+                    .items
+                    .first()
+                    .map(|(p, _)| p.clone())
+                    .unwrap_or_default()
+            })
+            .collect();
+        if !deletable.is_empty() {
+            result = self.delete_units(&deletable, reporter, mode);
+        }
+        result
+            .skipped
+            .extend(held_paths.into_iter().map(|path| SkippedEntry {
+                path,
+                reason: SkipCause::Reason(kilo_hold_reason(kilo_state)),
+            }));
         println!("[{NAME}] total freed: {}", format_bytes(result.bytes_freed));
         Ok(result)
     }
@@ -859,14 +1030,20 @@ impl Cleaner for AiAgentsCleaner {
     }
 
     /// Both candidate families, cache items pre-selected (age-based
-    /// auto-candidates) and session items not (selection only).
+    /// auto-candidates) and session items not (selection only). Kilo
+    /// candidates selected while the kilo probe is held carry
+    /// `running: true` with the hold warning (fail-closed, the zed-agents
+    /// shape) — the clean path turns them into skips, never deletions.
     fn selectable_items(&self) -> Result<Vec<SelectableItem>> {
         if self.available().next().is_none() {
             return Ok(vec![]);
         }
+        let kilo_state = self.kilo_state();
+        let kilo_held = !kilo_state.is_proven_stopped();
         let (sessions, caches) = self.scan_all(SystemTime::now(), self.keep_days);
         let mut items = Vec::new();
         for c in caches {
+            let held = kilo_held && is_kilo_id(&c.id);
             let label = c
                 .path
                 .file_name()
@@ -877,9 +1054,9 @@ impl Cleaner for AiAgentsCleaner {
                 label,
                 detail: Some(c.id),
                 size_bytes: Some(c.size),
-                default_selected: true,
-                running: false,
-                warning: None,
+                default_selected: !held,
+                running: held,
+                warning: held.then(|| kilo_hold_reason(kilo_state)),
             });
         }
         for s in sessions {
@@ -1852,11 +2029,11 @@ mod tests {
     }
 
     #[test]
-    fn agents_table_carries_the_four_rows() {
+    fn agents_table_carries_the_five_rows() {
         // The table is the SSOT for ids/roots/display names; pin its
         // content so an accidental row edit surfaces here first.
         let ids: Vec<&str> = AGENTS.iter().map(|a| a.id).collect();
-        assert_eq!(ids, vec!["claude", "opencode", "codex", "gemini"]);
+        assert_eq!(ids, vec!["claude", "opencode", "codex", "gemini", "kilo"]);
         let opencode = agent_row("opencode");
         assert_eq!(opencode.display, "OpenCode");
         assert_eq!(opencode.root, ".local/share/opencode");
@@ -1866,6 +2043,9 @@ mod tests {
         let gemini = agent_row("gemini");
         assert_eq!(gemini.display, "Gemini CLI");
         assert_eq!(gemini.root, ".gemini");
+        let kilo = agent_row("kilo");
+        assert_eq!(kilo.display, "Kilo");
+        assert_eq!(kilo.root, ".local/share/kilo");
     }
 
     #[test]
@@ -2107,5 +2287,171 @@ mod tests {
             .unwrap();
         assert_eq!(r.bytes_freed, 0);
         assert_eq!(r.exit_code(), 0);
+    }
+
+    // ── the 2026-12-06-04 row: Kilo partial delete ──────────────────────
+
+    fn kilo_fixture_root(tmp: &TempDir) -> PathBuf {
+        let d = tmp.path().join(".local/share/kilo");
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn kilo_row_allowlists_only_indexing_and_snapshot() {
+        // The surveyed protected content: kilo.db, storage/, auth.json and
+        // the logs-owned log/ match no shape (fail-closed by shape before
+        // the filesystem is consulted — never a blocklist). Traversal and
+        // dot components are refused at every level, like every other row.
+        let tmp = TempDir::new().unwrap();
+        let root = kilo_fixture_root(&tmp);
+        let kilo = agent_row("kilo");
+        put(&root, "indexing/part-0001.idx", 8);
+        put(&root, "snapshot/snap-2026.bin", 8);
+        assert_eq!(
+            resolve_allowed(kilo, &root, Path::new("indexing")),
+            Ok(root.join("indexing"))
+        );
+        assert_eq!(
+            resolve_allowed(kilo, &root, Path::new("snapshot")),
+            Ok(root.join("snapshot"))
+        );
+        for rel in [
+            "kilo.db",
+            "kilo.db-wal",
+            "storage/workspace.json",
+            "auth.json",
+            "settings.json",
+            "log/kilo.log",
+            "logs/kilo.log",
+            "indexing/part-0001.idx/extra",
+            "../settings.json",
+            "indexing/../kilo.db",
+            "",
+            ".",
+            "./indexing",
+        ] {
+            assert_eq!(
+                resolve_allowed(kilo, &root, Path::new(rel)),
+                Err(GuardError::NotAllowed),
+                "rel = {rel:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn kilo_row_rejects_symlinked_indexing_dir() {
+        let tmp = TempDir::new().unwrap();
+        let root = kilo_fixture_root(&tmp);
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("indexing")).unwrap();
+        assert_eq!(
+            resolve_allowed(agent_row("kilo"), &root, Path::new("indexing")),
+            Err(GuardError::Symlink)
+        );
+    }
+
+    #[test]
+    fn kilo_scan_emits_prefixed_cache_ids_and_never_protected_ones() {
+        let tmp = TempDir::new().unwrap();
+        let root = kilo_fixture_root(&tmp);
+        put_aged(&root, "indexing/part-0001.idx", 40, 1024);
+        put_aged(&root, "snapshot/snap-2026.bin", 40, 1024);
+        put_aged(&root, "log/kilo.log", 40, 1024);
+        put(&root, "kilo.db", 64);
+        put(&root, "storage/workspace.json", 64);
+        put(&root, "auth.json", 64);
+
+        let caches = scan_caches(agent_row("kilo"), &root, SystemTime::now(), 30);
+        let mut ids: Vec<&str> = caches.iter().map(|c| c.id.as_str()).collect();
+        ids.sort();
+        assert_eq!(ids, vec!["kilo/indexing", "kilo/snapshot"], "{ids:?}");
+    }
+
+    #[test]
+    fn kilo_state_is_stopped_without_the_root_and_never_probes() {
+        // No kilo tree: Stopped without touching the runner — a runner
+        // that bails on every program (MockRunner::new) would surface an
+        // Unexpected probe as Unknown, so Stopped proves no probe ran.
+        let tmp = TempDir::new().unwrap();
+        let cl = cleaner(&tmp);
+        assert_eq!(cl.kilo_state(), RunningState::Stopped);
+    }
+
+    #[test]
+    fn kilo_state_follows_the_probe_when_installed() {
+        use crate::test_helpers::MockRunner;
+        let tmp = TempDir::new().unwrap();
+        kilo_fixture_root(&tmp);
+        let stopped = AiAgentsCleaner::new(
+            tmp.path(),
+            Box::new(MockRunner::new().with_exit_code("pgrep", 1)),
+        );
+        assert_eq!(stopped.kilo_state(), RunningState::Stopped);
+        let running = AiAgentsCleaner::new(
+            tmp.path(),
+            Box::new(MockRunner::new().with_success("pgrep")),
+        );
+        assert_eq!(running.kilo_state(), RunningState::Running);
+        // A pgrep outage is Unknown (fail-closed), never Stopped.
+        let unknown = AiAgentsCleaner::new(tmp.path(), Box::new(MockRunner::new()));
+        assert_eq!(unknown.kilo_state(), RunningState::Unknown);
+    }
+
+    #[test]
+    fn kilo_selected_clean_skips_while_held_and_deletes_others() {
+        use crate::test_helpers::MockRunner;
+        let tmp = TempDir::new().unwrap();
+        let root = kilo_fixture_root(&tmp);
+        put_aged(&root, "indexing/part-0001.idx", 40, 1024);
+        let claude_root = claude(&tmp);
+        let snap = put_aged(&claude_root, "shell-snapshots/snap.sh", 40, 1024);
+        // pgrep live, chflags fine: the claude unit is deleted, the kilo
+        // unit is held.
+        let cl = AiAgentsCleaner::new(
+            tmp.path(),
+            Box::new(
+                MockRunner::new()
+                    .with_success("pgrep")
+                    .with_success("chflags"),
+            ),
+        );
+        let opts = CleanOptions {
+            selected_items: Some(vec![
+                "kilo/indexing".into(),
+                "claude/shell-snapshots/snap.sh".into(),
+            ]),
+            trash_mode: crate::trash::TrashMode::Permanent,
+            ..Default::default()
+        };
+        let r = cl.clean(false, &DeepSuppressReporter, &opts).unwrap();
+        assert!(!snap.exists(), "the unheld unit is deleted");
+        assert!(root.join("indexing").exists(), "the held unit survives");
+        assert_eq!(r.skipped.len(), 1, "{:?}", r.skipped);
+        assert!(
+            r.skipped[0].reason.to_string().contains("実行中"),
+            "the skip names the hold, got: {}",
+            r.skipped[0].reason
+        );
+        assert!(!r.skipped[0].reason.is_planned());
+    }
+
+    #[test]
+    fn kilo_unknown_probe_holds_with_its_own_warning() {
+        use crate::test_helpers::MockRunner;
+        let tmp = TempDir::new().unwrap();
+        let root = kilo_fixture_root(&tmp);
+        put_aged(&root, "indexing/part-0001.idx", 40, 1024);
+        let cl = AiAgentsCleaner::new(tmp.path(), Box::new(MockRunner::new()));
+        let items = cl.selectable_items().unwrap();
+        let item = items.iter().find(|i| i.id == "kilo/indexing").unwrap();
+        assert!(item.running, "Unknown fails closed on the running flag");
+        assert!(!item.default_selected);
+        assert!(
+            item.warning.as_deref().unwrap().contains("確認"),
+            "the warning names the probe failure, got: {:?}",
+            item.warning
+        );
     }
 }

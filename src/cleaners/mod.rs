@@ -13,6 +13,7 @@ pub mod huggingface;
 pub mod ios_backup;
 pub mod library_caches;
 pub mod library_logs;
+pub mod lmstudio;
 pub mod log;
 pub mod manual_only;
 pub mod mise;

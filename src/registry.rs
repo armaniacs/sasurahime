@@ -355,6 +355,9 @@ define_cleaners! {
     ZedAgents : "zed-agents" => "Zed external agent runtimes (unused agents only, running agents skipped)";
     (|home, _config| cleaners::zed_agents::ZedAgentsCleaner::new(home, Box::new(SystemCommandRunner))),
 
+    Lmstudio : "lmstudio" => "LM Studio partial wipe (extensions, models, .internal; conversations and settings kept)";
+    (|home, _config| cleaners::lmstudio::LmstudioCleaner::new(home, Box::new(SystemCommandRunner))),
+
     VarfoldersClone : "varfolders-clone" => "Chrome code_sign_clone APFS-clone remnants (parents never deleted; skipped while Chrome runs)";
     (|_home, _config| cleaners::varfolders_clone::VarfoldersCloneCleaner::from_env(Box::new(SystemCommandRunner))),
 
