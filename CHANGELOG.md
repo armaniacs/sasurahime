@@ -18,6 +18,27 @@ All notable changes to sasurahime will be documented in this file. The format is
   closed), `--yes` consults `quits_running_apps`, `doctor` reports pgrep
   availability, and Zed's `external_agents` leftovers are cleaned with
   running-process protection.
+- **`varfolders-clone` target with honest freed reporting.** APFS
+  `code_sign_clone.*` remnants are removed allowlist-only (parents never
+  touched, Chrome-running fails closed), and large-clone cleanups report
+  logical vs physical freed bytes separately so delayed purgeable
+  reclamation is not mistaken for missing recovery.
+- **Ordered Colima teardown.** Stop → delete → uninstall → remnant order
+  with running-state branching, `brew services` awareness, and a
+  VM-disk-checked double-confirmed fallback full-delete (non-TTY
+  refused, never unattended).
+
+### Fixed
+
+- **CLI-delegated and dry-run removals report honestly.** Delegated-tool
+  failures record unknown removal instead of asserting verified
+  nothing-removed; plugin and brew dry runs carry plan bytes without
+  claiming a removal; the rustup summary stays silent when removals
+  failed.
+- **Unreadable app identities withhold instead of judging.**
+  `Info.plist` entries that exist but cannot be read (top-level and
+  nested) and symlinked app-holder folders mark the scan unverified, and
+  the interactive orphan clean re-scans after selection.
 
 ---
 
