@@ -4,6 +4,23 @@ All notable changes to sasurahime will be documented in this file. The format is
 
 ---
 
+## [Unreleased]
+
+### Added
+
+- **`project-artifacts` covers worktrees and `$TMPDIR`.** Linked
+  worktree checkouts (`.worktrees/*/target`) and manifest-paired
+  `$TMPDIR/**/target` are detected alongside the configured roots, and
+  `clean` refuses dirty repositories (`git status` / `git worktree list`
+  fail-closed gate) instead of deleting uncommitted work.
+- **Process-guard foundation and `zed-agents` target.** Running-state
+  checks are three-valued (Running/Stopped/Unknown, Unknown fails
+  closed), `--yes` consults `quits_running_apps`, `doctor` reports pgrep
+  availability, and Zed's `external_agents` leftovers are cleaned with
+  running-process protection.
+
+---
+
 ## [0.5.2] - 2026-12-07
 
 ### Added
