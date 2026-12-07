@@ -448,6 +448,9 @@ pub fn delete_ledger(
             }
             DeletionOutcome::Failed(..) => unreachable!("folded into the error arm above"),
             DeletionOutcome::SkippedReason(reason) => {
+                // A delegated tool reports no removal evidence either way:
+                // `Unknown`, never the verified `Nothing`.
+                removal = removal.merge(crate::cleaner::Removal::Unknown);
                 eprintln!("[{label}] error removing {}: {reason}", path.display());
                 skipped.push(crate::cleaner::SkippedEntry {
                     path: path.clone(),
@@ -1213,6 +1216,11 @@ mod tests {
             r.skipped[0].reason
         );
         assert_eq!(r.exit_code(), 1, "all-skipped reports failure");
+        assert!(
+            matches!(r.removal, crate::cleaner::Removal::Unknown),
+            "a delegated tool reports no removal evidence either way: {:?}",
+            r.removal
+        );
     }
 
     #[test]

@@ -4,7 +4,7 @@ All notable changes to sasurahime will be documented in this file. The format is
 
 ---
 
-## [Unreleased]
+## [0.5.2] - 2026-12-07
 
 ### Added
 
@@ -22,20 +22,70 @@ All notable changes to sasurahime will be documented in this file. The format is
   `--workspace --all-targets -D warnings`, frontend `node --check`,
   `bash -n` on all scripts, `scripts/e2e-gui.sh`). The .app is unsigned:
   first-launch (Gatekeeper) steps are documented in the README.
+- **`clean cargo` owns `~/.cargo` (registry + git checkouts).**
+  Per-project `target/` sweeping moves to `project-artifacts` (with the
+  existing `--older-than` sweep-30 reachability pinned by test), and
+  `[cleaner.cargo]` filters are honored.
+- **`ai-agents` covers OpenCode, Codex CLI and Gemini CLI.**
+  Allowlist-only, fail-closed additions to the agent table (Claude Code
+  keeps its session/cache shapes); uninstalled agents stay silent.
+- **Dry runs report planned bytes.** Cleaners that measure at delete time
+  now report the plan in `--dry-run`, and the dry-run prediction never
+  leaks into the error-worded skip block, exit codes, or history
+  (`SkipCause::Planned`).
 
 ### Fixed
 
+- **Orphan-containers no longer judges what it cannot verify.** Declared
+  shared regions, unlistable app roots and bundled helpers are spared, the
+  `CI` environment no longer shrinks the search roots, and unreadable
+  `Info.plist` entries (top-level and nested) plus symlinked subfolders
+  withhold the scan instead of reporting orphans.
+- **Partial and failed deletions are reported honestly.** A run that
+  removed some entries no longer claims total failure; CLI-delegated
+  failures keep their prose reason and an unknown removal state instead of
+  asserting verified nothing-removed; dry runs never claim a removal and
+  never print a completion `Freed:` line; the rustup summary no longer
+  claims "no unused toolchains" when removals failed.
+- **Previews assume the approvals the real run will require.** A preview
+  of a running app's caches plans the quit-approved bytes, and the
+  interactive clean re-scans after the selection so an app installed while
+  choosing is never deleted.
 - **Docs pointed at a command that does not exist.** The SUPPORTED
   catalog (en/ja), HOW-TO-USE (en/ja), and the site tag chips all said
   `sasurahime clean cocoa-pods`; the actual target name is `cocoapods`
   (verified against `sasurahime targets`).
+- **Tests are isolated from the real HOME.** History writes and system app
+  roots are fixture-scoped, so the suite never reads or writes the
+  account's real data.
 
 ### Changed
 
+- **Dependency updates:** 19 semver-compatible bumps (jiff 1.0.3→1.1.0,
+  serde_json, console, ctrlc, cc, memchr, and others). No source changes
+  required.
+- **`clean cargo` no longer sweeps per-project `target/` directories.**
+  Cargo owns only the four `~/.cargo` paths (registry cache/src, git db
+  and checkouts); `target/` belongs to `project-artifacts`, whose default
+  roots are `~/Playground` (max depth 5, 7-day recency gate). A project
+  outside those roots that `clean cargo` used to empty is now deleted by
+  nothing under the default config — set `[project-artifacts] roots`
+  explicitly if you relied on the old walk. Fail-closed by design, but
+  call it out so the coverage change is not a surprise.
 - **The Japanese ai-agents docs use the code's names.** The section now
   references the real config key `older_than_days` (not `keep_days`,
   which belongs to `[logs]`) and the scan statuses `NotFound`, `Clean`,
   and `Pruneable`, matching the English section.
+
+### Internal
+
+- The cleaner registry and the `clean` seams moved from `main.rs` to the
+  `sasurahime` library (`registry.rs`); the web API and the web views
+  split into responsibility-scoped modules. Behavior-preserving refactors,
+  pinned by tests.
+- Agent-enforced repo conventions are executable tests now
+  (`tests/arch_seams.rs`, `tests/agent_guards.rs`): platform, deletion
+  and command seams plus PBI naming and `docs/_site/` exclusion.
 
 ---
 

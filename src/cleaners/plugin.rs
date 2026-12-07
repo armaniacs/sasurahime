@@ -439,7 +439,14 @@ impl Cleaner for PluginCleaner {
                     name: self.name(),
                     bytes_freed,
                     uses_trash,
-                    removal: crate::cleaner::Removal::from_evidence(bytes_freed, uses_trash),
+                    // A dry run deletes nothing: the claimed plan bytes
+                    // stay in `bytes_freed`, but removal must not assert
+                    // that something was removed.
+                    removal: if dry_run {
+                        crate::cleaner::Removal::Nothing
+                    } else {
+                        crate::cleaner::Removal::from_evidence(bytes_freed, uses_trash)
+                    },
                     skipped: vec![],
                 })
             }
@@ -492,6 +499,38 @@ pub fn is_plugin_candidate(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dry_run_reports_plan_bytes_but_no_removal() {
+        // A dry run deletes nothing even when the plugin claims plan
+        // bytes: `bytes_freed` carries the capped plan, `removal` stays
+        // `Nothing`. The real run with the same claim reports `Something`.
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let script = tmp.path().join("sasurahime-fixture");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho '{\"freed\": 100, \"uses_trash\": true}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cleaner = PluginCleaner::new("fixture", script);
+        let reporter = crate::progress::DeepSuppressReporter;
+        let opts = crate::cleaner::CleanOptions::default();
+        let dry = cleaner.clean(true, &reporter, &opts).unwrap();
+        assert!(dry.bytes_freed > 0, "the plan is still reported");
+        assert!(
+            matches!(dry.removal, crate::cleaner::Removal::Nothing),
+            "a dry run must not claim a removal: {:?}",
+            dry.removal
+        );
+        let real = cleaner.clean(false, &reporter, &opts).unwrap();
+        assert!(
+            matches!(real.removal, crate::cleaner::Removal::Something),
+            "the real run reports the removal: {:?}",
+            real.removal
+        );
+    }
 
     #[test]
     fn parse_protocol_output_extracts_json_from_noisy_output() {

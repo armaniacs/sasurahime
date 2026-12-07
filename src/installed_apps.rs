@@ -103,6 +103,14 @@ fn walk_app_roots(roots: &[PathBuf], unlisted: &mut Vec<PathBuf>) -> Vec<PathBuf
                 }
             }
             if !is_real_dir {
+                // A symlinked folder may hold apps this walk cannot see;
+                // record it so callers withhold instead of judging blind.
+                // Plain files are not app holders and stay ignored.
+                if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink())
+                    && fs::metadata(&path).is_ok_and(|m| m.is_dir())
+                {
+                    unlisted.push(path);
+                }
                 continue;
             }
             for (sub_path, _) in list_entries(&path, unlisted) {
@@ -175,12 +183,30 @@ pub fn collect_app_identities(
         .collect()
 }
 
-/// Lowercase bundle IDs of the apps found under `app_dirs`.
-pub fn collect_installed_ids(app_dirs: &[PathBuf], runner: &dyn CommandRunner) -> HashSet<String> {
-    collect_app_identities(app_dirs, runner)
-        .into_iter()
-        .map(|app| app.bundle_id.to_ascii_lowercase())
-        .collect()
+/// Lowercase bundle IDs of the apps found under `app_dirs`, plus the bundles
+/// whose `Info.plist` exists but could not be read. A missing plist means the
+/// folder is not an app (a build leftover) and stays ignored; a present but
+/// unreadable plist means the inventory is incomplete, so the caller must
+/// treat the second list as unverified instead of judging blind.
+pub fn collect_installed_ids(
+    app_dirs: &[PathBuf],
+    runner: &dyn CommandRunner,
+) -> (HashSet<String>, Vec<PathBuf>) {
+    let mut ids = HashSet::new();
+    let mut unreadable = Vec::new();
+    for app in list_app_bundles(app_dirs) {
+        let plist = app.join("Contents/Info.plist");
+        match read_app_identity(&plist, runner) {
+            Some(app) => {
+                ids.insert(app.bundle_id.to_ascii_lowercase());
+            }
+            None if fs::symlink_metadata(&plist).is_ok() => unreadable.push(app),
+            None => {}
+        }
+    }
+    unreadable.sort();
+    unreadable.dedup();
+    (ids, unreadable)
 }
 
 const APP_GROUPS_KEY: &str = "com.apple.security.application-groups";
@@ -253,6 +279,12 @@ pub struct CodeInventory {
 /// Helpers and app extensions at any depth carry their own bundle IDs and
 /// entitlements. Symlinks inside an app are not followed, so versioned
 /// framework aliases are walked once.
+///
+/// The extension list is exactly the code types that run as their own
+/// process and can therefore own a sandbox container (`Containers/<id>`):
+/// in-process plugins (`.bundle`, `.plugin`, `.kext`, …) share the host
+/// app's container, so a folder with any other extension is descended into
+/// but never inventoried as a bundle.
 pub fn list_code_bundles(app_dirs: &[PathBuf]) -> CodeInventory {
     const NESTED_EXTENSIONS: &[&str] = &["app", "appex", "xpc", "systemextension"];
     let mut inventory = CodeInventory::default();
@@ -311,19 +343,40 @@ fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Ve
     })
 }
 
-/// Lowercase bundle IDs of the bundles nested inside apps.
-pub fn collect_nested_ids(code: &CodeInventory, runner: &dyn CommandRunner) -> HashSet<String> {
+/// Lowercase bundle IDs of the bundles nested inside apps, plus the nested
+/// bundles whose plist exists but could not be read. A nested folder with no
+/// plist at all is a build leftover, not code, and stays ignored; a present
+/// but unreadable plist means the inventory is incomplete, so the caller must
+/// treat the second list as unverified.
+pub fn collect_nested_ids(
+    code: &CodeInventory,
+    runner: &dyn CommandRunner,
+) -> (HashSet<String>, Vec<PathBuf>) {
     let nested: Vec<&CodeBundle> = code.bundles.iter().filter(|b| b.nested).collect();
-    parallel_map(&nested, |bundle| {
+    let results = parallel_map(&nested, |bundle| {
         // Wrapped iOS bundles have no `Contents` folder.
-        ["Contents/Info.plist", "Info.plist"]
+        let found = ["Contents/Info.plist", "Info.plist"]
             .iter()
-            .find_map(|rel| read_app_identity(&bundle.path.join(rel), runner))
-    })
-    .into_iter()
-    .flatten()
-    .map(|app| app.bundle_id.to_ascii_lowercase())
-    .collect()
+            .find_map(|rel| read_app_identity(&bundle.path.join(rel), runner));
+        let examined = ["Contents/Info.plist", "Info.plist"]
+            .iter()
+            .any(|rel| fs::symlink_metadata(bundle.path.join(rel)).is_ok());
+        (found, examined)
+    });
+    let mut ids = HashSet::new();
+    let mut unreadable = Vec::new();
+    for (bundle, (found, examined)) in nested.iter().zip(results) {
+        match found {
+            Some(app) => {
+                ids.insert(app.bundle_id.to_ascii_lowercase());
+            }
+            None if examined => unreadable.push(bundle.path.clone()),
+            None => {}
+        }
+    }
+    unreadable.sort();
+    unreadable.dedup();
+    (ids, unreadable)
 }
 
 /// `None` when the declarations of `bundle` cannot be determined.
@@ -348,6 +401,12 @@ fn read_application_groups(
     let stdout = std::str::from_utf8(&out.stdout).ok()?;
     // codesign can exit 0 without output when it rejects the entitlements blob.
     // The `Executable=` line echoes the path, which may contain any word.
+    // Otherwise empty stdout on success means the signed code declares no
+    // entitlements (the normal "declares nothing" signal): only an
+    // entitlements complaint marks the output as unreadable instead.
+    // Note: the unsigned/broken matchers below read English stderr, but a
+    // non-English failure simply misses them and returns `None` (withhold),
+    // which is the fail-closed direction.
     let complains = stderr
         .lines()
         .any(|l| !l.starts_with("Executable=") && l.contains("entitlements"));
@@ -805,7 +864,8 @@ mod tests {
         write_app(&apps, "Utilities/Bar.app", "com.bar.Tool");
         write_app(&apps, "Utilities/Deep/Baz.app", "com.baz.TooDeep");
         let runner = MockRunner::new().with_not_found();
-        let ids = collect_installed_ids(&[apps], &runner);
+        let (ids, unreadable) = collect_installed_ids(&[apps], &runner);
+        assert!(unreadable.is_empty(), "{unreadable:?}");
         assert_eq!(ids, set(&["com.foo.app", "com.bar.tool"]));
     }
 
@@ -823,8 +883,79 @@ mod tests {
         fs::write(apps.join("file.app"), b"plain file").unwrap();
         write_app(&apps, "Good.app", "com.good.App");
         let runner = MockRunner::new().with_not_found();
-        let ids = collect_installed_ids(&[apps], &runner);
+        // A folder with no plist at all is not an app and stays ignored
+        // (it contributes neither an ID nor an unverified entry).
+        let (ids, unreadable) = collect_installed_ids(&[apps], &runner);
+        assert!(unreadable.is_empty(), "{unreadable:?}");
         assert_eq!(ids, set(&["com.good.app"]));
+    }
+
+    #[test]
+    fn collect_installed_ids_reports_present_but_unreadable_plist() {
+        let tmp = TempDir::new().unwrap();
+        let apps = tmp.path().join("Applications");
+        write_app(&apps, "Good.app", "com.good.App");
+        // Garbage bytes: the plist exists but no identity can be read.
+        let broken_contents = apps.join("Broken.app/Contents");
+        fs::create_dir_all(&broken_contents).unwrap();
+        fs::write(broken_contents.join("Info.plist"), b"\xff\xfe\x00broken").unwrap();
+        let runner = MockRunner::new().with_not_found();
+        let (ids, unreadable) = collect_installed_ids(std::slice::from_ref(&apps), &runner);
+        assert_eq!(ids, set(&["com.good.app"]));
+        assert_eq!(unreadable, vec![apps.join("Broken.app")]);
+    }
+
+    #[test]
+    fn collect_nested_ids_reports_present_but_unreadable_plist() {
+        let tmp = TempDir::new().unwrap();
+        let apps = tmp.path().join("Applications");
+        write_app(&apps, "Top.app", "com.top.App");
+        // A helper with a readable identity.
+        write_app(
+            &apps,
+            "Top.app/Contents/Helpers/Helper.appex",
+            "com.top.helper",
+        );
+        // A helper whose plist exists but cannot be read.
+        let broken = apps.join("Top.app/Contents/Helpers/Broken.appex/Info.plist");
+        fs::create_dir_all(broken.parent().unwrap()).unwrap();
+        fs::write(&broken, b"\xff\xfe\x00broken").unwrap();
+        // A leftover folder with no plist at all: not code, stays ignored.
+        fs::create_dir_all(apps.join("Top.app/Contents/Helpers/Leftover.appex")).unwrap();
+        let runner = MockRunner::new().with_not_found();
+        let code = list_code_bundles(std::slice::from_ref(&apps));
+        let (ids, unreadable) = collect_nested_ids(&code, &runner);
+        assert_eq!(ids, set(&["com.top.helper"]));
+        assert_eq!(
+            unreadable,
+            vec![apps.join("Top.app/Contents/Helpers/Broken.appex")]
+        );
+    }
+
+    #[test]
+    fn walk_app_roots_records_symlinked_subfolders_as_unlisted() {
+        let tmp = TempDir::new().unwrap();
+        let apps = tmp.path().join("Applications");
+        write_app(&apps, "Real.app", "com.real.App");
+        let elsewhere = tmp.path().join("elsewhere");
+        write_app(&elsewhere, "Linked.app", "com.linked.App");
+        std::os::unix::fs::symlink(&elsewhere, apps.join("LinkedDir")).unwrap();
+        // A plain file is not an app holder and stays ignored.
+        fs::write(apps.join("notes.txt"), b"notes").unwrap();
+        let code = list_code_bundles(std::slice::from_ref(&apps));
+        assert_eq!(code.unlisted, vec![apps.join("LinkedDir")]);
+        let names: Vec<String> = code
+            .bundles
+            .iter()
+            .filter_map(|b| {
+                b.path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_string)
+            })
+            .collect();
+        assert!(names.contains(&"Real".to_string()), "{names:?}");
+        assert!(!names.contains(&"Linked".to_string()), "{names:?}");
     }
 
     #[test]
@@ -836,7 +967,8 @@ mod tests {
         write_app(&b, "Two.app", "com.two.App");
         let missing = tmp.path().join("missing");
         let runner = MockRunner::new().with_not_found();
-        let ids = collect_installed_ids(&[a, missing, b], &runner);
+        let (ids, unreadable) = collect_installed_ids(&[a, missing, b], &runner);
+        assert!(unreadable.is_empty(), "{unreadable:?}");
         assert_eq!(ids, set(&["com.one.app", "com.two.app"]));
     }
 
@@ -961,7 +1093,8 @@ mod tests {
             tmp.path().join("System/Applications/Utilities"),
             tmp.path().join("home/Applications"),
         ];
-        let ids = collect_installed_ids(&roots, &MockRunner::new().with_not_found());
+        let (ids, unreadable) = collect_installed_ids(&roots, &MockRunner::new().with_not_found());
+        assert!(unreadable.is_empty(), "{unreadable:?}");
         assert!(ids.contains("com.adobe.x"), "{ids:?}");
         assert!(!ids.contains("com.adobe.y"), "{ids:?}");
     }
