@@ -346,6 +346,9 @@ define_cleaners! {
     AiAgents : "ai-agents" => "AI coding agent leftovers (Claude Code, OpenCode, Codex CLI, Gemini CLI) - interactive";
     (|home, config| cleaners::ai_agents::AiAgentsCleaner::new(home, Box::new(SystemCommandRunner)).with_config(config)),
 
+    ZedAgents : "zed-agents" => "Zed external agent runtimes (unused agents only, running agents skipped)";
+    (|home, _config| cleaners::zed_agents::ZedAgentsCleaner::new(home, Box::new(SystemCommandRunner))),
+
     ;
     Caches : "caches"
         => "Clean all generic caches (bun, go, pip, node-gyp, npm, yarn, pnpm)" ;

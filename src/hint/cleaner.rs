@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use super::detector::collect_hints;
 use super::{base_path, HintEntry, ProcessHint, PromptReader};
+use crate::cleaner::{running_state, RunningState};
 
 /// One production source of truth for the quit poll cadence: every caller
 /// passes this explicitly, so the 1s × 10 wait has a single owner.
@@ -44,29 +45,32 @@ pub(crate) fn quit_app_and_wait(
         );
     }
 
-    let process_name = entry.process_name.unwrap_or(quit_app);
+    let process_names: [&str; 1] = [entry.process_name.unwrap_or(quit_app)];
     for _ in 0..QUIT_TIMEOUT_SECS {
         std::thread::sleep(poll_interval);
-        let still_running = runner
-            .run("pgrep", &["-x", process_name])
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-        if !still_running {
-            break;
+        match running_state(&process_names, runner) {
+            // PBI 2026-12-06-05: the 3-valued probe fails closed — an
+            // Unknown is never "it quit", so the deletion below is skipped.
+            RunningState::Stopped => break,
+            RunningState::Running => {}
+            RunningState::Unknown => anyhow::bail!(
+                "{} may still be running but pgrep failed (Unknown) — skipping cache deletion",
+                entry.display_name
+            ),
         }
     }
-    let still_running = runner
-        .run("pgrep", &["-x", process_name])
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if still_running {
-        anyhow::bail!(
+    match running_state(&process_names, runner) {
+        RunningState::Stopped => Ok(()),
+        RunningState::Running => anyhow::bail!(
             "{} did not quit within {}s — skipping cache deletion",
             entry.display_name,
             (poll_interval * QUIT_TIMEOUT_SECS as u32).as_secs()
-        );
+        ),
+        RunningState::Unknown => anyhow::bail!(
+            "{} may still be running but pgrep failed (Unknown) — skipping cache deletion",
+            entry.display_name
+        ),
     }
-    Ok(())
 }
 
 /// Builds the `quit app "..."` AppleScript for an entry's app name.
@@ -106,6 +110,27 @@ pub(crate) fn relaunch_app(entry: &HintEntry, runner: &dyn CommandRunner) -> any
     Ok(())
 }
 
+/// The fail-closed running guard's skip for a hint that is running but
+/// configures no `quit_app` (PBI 2026-12-06-05 KNOWN_ENTRIES audit): such a
+/// row can never be auto-quit, so its caches are never deleted under a live
+/// app. The interactive offer already excludes these rows; this guard covers
+/// the `--sub` / selected-items paths that resolve statically. Shared by the
+/// real run ([`auto_clean_hint`]) and the dry-run plan, so the plan never
+/// promises what the run skips.
+fn running_without_quit_skip(hint: &ProcessHint, home: &Path) -> Option<SkippedEntry> {
+    if hint.running && hint.entry.quit_app.is_none() {
+        Some(SkippedEntry {
+            path: base_path(home, hint.entry.base_dir),
+            reason: SkipCause::Reason(format!(
+                "{} is running and cannot be auto-quit — skipping",
+                hint.entry.display_name
+            )),
+        })
+    } else {
+        None
+    }
+}
+
 /// Quit the app (only when the hint is running and configures a quit_app),
 /// delete the hint's cache directories, optionally relaunch the running app.
 /// Returns the cleaned result (so the caller can ride the shared history
@@ -128,6 +153,17 @@ pub fn auto_clean_hint(
     poll_interval: std::time::Duration,
 ) -> anyhow::Result<crate::cleaner::CleanResult> {
     let entry = hint.entry;
+    // PBI 2026-12-06-05: a running hint without quit_app never reaches the
+    // deletion loop (fail-closed skip, not a quit attempt it cannot honor).
+    if let Some(skip) = running_without_quit_skip(hint, home) {
+        return Ok(CleanResult {
+            name: "hints",
+            bytes_freed: 0,
+            uses_trash: false,
+            removal: crate::cleaner::Removal::Nothing,
+            skipped: vec![skip],
+        });
+    }
     // The quit branch fires only for a running hint that configures
     // quit_app: an entry without quit_app cannot be auto-quit (PBI 53 pins
     // the bail inside quit_app_and_wait), and the offer flow never selects
@@ -328,10 +364,12 @@ impl KnownAppHintsCleaner {
             .iter()
             .map(|s| crate::format::dir_size(&base.join(s)))
             .sum();
-        let running = entry
-            .process_name
-            .map(|n| super::detector::is_running(n, &*self.runner))
-            .unwrap_or(false);
+        let running = entry.process_name.is_some_and(|n| {
+            // Fail-closed like `collect_hints`: only a proven `Stopped`
+            // reports false (deliberately not the shared legacy `is_running`
+            // bool — see its doc).
+            !running_state(std::slice::from_ref(&n), &*self.runner).is_proven_stopped()
+        });
         Some(ProcessHint {
             entry,
             size_bytes,
@@ -517,6 +555,13 @@ impl Cleaner for KnownAppHintsCleaner {
         if dry_run {
             for hint in &selected {
                 if let Some(skip) = self.unconfirmed_skip(hint, opts) {
+                    eprintln!("[dry-run] would skip: {}", skip.reason);
+                    summary.skipped.push(skip.into_planned());
+                    continue;
+                }
+                // The dry-run plan mirrors the real run's fail-closed guard:
+                // a running hint without quit_app is skipped, never promised.
+                if let Some(skip) = running_without_quit_skip(hint, &self.home) {
                     eprintln!("[dry-run] would skip: {}", skip.reason);
                     summary.skipped.push(skip.into_planned());
                     continue;
@@ -949,6 +994,178 @@ mod tests {
             1
         );
         assert_eq!(cleaner.web_confirmations(None, None).len(), 1);
+    }
+
+    /// Test quit poll: 1ms keeps the fixed iteration-count × interval shape
+    /// of the quit wait while removing every real sleep from the suite.
+    const TEST_POLL_MS: std::time::Duration = std::time::Duration::from_millis(1);
+
+    /// pgrep is down: osascript still runs, every pgrep probe fails.
+    struct PgrepDownRunner;
+
+    impl CommandRunner for PgrepDownRunner {
+        fn run(&self, program: &str, _args: &[&str]) -> anyhow::Result<std::process::Output> {
+            use std::os::unix::process::ExitStatusExt;
+            match program {
+                "osascript" | "open" => Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: vec![],
+                    stderr: vec![],
+                }),
+                _ => anyhow::bail!("failed to spawn `{program}`: No such file or directory"),
+            }
+        }
+
+        fn exists(&self, _: &str) -> bool {
+            false
+        }
+    }
+
+    static QUITTABLE_ENTRY: HintEntry = HintEntry {
+        base_dir: crate::hint::BaseDir::AppSupport,
+        path_suffixes: &["Quittable/Cache"],
+        display_name: "Quittable",
+        process_name: Some("Quittable"),
+        commands: &[],
+        threshold_bytes: 0,
+        skip: false,
+        quit_app: Some("Quittable"),
+        relaunch_app: None,
+    };
+
+    static NOQUIT_RUNNING_ENTRY: HintEntry = HintEntry {
+        base_dir: crate::hint::BaseDir::AppSupport,
+        path_suffixes: &["NoQuit/Cache"],
+        display_name: "NoQuit",
+        process_name: Some("NoQuit"),
+        commands: &[],
+        threshold_bytes: 0,
+        skip: false,
+        quit_app: None,
+        relaunch_app: None,
+    };
+
+    #[test]
+    fn quit_app_and_wait_names_unknown_when_pgrep_is_down() {
+        // PBI 2026-12-06-05 wording pin: a failed probe is neither "quit"
+        // nor "still running" — the bail names Unknown so the skip reads
+        // truthfully in the run log.
+        let err = quit_app_and_wait(&QUITTABLE_ENTRY, &PgrepDownRunner, TEST_POLL_MS).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Unknown"),
+            "the bail must name the Unknown state, got: {msg}"
+        );
+        assert!(
+            msg.contains("skipping"),
+            "the bail must say the deletion is skipped, got: {msg}"
+        );
+        assert!(
+            !msg.contains("did not quit within"),
+            "an Unknown probe must not pose as a quit timeout, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn auto_clean_never_deletes_when_pgrep_is_down() {
+        // Fail-open regression (PBI 2026-12-06-05): pgrep down + a hint the
+        // detector mapped to running (Unknown fails closed) must delete
+        // nothing — the quit wait bails Unknown and the dir survives.
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let dir = home.join("Library/Application Support/Quittable/Cache");
+        std::fs::create_dir_all(&dir).unwrap();
+        let hint = ProcessHint {
+            entry: &QUITTABLE_ENTRY,
+            size_bytes: 1024,
+            running: true,
+        };
+
+        let result = auto_clean_hint(
+            &hint,
+            home,
+            &PgrepDownRunner,
+            crate::trash::TrashMode::Permanent,
+            TEST_POLL_MS,
+        );
+        assert!(
+            result.is_err(),
+            "the Unknown quit wait must bail, not clean"
+        );
+        assert!(dir.exists(), "a pgrep outage must never delete the cache");
+    }
+
+    #[test]
+    fn running_hint_without_quit_app_is_skipped_never_deleted() {
+        // The fail-closed running guard: a running hint whose entry cannot
+        // be auto-quit is a skip, not a deletion — and the skip needs no
+        // runner call at all (MockRunner bails on any program).
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let dir = home.join("Library/Application Support/NoQuit/Cache");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("data.bin"), vec![0u8; 1024]).unwrap();
+        let hint = ProcessHint {
+            entry: &NOQUIT_RUNNING_ENTRY,
+            size_bytes: 1024,
+            running: true,
+        };
+
+        let result = auto_clean_hint(
+            &hint,
+            home,
+            &crate::test_helpers::MockRunner::new(),
+            crate::trash::TrashMode::Permanent,
+            TEST_POLL_MS,
+        )
+        .expect("the guard is a skip, not an error");
+        assert_eq!(result.bytes_freed, 0);
+        assert_eq!(result.skipped.len(), 1);
+        assert!(
+            result.skipped[0]
+                .reason
+                .to_string()
+                .contains("cannot be auto-quit"),
+            "the skip must name the reason, got: {}",
+            result.skipped[0].reason
+        );
+        assert_eq!(result.exit_code(), 1);
+        assert!(dir.exists(), "the running cache must survive");
+
+        // And a non-running hint with no quit_app still cleans directly.
+        let idle = ProcessHint {
+            entry: &NOQUIT_RUNNING_ENTRY,
+            size_bytes: 1024,
+            running: false,
+        };
+        auto_clean_hint(
+            &idle,
+            home,
+            &crate::test_helpers::MockRunner::new(),
+            crate::trash::TrashMode::Permanent,
+            TEST_POLL_MS,
+        )
+        .expect("an idle hint cleans");
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn known_entries_audit_no_undefended_running_rows() {
+        // PBI 2026-12-06-05 audit: every non-skip KNOWN_ENTRIES row that can
+        // observe a running process must configure quit_app — otherwise the
+        // clean path would meet a running app it cannot quit, and only the
+        // fail-closed guard above would stand between it and deletion.
+        // Adding such a row fails here first, forcing the author to give it
+        // a quit_app (or a documented defense) in the same PR.
+        let undefended: Vec<&str> = super::super::apps::KNOWN_ENTRIES
+            .iter()
+            .filter(|e| !e.skip && e.process_name.is_some() && e.quit_app.is_none())
+            .map(|e| e.display_name)
+            .collect();
+        assert!(
+            undefended.is_empty(),
+            "running-capable rows without quit_app need a defense in the same PR: {undefended:?}"
+        );
     }
 
     #[test]

@@ -33,7 +33,10 @@
 //!   `Pruneable(0)` cache still runs); a `Pruneable` target with bytes to
 //!   reclaim that is not auto-clean-allowed is
 //!   [`SkipReason::NeedsExplicitSelection`]; `Unknown` (and every other
-//!   non-Pruneable status) is excluded from both lists.
+//!   non-Pruneable status) is excluded from both lists. A cleaner whose
+//!   clean path quits running apps needs an explicit selection too, even
+//!   when it is Safe (PBI 2026-12-06-05) — the opt-in-free `--yes` flow
+//!   must never decide a quit for the user.
 //!
 //! # What deliberately does NOT live here
 //!
@@ -193,16 +196,26 @@ impl UnattendedPolicy {
                     cleaners.len(),
                     "Yes results must be the detect_all output of the same cleaners slice"
                 );
-                // The run_auto classification, moved verbatim: scan-driven,
-                // so only Pruneable targets are candidates.
-                // auto_clean_allowed() runs (Pruneable(0) included — an
-                // empty cache still cleans); a Pruneable target with bytes
-                // that is not auto-clean-allowed needs an explicit
-                // selection; Unknown and every other status is excluded
-                // from both lists (nothing to clean, nothing to report).
+                // The run_auto classification, moved verbatim, plus the PBI
+                // 2026-12-06-05 quit guard: scan-driven, so only Pruneable
+                // targets are candidates. auto_clean_allowed() runs
+                // (Pruneable(0) included — an empty cache still cleans); a
+                // quit-based cleaner needs an explicit selection even when
+                // it is Safe (the opt-in-free --yes flow never decides a
+                // quit), so it lands in NeedsExplicitSelection with bytes
+                // and nowhere with none. A Pruneable target with bytes that
+                // is not auto-clean-allowed needs an explicit selection;
+                // Unknown and every other status is excluded from both lists
+                // (nothing to clean, nothing to report).
+                //
+                // The decided alternative to an Xcode Safe review (same PBI):
+                // XcodeCleaner stays Safe and reports quits=false — its
+                // running-DerivedData guard lives in its own clean()
+                // (mid-clean abort), so the registry classification is
+                // untouched here.
                 for (i, r) in results.iter().enumerate() {
                     if let ScanStatus::Pruneable(bytes) = &r.status {
-                        if cleaners[i].auto_clean_allowed() {
+                        if cleaners[i].auto_clean_allowed() && !cleaners[i].quits_running_apps() {
                             run.push((i, *bytes));
                         } else if *bytes > 0 {
                             skipped
@@ -369,12 +382,13 @@ mod tests {
                 }
             }
             // Yes is scan-driven: only Pruneable candidates exist, and the
-            // opt-in cannot change the outcome (--yes has no flag). The quit
-            // predicate is not consulted: the scan asymmetry already excludes
-            // non-Safe targets (PBI 87 keeps --yes unchanged).
+            // opt-in cannot change the outcome (--yes has no flag). PBI
+            // 2026-12-06-05: the quit predicate IS consulted — a cleaner
+            // whose clean path quits running apps needs an explicit
+            // selection even when it is Safe.
             Variant::Yes => match status {
                 ScanStatus::Pruneable(bytes) => {
-                    if risk == Risk::Safe {
+                    if risk == Risk::Safe && !quits {
                         Expected::Run(*bytes)
                     } else if *bytes > 0 {
                         Expected::Skipped(SkipReason::NeedsExplicitSelection(risk))
@@ -557,10 +571,47 @@ mod tests {
     }
 
     #[test]
-    fn yes_ignores_the_quit_based_predicate() {
-        // BDD (PBI 87): --yes は scan-driven 除外の現状維持. Yes never
-        // consults the quit predicate: a Moderate Pruneable target is
-        // NeedsExplicitSelection with the predicate false or true.
+    fn yes_consults_the_quit_based_predicate() {
+        // BDD (PBI 2026-12-06-05): --yes never decides a quit. A Safe
+        // Pruneable target runs only when it does NOT quit running apps; a
+        // quit-based one needs an explicit selection — NeedsExplicitSelection
+        // with bytes to reclaim, nowhere with none.
+        let running = selection_for(
+            Variant::Yes,
+            Risk::Safe,
+            false,
+            &ScanStatus::Pruneable(4096),
+            true,
+        );
+        assert!(
+            running.run.is_empty(),
+            "a quit-based Safe target must not run under --yes, got {:?}",
+            running.run
+        );
+        assert_eq!(
+            running.skipped,
+            vec![(0, SkipReason::NeedsExplicitSelection(Risk::Safe))],
+            "--yes must route a quit-based target to explicit selection"
+        );
+        let quiet = selection_for(
+            Variant::Yes,
+            Risk::Safe,
+            false,
+            &ScanStatus::Pruneable(0),
+            true,
+        );
+        assert!(quiet.run.is_empty());
+        assert!(quiet.skipped.is_empty());
+        let plain = selection_for(
+            Variant::Yes,
+            Risk::Safe,
+            false,
+            &ScanStatus::Pruneable(4096),
+            false,
+        );
+        assert_eq!(plain.run, vec![(0, 4096)]);
+        // A Moderate Pruneable target stays NeedsExplicitSelection with the
+        // predicate false or true.
         for quits in [false, true] {
             let selection = selection_for(
                 Variant::Yes,
@@ -578,11 +629,13 @@ mod tests {
     }
 
     #[test]
-    fn safe_quit_based_targets_keep_the_current_classification() {
-        // PBI 87 design decision: no Safe quit-based target exists today, and
-        // the current classification (Safe runs) is kept — the quit exclusion
-        // applies to non-Safe risks only. A future Safe quitter is a separate
-        // PBI's call.
+    fn safe_quit_based_targets_keep_the_registry_driven_classification() {
+        // PBI 87 design decision, kept for the registry-driven flows: no Safe
+        // quit-based target exists today, and the current classification (Safe
+        // runs) is kept there — the quit exclusion applies to non-Safe risks
+        // only. --yes differs by design (PBI 2026-12-06-05: the opt-in-free
+        // flow never decides a quit), pinned by
+        // yes_consults_the_quit_based_predicate above.
         for variant in [Variant::Auto, Variant::All] {
             let selection = selection_for(
                 variant,
