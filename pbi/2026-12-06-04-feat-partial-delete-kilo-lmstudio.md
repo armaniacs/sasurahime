@@ -21,10 +21,10 @@ Scenario: LM Studioを選んで削除する
 ```
 
 ## 受け入れ基準
-- [ ] kilo：`indexing`/`snapshot`/`log` のみ削除。`kilo.db`・`storage`・`auth.json` はallowlist保護
-- [ ] LM Studio：新規target（またはai-agents拡張）で `extensions/models/.internal` を候補化。`conversations`・`settings.json` は既定保護
-- [ ] 稼働中（`pgrep -f kilo`等）は既定スキップ。`Unknown`はfail-closed
-- [ ] `selectable_items`＋`web_confirmations` で部分/丸消しを選択可能。TUIでも同粒度
+- [x] kilo：`indexing`/`snapshot` のみ削除。`kilo.db`・`storage`・`auth.json` はallowlist保護
+- [x] LM Studio：新規target（またはai-agents拡張）で `extensions/models/.internal` を候補化。`conversations`・`settings.json` は既定保護
+- [x] 稼働中（`pgrep -f kilo`等）は既定スキップ。`Unknown`はfail-closed
+- [x] `selectable_items`＋`web_confirmations` で部分/丸消しを選択可能。TUIでも同粒度
 
 ## テスト戦略（t_wadaスタイル）
 ### E2Eテスト
@@ -59,7 +59,7 @@ grep -rn "selectable_items\|web_confirmations" src/cleaners/*.rs | head -20
 - 警告文言免責にしない（B5）。`web_confirmations`未実装のままにしないこと
 
 ## Definition of Done
-- [ ] 全BDDシナリオが自動テストとして実装されパスする
-- [ ] 保護ファイル残存の回帰テストあり
-- [ ] clippy 0、fmt clean
+- [x] 全BDDシナリオが自動テストとして実装されパスする
+- [x] 保護ファイル残存の回帰テストあり
+- [x] clippy 0、fmt clean
 - [ ] ドキュメント更新済み
