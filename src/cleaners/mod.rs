@@ -24,6 +24,7 @@ pub mod project_artifacts;
 pub mod retention;
 pub mod rustup;
 pub mod uv;
+pub mod varfolders_clone;
 pub mod vm_swap;
 pub mod xcode;
 pub mod zed_agents;

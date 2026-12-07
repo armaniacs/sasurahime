@@ -21,10 +21,10 @@ Scenario: 実効量を正直に表示する
 ```
 
 ## 受け入れ基準
-- [ ] 新target（例 `chrome-clone` または `varfolders-clone`）が `scan`/`targets`/`clean --dry-run` に載る
-- [ ] 削除は `code_sign_clone.*` のみ。親 `X`・`T` 本体は絶対に消さない（allowlist方式）
-- [ ] Chrome稼働中（`pgrep -x Google Chrome`）は既定スキップ（fail-closed）。`Unknown`時は警告＋スキップ
-- [ ] 表示は `Logical freed: X / Physical df delta: Y (APFS clone共有のため乖離あり)` の2軸＋遅延注記
+- [x] 新target（例 `chrome-clone` または `varfolders-clone`）が `scan`/`targets`/`clean --dry-run` に載る → `varfolders-clone` を採用（PBIファイル名のslugに一致）。E2Eでpin: `targets_lists_varfolders_clone`, `scan_shows_the_varfolders_clone_row`, `dry_run_predicts_without_deleting`（`tests/varfolders_clone.rs`）
+- [x] 削除は `code_sign_clone.*` のみ。親 `X`・`T` 本体は絶対に消さない（allowlist方式） → `is_clone_remnant`（container名exact + `code_sign_clone.` prefix）が唯一の関門。E2E `clean_deletes_only_clone_files_and_keeps_parents_with_two_axis_display` でX/T/clone-container/sibling残存をassert＋単体allowlist行列
+- [x] Chrome稼働中（`pgrep -x Google Chrome`）は既定スキップ（fail-closed）。`Unknown`時は警告＋スキップ → `chrome_hold()` がRunning/Unknownともskip＋reason。E2E `running_chrome_skips_fail_closed` / `unknown_pgrep_deletes_nothing`＋単体probe分岐
+- [x] 表示は `Logical freed: X / Physical df delta: Y (APFS clone共有のため乖離あり)` の2軸＋遅延注記 → `two_axis_line()` + `PURGEABLE_NOTE` を実cleanで表示。`bytes_freed` は物理df-delta（論理du-sumは表示のみ）。E2Eで3行ともassert＋単体文言pin
 
 ## テスト戦略（t_wadaスタイル）
 ### E2Eテスト
@@ -59,7 +59,7 @@ grep -rn "free_space_delta\|Logical freed\|Physical" src/ | head -30
 - 親X削除の誘惑に負けない。`is_safe_delete_target` が通ってもallowlistで絞ること
 
 ## Definition of Done
-- [ ] 全BDDシナリオが自動テストとして実装されパスする
-- [ ] 親ディレクトリ残存の回帰テストあり
-- [ ] `cargo clippy -- -D warnings` 0、`cargo fmt --check` 通る
-- [ ] ドキュメント更新済み
+- [x] 全BDDシナリオが自動テストとして実装されパスする → `tests/varfolders_clone.rs` 6 E2E＋`src/cleaners/varfolders_clone.rs` 16単体/統合。`cargo test --workspace` 100% green
+- [x] 親ディレクトリ残存の回帰テストあり → E2E（X/T/container/sibling残存）＋単体（sibling/subdir残存）
+- [x] `cargo clippy -- -D warnings` 0、`cargo fmt --check` 通る → 両方確認済み
+- [ ] ドキュメント更新済み → 未実施：本PBIの作業範囲では `docs/`・`README.md`・`CHANGELOG.md` は編集禁止のため。`SASURAHIME_VAR_FOLDERS` はrustdocに記載済み
