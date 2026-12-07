@@ -1,6 +1,6 @@
 use crate::cleaner::{
     CleanCancelled, CleanOptions, CleanResult, Cleaner, ConfirmationRequirement, PerCleanerFilters,
-    Risk, ScanResult, ScanStatus,
+    Risk, RunningState, ScanResult, ScanStatus, SkipCause, SkippedEntry,
 };
 use crate::cleaners::age;
 #[cfg(test)]
@@ -31,6 +31,22 @@ use std::time::SystemTime;
 // (PBI 57) and the CLI-fallback adapter now live in their own modules
 // (`crate::safety`, `crate::cli_fallback`), so this file no longer carries
 // those two responsibilities.
+
+/// Second-confirmation explanation for the colima fallback full delete (PBI
+/// 2026-12-06-06). The fallback removes the whole `~/.colima` tree — VM disk
+/// images included — while the tool that could prune safely is gone, so one
+/// confirm is not enough once real disk images exist (the A9 high-risk
+/// finding). Prints above the one-line Confirm prompt, so it never carries
+/// the prompt text itself (the dialoguer one-line rule the first confirm
+/// already follows).
+const COLIMA_FULL_DELETE_SECOND_CONFIRM: &str = "Second confirmation: VM disk images still exist under ~/.colima, so a full delete destroys ALL containers, images and volumes and cannot be undone. The cache-only path (`colima prune --all --force`) needs the tool itself: reinstall colima to prune instead of deleting the whole tree. Declining keeps everything.";
+
+/// Refusal line when the second confirmation cannot be answered (PBI
+/// 2026-12-06-06): the TUI suppression and the prompts-disabled web boot both
+/// resolve `confirm_on_tty` to `None`, and `None` must refuse — otherwise the
+/// suppression would open a one-confirm loophole around the double gate.
+const COLIMA_SECOND_CONFIRM_SKIP: &str =
+    "[colima] full VM-disk delete needs a second confirmation - skipping. Run `sasurahime clean colima` interactively.";
 
 /// A cleaner that delegates the actual cleaning to an external CLI tool
 /// (`program args`). When constructed with a `detect_dir`, the size is
@@ -616,6 +632,24 @@ impl CliCleaner {
             Some(detect_dir) if detect_dir.exists() => dir_size(detect_dir),
             _ => 0,
         };
+        // PBI 2026-12-06-06 (colima ordered teardown): probe the running
+        // state first — the stop/branch decision rides on `colima status`
+        // with the fail-closed pgrep guard behind it — and record a racing
+        // brew service as a skipped entry instead of competing with it.
+        // Both probes are read-only. Non-colima cleaners skip all of this,
+        // so their call sequence is byte-identical.
+        let colima_state = if self.is_colima() {
+            Some(self.colima_running_state())
+        } else {
+            None
+        };
+        let mut colima_skips: Vec<SkippedEntry> = Vec::new();
+        if self.is_colima() {
+            if let Some(skip) = self.colima_brew_service_skip() {
+                eprintln!("[{}] {}", self.display_name, skip.reason);
+                colima_skips.push(skip);
+            }
+        }
         let output = self.runner.run(program, args)?;
         let success = output.status.success();
         if !success {
@@ -627,10 +661,40 @@ impl CliCleaner {
                 &output,
                 None,
             );
+            // A failed prune over a measurable tree is a half-complete run:
+            // keep warn+continue (fatal only when the tool cannot be
+            // spawned) but say so in the skip channel instead of reporting a
+            // clean success. With nothing measurable the old warn-only
+            // contract stays, so tool-missing-shaped runs keep their code.
+            if self.is_colima() && size_before > 0 {
+                if let Some(detect_dir) = detect_dir {
+                    let reason = "colima prune failed; the VM disk was left untouched - see the warning above";
+                    eprintln!("[{}] {reason}", self.display_name);
+                    colima_skips.push(SkippedEntry {
+                        path: detect_dir.to_path_buf(),
+                        reason: SkipCause::Reason(reason.to_string()),
+                    });
+                }
+            }
         }
         let mut freed = 0;
         if let Some(detect_dir) = detect_dir {
+            // A stopped VM cannot discard blocks: skip the fstrim follow-up
+            // explicitly (prune-only result) instead of failing into it.
+            // The destructive stop/delete/uninstall steps from the field
+            // recipe stay manual: this cleaner never runs them, it only
+            // refuses to race a live VM and to trim a stopped one.
+            let skip_fstrim = matches!(colima_state, Some(RunningState::Stopped));
             for (extra_program, extra_args, remedy) in &self.extra_commands {
+                if skip_fstrim && self.is_colima() && *extra_program == "colima" {
+                    let reason = "colima VM is stopped (`colima status` reports no live VM): ran prune only, skipped fstrim - start the VM and re-run to discard disk blocks";
+                    eprintln!("[{}] {reason}", self.display_name);
+                    colima_skips.push(SkippedEntry {
+                        path: detect_dir.to_path_buf(),
+                        reason: SkipCause::Reason(reason.to_string()),
+                    });
+                    continue;
+                }
                 println!("$ {extra_program} {}", extra_args.join(" "));
                 match self.runner.run(extra_program, extra_args) {
                     Ok(output) if !output.status.success() => {
@@ -642,6 +706,14 @@ impl CliCleaner {
                             &output,
                             *remedy,
                         );
+                        if self.is_colima() && size_before > 0 {
+                            let reason = "colima fstrim failed after prune (half-complete): disk blocks were not discarded - start the VM and re-run";
+                            eprintln!("[{}] {reason}", self.display_name);
+                            colima_skips.push(SkippedEntry {
+                                path: detect_dir.to_path_buf(),
+                                reason: SkipCause::Reason(reason.to_string()),
+                            });
+                        }
                     }
                     Ok(_) => {}
                     Err(e) => {
@@ -655,6 +727,14 @@ impl CliCleaner {
                         );
                         if let Some(remedy) = remedy {
                             eprintln!("[{}] {remedy}", self.display_name);
+                        }
+                        if self.is_colima() && size_before > 0 {
+                            let reason = "colima fstrim could not run after prune (half-complete): disk blocks were not discarded - start the VM and re-run";
+                            eprintln!("[{}] {reason}", self.display_name);
+                            colima_skips.push(SkippedEntry {
+                                path: detect_dir.to_path_buf(),
+                                reason: SkipCause::Reason(reason.to_string()),
+                            });
                         }
                     }
                 }
@@ -670,7 +750,9 @@ impl CliCleaner {
             }
         }
         self.maybe_print_after_clean_notice(success, image_before);
-        Ok(CleanResult::freed(self.name(), freed, false))
+        let mut result = CleanResult::freed(self.name(), freed, false);
+        result.skipped.extend(colima_skips);
+        Ok(result)
     }
 
     /// The success-only after-clean notice (PBI 81): the disk-image notice
@@ -722,6 +804,13 @@ impl CliCleaner {
             );
             // Only this file-origin path can size its plan; the tool branch stays at
             // the not-computed 0.
+            // PBI 2026-12-06-06: name the double gate up front while VM
+            // disks exist, plus the cache-only alternative for the plan.
+            if self.is_colima() && self.colima_vm_disk_exists() {
+                println!(
+                    "[colima] note: VM disk images exist, so the real delete needs two confirmations (declining keeps everything). The cache-only alternative is reinstalling colima and running `colima prune --all --force`."
+                );
+            }
             return Ok(crate::trash::planned_result(
                 self.name(),
                 &[(detect_dir.to_path_buf(), size_before)],
@@ -748,6 +837,30 @@ impl CliCleaner {
             );
             return Ok(CleanResult::empty(self.name()));
         }
+        // PBI 2026-12-06-06: the fallback removes the whole ~/.colima tree,
+        // VM disks included. While disk images exist that full delete needs a
+        // SECOND explicit answer on top of the gate above: the TUI
+        // suppression and the prompts-disabled boot both resolve the ask to
+        // None, and None refuses here — otherwise the suppression would open
+        // a one-confirm loophole around the double gate. Web approval already
+        // is an explicit check, so it bypasses the second ask.
+        if self.is_colima() && !web_approved && self.colima_vm_disk_exists() {
+            eprintln!(
+                "[colima] VM disk images still exist under {}: declining keeps everything.",
+                detect_dir.display()
+            );
+            match CleanPrompt::confirm_on_tty(reporter, COLIMA_FULL_DELETE_SECOND_CONFIRM)? {
+                Some(true) => {}
+                Some(false) => {
+                    println!("{}: cancelled", self.display_name);
+                    return Err(anyhow::Error::from(CleanCancelled));
+                }
+                None => {
+                    eprintln!("{COLIMA_SECOND_CONFIRM_SKIP}");
+                    return Ok(CleanResult::empty(self.name()));
+                }
+            }
+        }
         // There is no caller-side unsafe-path guard here anymore: the
         // seam's scope tripwire refuses the same paths at deletion
         // time, and the ledger records the refusal as a skipped
@@ -761,6 +874,90 @@ impl CliCleaner {
             mode,
             &[(detect_dir.to_path_buf(), size_before)],
         ))
+    }
+}
+
+impl CliCleaner {
+    // ── PBI 2026-12-06-06: colima ordered full delete ──
+    //
+    // Scope decision (recorded): the destructive stop/delete/uninstall steps
+    // from the field recipe stay manual — this cleaner never runs `colima
+    // stop`, `colima delete`, or `brew uninstall`. What it orders is the safe
+    // teardown it owns: running-state probe → brew-services awareness →
+    // prune → fstrim-or-explicit-skip, with the whole-tree fallback last
+    // behind the VM-disk check and the double confirmation. Turning `clean
+    // colima` into an uninstaller would contradict the prune contract the
+    // confirm message and the registry risk table pin (`Risk::Risky`,
+    // never unattended).
+
+    /// Whether this cleaner is the colima ordered-teardown cleaner. Every
+    /// colima-specific branch rides on this predicate, so the generic prune
+    /// cleaners (bun/go/...) keep byte-identical behavior.
+    fn is_colima(&self) -> bool {
+        self.display_name == "colima"
+    }
+
+    /// Colima running-state probe: `colima status` exit 0 means the VM is
+    /// live (the check scripts in the wild rely on the same exit-code
+    /// contract). Anything else defers to the fail-closed pgrep guard over
+    /// the colima/lima processes. Read-only: never starts, stops, or
+    /// deletes anything.
+    fn colima_running_state(&self) -> RunningState {
+        match self.runner.run("colima", &["status"]) {
+            Ok(out) if out.status.success() => RunningState::Running,
+            _ => crate::cleaner::running_state(&["colima", "lima"], self.runner.as_ref()),
+        }
+    }
+
+    /// `brew services` awareness: when brew reports colima as a started
+    /// service, racing it with a prune risks the re-creation loop from the
+    /// field report, so record a skipped entry naming the safe fix (`brew
+    /// services stop colima`) and let the prune still run. Read-only: never
+    /// stops the service itself. `None` when brew is absent, the list fails,
+    /// or colima is not a started service.
+    fn colima_brew_service_skip(&self) -> Option<SkippedEntry> {
+        if !self.runner.exists("brew") {
+            return None;
+        }
+        let out = self.runner.run("brew", &["services", "list"]).ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let racing = text
+            .lines()
+            .any(|l| l.contains("colima") && (l.contains("started") || l.contains("running")));
+        if !racing {
+            return None;
+        }
+        Some(SkippedEntry {
+            path: self
+                .detect_dir
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("colima")),
+            reason: SkipCause::Reason(
+                "brew services lists colima as started: stop it first (`brew services stop colima`) instead of racing a live VM; prune still ran"
+                    .to_string(),
+            ),
+        })
+    }
+
+    /// VM-disk existence check gating the fallback full delete: any
+    /// `colima_candidates` path really on disk means the `~/.colima` tree
+    /// still holds VM disk images — the destructive case that needs the
+    /// second confirmation. Size-agnostic on purpose: the notice's 1 MiB
+    /// threshold is a display concern, not a safety gate. The whole-tree
+    /// delete is NOT shrunk to a cache-only subset here (recorded decision):
+    /// with the tool gone no prune can run, and no filename subset of the
+    /// tree is proven cache-only, so the only offered paths are the
+    /// double-confirmed full delete or the printed reinstall-and-prune
+    /// guidance.
+    fn colima_vm_disk_exists(&self) -> bool {
+        let home = match self.detect_dir.as_ref().and_then(|d| d.parent()) {
+            Some(h) => h,
+            None => return false,
+        };
+        colima_candidates(home).iter().any(|p| p.exists())
     }
 }
 
@@ -2164,5 +2361,427 @@ mod tests {
             .unwrap();
         assert!(approved.bytes_freed > 0);
         assert!(!disk.exists());
+    }
+
+    // ── PBI 2026-12-06-06: colima ordered full delete ──
+
+    /// Args-aware stub for the ordered-teardown tests: answers per
+    /// (program, first-arg) and records every call in order, so the
+    /// status-probe → prune → fstrim sequence is pinnable. `MockRunner`
+    /// cannot do this: it answers per program only.
+    #[derive(Clone)]
+    struct ColimaOrderStub {
+        calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        status_code: i32,
+        prune_code: i32,
+        fstrim_code: i32,
+        brew_exists: bool,
+        brew_stdout: String,
+        pgrep_hit: bool,
+        pgrep_error: bool,
+    }
+
+    impl ColimaOrderStub {
+        fn new() -> Self {
+            Self {
+                calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                status_code: 0,
+                prune_code: 0,
+                fstrim_code: 0,
+                brew_exists: false,
+                brew_stdout: String::new(),
+                pgrep_hit: false,
+                pgrep_error: false,
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl CommandRunner for ColimaOrderStub {
+        fn run(&self, program: &str, args: &[&str]) -> Result<std::process::Output> {
+            use std::os::unix::process::ExitStatusExt;
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("{program} {}", args.join(" ")));
+            if program == "pgrep" && self.pgrep_error {
+                anyhow::bail!("failed to spawn `pgrep`: simulated probe failure");
+            }
+            let code: i32 = match (program, args.first().copied()) {
+                ("colima", Some("status")) => self.status_code,
+                ("colima", Some("prune")) => self.prune_code,
+                ("colima", Some("ssh")) => self.fstrim_code,
+                ("pgrep", _) => {
+                    if self.pgrep_hit {
+                        0
+                    } else {
+                        1
+                    }
+                }
+                _ => 0,
+            };
+            let stdout = if program == "brew" {
+                self.brew_stdout.clone().into_bytes()
+            } else {
+                Vec::new()
+            };
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(code << 8),
+                stdout,
+                stderr: Vec::new(),
+            })
+        }
+
+        fn exists(&self, program: &str) -> bool {
+            match program {
+                "colima" => true,
+                "brew" => self.brew_exists,
+                _ => true,
+            }
+        }
+    }
+
+    /// A colima cleaner over a tempdir HOME with one measurable file, so the
+    /// prune delta the half-complete rules read is non-zero.
+    fn colima_with_measurable_tree(home: &Path, stub: ColimaOrderStub) -> CliCleaner {
+        let dir = home.join(".colima");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("keep.bin"), vec![0u8; 4096]).unwrap();
+        CliCleaner::colima_prune(home, Box::new(stub))
+    }
+
+    #[test]
+    fn colima_risk_stays_risky_and_never_runs_unattended() {
+        // The ordered teardown stays destructive and irreversible, so
+        // `--yes`/`auto` (Safe-only) must keep skipping it.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cleaner = CliCleaner::colima_prune(tmp.path(), Box::new(MissingToolRunner));
+        assert_eq!(cleaner.risk(), Risk::Risky);
+        assert!(!cleaner.auto_clean_allowed(), "Risky never runs unattended");
+    }
+
+    #[test]
+    fn colima_vm_disk_exists_only_for_real_disk_paths() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cleaner = CliCleaner::colima_prune(tmp.path(), Box::new(MissingToolRunner));
+        assert!(!cleaner.colima_vm_disk_exists(), "no _lima yet: no disk");
+        // A stray asset file is not a VM disk: the fallback stays single-confirm.
+        fs::create_dir_all(tmp.path().join(".colima/_lima/colima")).unwrap();
+        fs::write(tmp.path().join(".colima/_lima/colima/dummy.img"), b"x").unwrap();
+        assert!(
+            !cleaner.colima_vm_disk_exists(),
+            "dummy.img is not a disk path"
+        );
+        fs::write(tmp.path().join(".colima/_lima/colima/disk"), b"vm").unwrap();
+        assert!(cleaner.colima_vm_disk_exists(), "disk counts");
+    }
+
+    #[test]
+    fn colima_vm_disk_exists_covers_datadisk() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        fs::create_dir_all(tmp.path().join(".colima/_lima/_disks/colima")).unwrap();
+        fs::write(
+            tmp.path().join(".colima/_lima/_disks/colima/datadisk"),
+            b"vm",
+        )
+        .unwrap();
+        let cleaner = CliCleaner::colima_prune(tmp.path(), Box::new(MissingToolRunner));
+        assert!(cleaner.colima_vm_disk_exists());
+    }
+
+    #[test]
+    fn colima_second_confirm_names_the_destruction_and_the_cache_only_path() {
+        // The double-confirmation wording pin: the second gate must be
+        // unmistakable for the first (prune) confirm, name the irreversible
+        // scope, and point at the cache-only alternative. The explanation
+        // prints above the one-line Confirm prompt, so it must not carry the
+        // prompt text itself (the dialoguer one-line rule).
+        assert!(
+            COLIMA_FULL_DELETE_SECOND_CONFIRM.contains("Second confirmation"),
+            "{COLIMA_FULL_DELETE_SECOND_CONFIRM}"
+        );
+        assert!(
+            COLIMA_FULL_DELETE_SECOND_CONFIRM.contains("containers, images and volumes"),
+            "{COLIMA_FULL_DELETE_SECOND_CONFIRM}"
+        );
+        assert!(
+            COLIMA_FULL_DELETE_SECOND_CONFIRM.contains("colima prune"),
+            "{COLIMA_FULL_DELETE_SECOND_CONFIRM}"
+        );
+        assert!(
+            !COLIMA_FULL_DELETE_SECOND_CONFIRM.contains("Continue?"),
+            "{COLIMA_FULL_DELETE_SECOND_CONFIRM}"
+        );
+        assert!(
+            !COLIMA_FULL_DELETE_SECOND_CONFIRM.contains("Proceed?"),
+            "{COLIMA_FULL_DELETE_SECOND_CONFIRM}"
+        );
+    }
+
+    #[test]
+    fn colima_running_state_prefers_colima_status() {
+        // `colima status` exit 0 means live, even when pgrep would miss
+        // (short-lived wrapper processes): the status probe wins and pgrep
+        // is never consulted.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let stub = ColimaOrderStub::new();
+        let cleaner = CliCleaner::colima_prune(tmp.path(), Box::new(stub.clone()));
+        assert_eq!(cleaner.colima_running_state(), RunningState::Running);
+        assert_eq!(stub.calls(), vec!["colima status".to_string()]);
+    }
+
+    #[test]
+    fn colima_running_state_falls_back_to_pgrep() {
+        // A failed status defers to the fail-closed pgrep guard.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let hit = ColimaOrderStub {
+            status_code: 1,
+            pgrep_hit: true,
+            ..ColimaOrderStub::new()
+        };
+        let cleaner = CliCleaner::colima_prune(tmp.path(), Box::new(hit.clone()));
+        assert_eq!(cleaner.colima_running_state(), RunningState::Running);
+        assert!(
+            hit.calls().iter().any(|c| c.starts_with("pgrep")),
+            "pgrep must be consulted when status fails: {:?}",
+            hit.calls()
+        );
+
+        let miss = ColimaOrderStub {
+            status_code: 1,
+            ..ColimaOrderStub::new()
+        };
+        let cleaner = CliCleaner::colima_prune(tmp.path(), Box::new(miss.clone()));
+        assert_eq!(cleaner.colima_running_state(), RunningState::Stopped);
+
+        let broken = ColimaOrderStub {
+            status_code: 1,
+            pgrep_error: true,
+            ..ColimaOrderStub::new()
+        };
+        let cleaner = CliCleaner::colima_prune(tmp.path(), Box::new(broken));
+        assert_eq!(cleaner.colima_running_state(), RunningState::Unknown);
+    }
+
+    #[test]
+    fn colima_ordered_calls_run_status_before_prune_before_fstrim() {
+        if prompt::is_interactive() {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        let stub = ColimaOrderStub::new();
+        let cleaner = colima_with_measurable_tree(tmp.path(), stub.clone());
+        let result = cleaner
+            .clean(
+                false,
+                &crate::progress::DeepSuppressReporter,
+                &crate::cleaner::CleanOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            stub.calls(),
+            vec![
+                "colima status".to_string(),
+                "colima prune --all --force".to_string(),
+                "colima ssh -- sudo fstrim -av".to_string(),
+            ],
+            "probe before prune before fstrim"
+        );
+        assert!(
+            result.skipped.is_empty(),
+            "a healthy running VM records no skips: {:?}",
+            result.skipped
+        );
+    }
+
+    #[test]
+    fn colima_stopped_vm_runs_prune_only_and_records_the_fstrim_skip() {
+        if prompt::is_interactive() {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        let stub = ColimaOrderStub {
+            status_code: 1,
+            ..ColimaOrderStub::new()
+        };
+        let cleaner = colima_with_measurable_tree(tmp.path(), stub.clone());
+        let result = cleaner
+            .clean(
+                false,
+                &crate::progress::DeepSuppressReporter,
+                &crate::cleaner::CleanOptions::default(),
+            )
+            .unwrap();
+        let calls = stub.calls();
+        assert!(
+            calls.iter().any(|c| c == "colima prune --all --force"),
+            "prune still runs against a stopped VM: {calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|c| c.starts_with("colima ssh")),
+            "fstrim must not run against a stopped VM: {calls:?}"
+        );
+        assert_eq!(
+            result.skipped.len(),
+            1,
+            "the explicit fstrim skip must be recorded: {:?}",
+            result.skipped
+        );
+        assert!(
+            result.skipped[0].reason.to_string().contains("fstrim"),
+            "the skip must name fstrim: {:?}",
+            result.skipped[0].reason
+        );
+    }
+
+    #[test]
+    fn colima_brew_running_service_is_recorded_while_prune_still_runs() {
+        if prompt::is_interactive() {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut base = ColimaOrderStub::new();
+        base.brew_exists = true;
+        base.brew_stdout =
+            "colima started user ~/Library/LaunchAgents/homebrew.mxcl.colima.plist".to_string();
+        let cleaner = colima_with_measurable_tree(tmp.path(), base.clone());
+        let result = cleaner
+            .clean(
+                false,
+                &crate::progress::DeepSuppressReporter,
+                &crate::cleaner::CleanOptions::default(),
+            )
+            .unwrap();
+        assert!(
+            base.calls()
+                .iter()
+                .any(|c| c == "colima prune --all --force"),
+            "prune still runs past the racing-service warning: {:?}",
+            base.calls()
+        );
+        assert!(
+            result
+                .skipped
+                .iter()
+                .any(|s| s.reason.to_string().contains("brew services")),
+            "the racing service must be a skipped entry: {:?}",
+            result.skipped
+        );
+    }
+
+    #[test]
+    fn colima_brew_absent_records_no_skip() {
+        if prompt::is_interactive() {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        let stub = ColimaOrderStub::new();
+        let cleaner = colima_with_measurable_tree(tmp.path(), stub);
+        let result = cleaner
+            .clean(
+                false,
+                &crate::progress::DeepSuppressReporter,
+                &crate::cleaner::CleanOptions::default(),
+            )
+            .unwrap();
+        assert!(
+            result.skipped.is_empty(),
+            "no brew, no racing service, no skips: {:?}",
+            result.skipped
+        );
+    }
+
+    #[test]
+    fn colima_failed_fstrim_after_measurable_prune_is_recorded_not_silent() {
+        if prompt::is_interactive() {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        let stub = ColimaOrderStub {
+            fstrim_code: 1,
+            ..ColimaOrderStub::new()
+        };
+        let cleaner = colima_with_measurable_tree(tmp.path(), stub.clone());
+        let result = cleaner
+            .clean(
+                false,
+                &crate::progress::DeepSuppressReporter,
+                &crate::cleaner::CleanOptions::default(),
+            )
+            .unwrap();
+        assert!(
+            stub.calls().iter().any(|c| c.starts_with("colima ssh")),
+            "a live VM still attempts fstrim: {:?}",
+            stub.calls()
+        );
+        assert_eq!(
+            result.skipped.len(),
+            1,
+            "the half-complete fstrim failure must be recorded: {:?}",
+            result.skipped
+        );
+        assert!(
+            result.skipped[0].reason.to_string().contains("fstrim"),
+            "{:?}",
+            result.skipped[0].reason
+        );
+    }
+
+    #[test]
+    fn colima_main_prune_failure_with_measurable_dir_is_recorded() {
+        if prompt::is_interactive() {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        let stub = ColimaOrderStub {
+            prune_code: 1,
+            ..ColimaOrderStub::new()
+        };
+        let cleaner = colima_with_measurable_tree(tmp.path(), stub);
+        let result = cleaner
+            .clean(
+                false,
+                &crate::progress::DeepSuppressReporter,
+                &crate::cleaner::CleanOptions::default(),
+            )
+            .unwrap();
+        assert!(
+            result
+                .skipped
+                .iter()
+                .any(|s| s.reason.to_string().contains("prune failed")),
+            "a failed prune over a measurable tree must not look clean: {:?}",
+            result.skipped
+        );
+    }
+
+    #[test]
+    fn colima_tool_failure_without_measurable_dir_warns_only() {
+        // The conservative floor: with nothing measurable the old warn-only
+        // contract stays, so tool-missing-shaped runs keep their exit code.
+        if prompt::is_interactive() {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        let stub = ColimaOrderStub {
+            prune_code: 1,
+            ..ColimaOrderStub::new()
+        };
+        let cleaner = CliCleaner::colima_prune(tmp.path(), Box::new(stub));
+        let result = cleaner
+            .clean(
+                false,
+                &crate::progress::DeepSuppressReporter,
+                &crate::cleaner::CleanOptions::default(),
+            )
+            .unwrap();
+        assert!(
+            result.skipped.is_empty(),
+            "nothing measurable, nothing recorded: {:?}",
+            result.skipped
+        );
     }
 }

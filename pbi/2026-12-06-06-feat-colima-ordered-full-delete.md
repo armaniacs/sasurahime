@@ -21,10 +21,10 @@ Scenario: 状態に応じた分岐と安全なフォールバック
 ```
 
 ## 受け入れ基準
-- [ ] 稼働/停止を `colima status`（またはpgrep＋lima確認）で分岐。停止中はpruneのみ＋fstrimスキップ明示、稼働中は確認なしに競合削除しない
-- [ ] `brew services list` 稼働中あり→スキップ/警告を `CleanResult.skipped` に記録。半完了（prune済fstrim未済）を正常表示しない
-- [ ] フォールバック全削除はVMディスク実在チェック＋二重確認（`--force`的）。非TTYは拒否、TUI抑制の抜け道を作らない
-- [ ] `~/.colima` 全削除ではなくキャッシュ部分への縮小可否を決定し、縮小する場合は範囲を明示
+- [x] 稼働/停止を `colima status`（またはpgrep＋lima確認）で分岐。停止中はpruneのみ＋fstrimスキップ明示、稼働中は確認なしに競合削除しない（証拠: `src/cleaners/generic.rs` `colima_running_state`＋`skip_fstrim`分岐、`tests/colima.rs::colima_stopped_vm_runs_prune_only_and_marks_the_fstrim_skip`、`generic.rs`単体 `colima_running_state_*`／`colima_stopped_vm_*`／`colima_ordered_calls_*`）
+- [x] `brew services list` 稼働中あり→スキップ/警告を `CleanResult.skipped` に記録。半完了（prune済fstrim未済）を正常表示しない（証拠: `colima_brew_service_skip`＋fstrim/prune失敗時の `size_before>0` 条件付きskip記録、`tests/colima.rs::colima_brew_running_service_is_recorded_not_raced`、単体 `colima_failed_fstrim_*`／`colima_main_prune_failure_*`／`colima_tool_failure_without_measurable_dir_warns_only`）
+- [x] フォールバック全削除はVMディスク実在チェック＋二重確認（`--force`的）。非TTYは拒否、TUI抑制の抜け道を作らない（証拠: `colima_vm_disk_exists`＋`COLIMA_FULL_DELETE_SECOND_CONFIRM`二重ゲート、`None`拒否、`tests/colima.rs::colima_fallback_full_delete_refuses_on_a_non_tty`／`colima_fallback_dry_run_names_the_double_confirmation`、単体 `colima_second_confirm_*`／`colima_vm_disk_exists_*`。TTY実機での二重確認ウォークスルーは手動QAとして未実施→最終報告に記載）
+- [x] `~/.colima` 全削除ではなくキャッシュ部分への縮小可否を決定し、縮小する場合は範囲を明示（証拠: 縮小しない決定を `colima_vm_disk_exists` docと実装メモに記録 — ツール不在ではprune不可かつcache-only部分集合が証明不可のため全面削除 or reinstall-and-prune案内のみ。範囲提示はdry-run注記＋二重確認文言に明示）
 
 ## テスト戦略（t_wadaスタイル）
 ### E2Eテスト
@@ -59,7 +59,7 @@ grep -rn "Risk::Risky.*colima\|colima.*Risk" src/registry.rs | head -10
 - fstrim未済の正常表示（A8）。extra失敗をsuccessに混ぜないこと
 
 ## Definition of Done
-- [ ] 全BDDシナリオが自動テストとして実装されパスする
-- [ ] 順序呼出の回帰テストあり
-- [ ] clippy 0、fmt clean
-- [ ] ドキュメント更新済み
+- [x] 全BDDシナリオが自動テストとして実装されパスする（シナリオ1: `tests/colima.rs::colima_ordered_calls_run_status_before_prune_before_fstrim`＋停止分岐E2E／単体。シナリオ2: `colima_fallback_full_delete_refuses_on_a_non_tty`＋`colima_fallback_dry_run_names_the_double_confirmation`＋web承認パス既存テスト）
+- [x] 順序呼出の回帰テストあり（`tests/colima.rs::colima_ordered_calls_run_status_before_prune_before_fstrim`＋単体 `colima_ordered_calls_run_status_before_prune_before_fstrim`）
+- [x] clippy 0、fmt clean（`cargo clippy --workspace --all-targets -- -D warnings` No issues、`cargo fmt --check` clean。`cargo test --workspace` 1835 passed）
+- [ ] ドキュメント更新済み（本PBIファイルとrustdocは更新済みだが、`CHANGELOG.md`／`README.md`／`docs/` は本PBIの編集禁止対象のため未更新。手動QA項目: TTY実機での二重確認ウォークスルー）
