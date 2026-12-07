@@ -2,6 +2,81 @@ use crate::progress::ProgressReporter;
 use anyhow::Result;
 use std::path::PathBuf;
 
+/// Whether a process (family) is currently running: the 3-valued process
+/// guard (PBI 2026-12-06-05). `Running` / `Stopped` come from `pgrep -x`;
+/// `Unknown` is the fail-closed probe failure (pgrep missing from PATH,
+/// spawn error, timeout): every caller treats it like `Running` (skip +
+/// warn), never like `Stopped`.
+///
+/// The multi-name core is [`running_state_for`]; [`running_state`] is its
+/// exact-name wrapper, and the legacy `is_running` bool in `hint/detector`
+/// is the fail-closed projection (`Unknown` maps to `true`) for the bool
+/// surfaces that cannot change (`ProcessHint.running`, the library-caches
+/// / app-support running gates).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunningState {
+    Running,
+    Stopped,
+    Unknown,
+}
+
+impl RunningState {
+    /// True only when the probe proved the process absent. Both `Running`
+    /// and `Unknown` fail closed (the caller skips + warns).
+    pub(crate) fn is_proven_stopped(self) -> bool {
+        matches!(self, RunningState::Stopped)
+    }
+}
+
+/// How one process name proves an agent live (PBI 2026-12-06-05): an exact
+/// process-name match (`pgrep -x`: binaries, Helpers, child processes) or a
+/// full-command-line substring (`pgrep -f`: servers that exec through an
+/// interpreter, npx/uvx-launched agents whose argv carries the package while
+/// the process itself is `node`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessName<'a> {
+    Exact(&'a str),
+    LineContains(&'a str),
+}
+
+/// Multi-name probe (PBI 2026-12-06-05): `Running` when ANY name matches a
+/// live process (body name, Helper / child-process names, command-line
+/// substrings), `Unknown` when nothing matched but at least one probe
+/// failed, otherwise `Stopped`. An empty name list is `Stopped` (nothing to
+/// look for — the process-name-less entry case).
+pub(crate) fn running_state_for(
+    names: &[ProcessName],
+    runner: &dyn crate::command::CommandRunner,
+) -> RunningState {
+    let mut unknown = false;
+    for name in names {
+        let (flag, pattern) = match name {
+            ProcessName::Exact(n) => ("-x", *n),
+            ProcessName::LineContains(p) => ("-f", *p),
+        };
+        match runner.run("pgrep", &[flag, pattern]) {
+            Ok(output) if output.status.success() => return RunningState::Running,
+            Ok(_) => {}
+            Err(_) => unknown = true,
+        }
+    }
+    if unknown {
+        RunningState::Unknown
+    } else {
+        RunningState::Stopped
+    }
+}
+
+/// Exact-name multi-name probe: the [`running_state_for`] core with every
+/// name an [`ProcessName::Exact`].
+pub(crate) fn running_state(
+    names: &[&str],
+    runner: &dyn crate::command::CommandRunner,
+) -> RunningState {
+    let exact: Vec<ProcessName> = names.iter().copied().map(ProcessName::Exact).collect();
+    running_state_for(&exact, runner)
+}
+
 #[derive(Debug, Clone)]
 pub enum ScanStatus {
     /// Bytes available to reclaim.

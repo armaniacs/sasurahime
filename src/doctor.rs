@@ -1,5 +1,7 @@
 use std::path::Path;
 
+use crate::command::SystemCommandRunner;
+
 /// Paths that macOS Full Disk Access (FDA) gates. `read_dir` on each is the
 /// probe: the result is only whether the directory can be listed, never what
 /// it contains. Paths relative to HOME.
@@ -63,29 +65,65 @@ pub(crate) fn denied_paths(home: &Path) -> Vec<&'static str> {
         .collect()
 }
 
+/// The pgrep availability verdict (PBI 2026-12-06-05): every running guard
+/// in the codebase probes through `pgrep` (`hint/detector`,
+/// `cleaners/zed_agents`, `xcode`), and a missing/broken pgrep fails
+/// closed to `Unknown` (skip + warn) instead of deleting under a live app.
+/// `None` means process detection works; `Some` is the warning to show.
+///
+/// The unit under test is this pure mapping; `run` feeds it with the real
+/// `SystemCommandRunner.exists("pgrep")` PATH lookup (no spawn, so the
+/// check itself can never hang — the 30s `command.rs` timeout that bounds
+/// every real probe surfaces as `Unknown` at each call site, never here).
+pub(crate) fn pgrep_report(pgrep_available: bool) -> Option<&'static str> {
+    if pgrep_available {
+        None
+    } else {
+        Some(
+            "pgrep is not available on PATH: running-process checks fail closed \
+             to Unknown (running agents and app caches are skipped, never deleted). \
+             Install procps / fix PATH, then run `sasurahime doctor` again.",
+        )
+    }
+}
+
 /// Runs the `doctor` subcommand: reports protected paths that Full Disk
-/// Access gates, with granting instructions. Informational only: never
-/// changes any configuration.
+/// Access gates, with granting instructions, plus the pgrep availability
+/// the process guards depend on. Informational only: never changes any
+/// configuration.
 pub fn run(home: &Path) {
     println!("Checking Full Disk Access (FDA)...");
 
     let denied = denied_paths(home);
-    if denied.is_empty() {
+
+    println!("\nChecking process detection (pgrep)...");
+    let pgrep_warning = pgrep_report(crate::command::CommandRunner::exists(
+        &SystemCommandRunner,
+        "pgrep",
+    ));
+    match &pgrep_warning {
+        None => println!("pgrep is available."),
+        Some(w) => println!("Warning: {w}"),
+    }
+
+    if denied.is_empty() && pgrep_warning.is_none() {
         println!("No problems found: all protected paths are readable.");
         return;
     }
 
-    println!(
-        "\n{} path(s) could not be read because Full Disk Access is missing:",
-        denied.len()
-    );
-    for rel in &denied {
-        println!("  - ~/{rel}");
+    if !denied.is_empty() {
+        println!(
+            "\n{} path(s) could not be read because Full Disk Access is missing:",
+            denied.len()
+        );
+        for rel in &denied {
+            println!("  - ~/{rel}");
+        }
+        println!("\nTo fix this, grant Full Disk Access to your terminal app");
+        println!("(FDA is granted per parent process, not per command):");
+        println!("  System Settings > Privacy & Security > Full Disk Access");
+        println!("then restart the terminal and run `sasurahime doctor` again.");
     }
-    println!("\nTo fix this, grant Full Disk Access to your terminal app");
-    println!("(FDA is granted per parent process, not per command):");
-    println!("  System Settings > Privacy & Security > Full Disk Access");
-    println!("then restart the terminal and run `sasurahime doctor` again.");
 }
 
 #[cfg(test)]
@@ -166,5 +204,27 @@ mod tests {
         std::fs::create_dir_all(tmp.path().join("Library")).unwrap();
         std::fs::write(&mail, b"not a directory").unwrap();
         assert_eq!(probe_one(tmp.path(), "Library/Mail"), ProbeOutcome::Missing);
+    }
+
+    #[test]
+    fn pgrep_report_is_silent_when_pgrep_is_available() {
+        assert_eq!(pgrep_report(true), None);
+    }
+
+    #[test]
+    fn pgrep_report_warns_fail_closed_when_pgrep_is_missing() {
+        // PBI 2026-12-06-05: a missing pgrep is a warning naming the
+        // fail-closed Unknown behavior — never a silent pass, and worded so
+        // the E2E "no problems" pins ("No problems", no "could not be read")
+        // still hold on a clean machine.
+        let warning = pgrep_report(false).expect("a missing pgrep must warn");
+        assert!(
+            warning.contains("pgrep") && warning.contains("Unknown"),
+            "the warning must name pgrep and the Unknown state, got: {warning}"
+        );
+        assert!(
+            !warning.contains("could not be read"),
+            "the pgrep wording must not collide with the FDA wording, got: {warning}"
+        );
     }
 }

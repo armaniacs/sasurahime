@@ -26,3 +26,4 @@ pub mod rustup;
 pub mod uv;
 pub mod vm_swap;
 pub mod xcode;
+pub mod zed_agents;
