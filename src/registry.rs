@@ -349,6 +349,9 @@ define_cleaners! {
     ZedAgents : "zed-agents" => "Zed external agent runtimes (unused agents only, running agents skipped)";
     (|home, _config| cleaners::zed_agents::ZedAgentsCleaner::new(home, Box::new(SystemCommandRunner))),
 
+    VarfoldersClone : "varfolders-clone" => "Chrome code_sign_clone APFS-clone remnants (parents never deleted; skipped while Chrome runs)";
+    (|_home, _config| cleaners::varfolders_clone::VarfoldersCloneCleaner::from_env(Box::new(SystemCommandRunner))),
+
     ;
     Caches : "caches"
         => "Clean all generic caches (bun, go, pip, node-gyp, npm, yarn, pnpm)" ;
