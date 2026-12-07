@@ -21,10 +21,10 @@ Scenario: dirtyリポジトリは削除しない
 ```
 
 ## 受け入れ基準
-- [ ] `detect` が `.worktrees/*/target`（linked worktree列挙）と `$TMPDIR/**/target`（manifest組のみ）を検出する
-- [ ] `clean` 前に `git status --porcelain` と `git worktree list` で fail-closed ゲート（dirty/不明時はSkippedEntry）
-- [ ] 本体/` .git`/当日ログを消さない。`git worktree list` が実行後も無傷
-- [ ] `scan --json` に worktree か否かの注記が出る
+- [x] `detect` が `.worktrees/*/target`（linked worktree列挙）と `$TMPDIR/**/target`（manifest組のみ）を検出する（E2E `scan_detects_worktree_and_tmpdir_targets`＋`scan_json_lists_project_artifacts_as_pruneable`、単体 `enumerates_worktree_targets_beyond_max_depth`／`detects_tmpdir_targets_only_when_configured`／`worktree_targets_require_manifest_pairs_like_all_others`）
+- [x] `clean` 前に `git status --porcelain` と `git worktree list` で fail-closed ゲート（dirty/不明時はSkippedEntry）（E2E `clean_skips_dirty_worktree_but_removes_clean_checkout`、統合 `git_gate_skips_dirty_worktrees_fail_closed`／`git_gate_skips_when_git_is_unknown`／`git_gate_cleans_pristine_checkouts`）
+- [x] 本体/` .git`/当日ログを消さない。`git worktree list` が実行後も無傷（E2Eでbefore/after比較、`clean --dry-run`で`.git`非候補を確認。当日ログ＝recency保持は既存テスト＋`project_is_recent_ignores_a_fresh_git_file`で担保）
+- [ ] `scan --json` に worktree か否かの注記が出る → 未達。JSONスキーマ（`ScanJsonEntry`）は `src/scanner.rs` が所有し本PBIの編集対象外のため項目追加は不可。代替としてworktree注記は `selectable_items[].detail`（`"linked worktree"`、Web API経由の機械可読JSON）と `scan` Notesのadvisory文で提供し、単体 `selectable_items_note_linked_worktrees`＋E2E Notes assertionで検証済み。スキーマ拡張は別PBI化が必要。
 
 ## テスト戦略（t_wadaスタイル）
 ### E2Eテスト
@@ -60,7 +60,7 @@ ls .plan/archived/ | grep -i artifact
 - TUI（`sub_targets`）とWeb（`selectable_items`）の二重実装化（B6）。正規IDを一本化すること
 
 ## Definition of Done
-- [ ] 全BDDシナリオが自動テストとして実装されパスする
-- [ ] `cargo test` 緑、`cargo clippy -- -D warnings` 0、`cargo fmt --check` 通る
-- [ ] `git worktree list` 無傷の検証がE2Eにある
-- [ ] ドキュメント（SUPPORTED/HOWTO-ADD-target 影響あれば）更新済み
+- [x] 全BDDシナリオが自動テストとして実装されパスする（Scenario 1→E2E `scan_detects_worktree_and_tmpdir_targets`＋`scan_json_lists_project_artifacts_as_pruneable`、Scenario 2→E2E `clean_skips_dirty_worktree_but_removes_clean_checkout`＋統合6件）
+- [x] `cargo test` 緑、`cargo clippy -- -D warnings` 0、`cargo fmt --check` 通る（全50スイート緑＋e2e-gui緑で確認）
+- [x] `git worktree list` 無傷の検証がE2Eにある（before/after比較あり）
+- [ ] ドキュメント（SUPPORTED/HOWTO-ADD-target 影響あれば）更新済み → 未実施。`docs/` は本PBIの編集対象外のため更新不可。advisory文自体は「linked worktrees＋$TMPDIR＋git gate」対応済みなので、ドキュメント更新は別途 maintainer 対応が必要。
