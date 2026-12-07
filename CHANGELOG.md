@@ -31,6 +31,11 @@ All notable changes to sasurahime will be documented in this file. The format is
   directories (pyvenv.cfg-paired) are detected as project artifacts and
   removed before `uv cache prune --force` runs, plus a `Mozilla.sccache`
   target for the browser-build cache remnants.
+- **Partial deletion for AI tools.** Kilo keeps its database, storage and
+  credentials while only `indexing`/`snapshot` caches are removed, and
+  LM Studio keeps conversations and settings while `extensions`/`models`
+  are candidates (full wipe needs explicit approval). Both fail closed
+  while their processes run.
 
 ### Fixed
 
