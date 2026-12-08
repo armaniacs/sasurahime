@@ -49,6 +49,8 @@
 | `NeedsOptIn` | flag unlocks | auto `[policy] include_manual` (Moderate only); all `--include-manual` |
 | `NeedsExplicitSelection` | explicit `clean <target>` or TUI only | `--yes` leftovers with bytes |
 
+- Safe + quits asymmetry (kept by design): registry flows (`auto` / `clean all`) would run a Safe quit-based target, `--yes` never decides a quit; no Safe+quits cleaner exists today (only `hints`, Moderate, quits per `src/hint/cleaner.rs:419`), so nothing is changed.
+
 ## 5. Exit code table
 
 | Entry | Condition | Exit |
