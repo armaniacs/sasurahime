@@ -358,6 +358,18 @@ define_cleaners! {
     Lmstudio : "lmstudio" => "LM Studio partial wipe (extensions, models, .internal; conversations and settings kept)";
     (|home, _config| cleaners::lmstudio::LmstudioCleaner::new(home, Box::new(SystemCommandRunner))),
 
+    Aerials : "aerials" => "macOS wallpaper videos (videos only; re-downloads unless wallpaper changed)";
+    (|home, _config| cleaners::large_manual::LargeManualCleaner::aerials(home, Box::new(SystemCommandRunner))),
+
+    ClaudeVm : "claude-vm" => "Claude VM bundles (~/.claude/vm_bundles only; settings kept)";
+    (|home, _config| cleaners::large_manual::LargeManualCleaner::claude_vm(home, Box::new(SystemCommandRunner))),
+
+    CodeWebstorage : "code-webstorage" => "VS Code WebStorage (WebStorage only; settings and extensions kept)";
+    (|home, _config| cleaners::large_manual::LargeManualCleaner::code_webstorage(home, Box::new(SystemCommandRunner))),
+
+    OnnxModels : "onnx-models" => "ONNX model files (~/.cache/onnx/models only)";
+    (|home, _config| cleaners::large_manual::LargeManualCleaner::onnx_models(home, Box::new(SystemCommandRunner))),
+
     VarfoldersClone : "varfolders-clone" => "Chrome code_sign_clone APFS-clone remnants (parents never deleted; skipped while Chrome runs)";
     (|_home, _config| cleaners::varfolders_clone::VarfoldersCloneCleaner::from_env(Box::new(SystemCommandRunner))),
 
