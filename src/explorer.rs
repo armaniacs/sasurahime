@@ -85,7 +85,7 @@ pub static MANAGED_PATTERNS: &[ManagedPattern] = &[
         clean_target: "sbt",
     },
     ManagedPattern {
-        path_pattern: "~/.local/share/pre-commit",
+        path_pattern: "~/.cache/pre-commit",
         clean_target: "pre-commit",
     },
 ];
@@ -99,7 +99,14 @@ pub struct ExploreEntry {
     pub size: u64,
     /// `Some("brew")` when a registered cleaner owns this path; `None` otherwise.
     pub managed: Option<&'static str>,
+    /// None = 第1階層、Some(parent_bytes) = 第2階層 (「親の39%」表示用)。
+    pub parent_size: Option<u64>,
 }
+
+/// 第2層の対象子名 (3系統6名で固定)。
+const SECOND_LAYER_NAMES: [&str; 6] = ["logs", "log", "cache", "caches", "tmp", "temp"];
+/// 100MiB (specで固定したバイト数)。
+const SECOND_LAYER_MIN_BYTES: u64 = 104_857_600;
 
 pub struct ExploreOptions {
     /// Directories to scan (first level only).
@@ -109,13 +116,21 @@ pub struct ExploreOptions {
     pub dry_run: bool,
 }
 
-/// Returns the four default roots expanded from `home`.
+/// XDG-aware roots: Apple 2件は固定、残り3件は env 解決する。
+/// 不正値は `safety::resolve_env_dir` が警告の上で既定にフォールバックする。
 pub fn default_roots(home: &Path) -> Vec<PathBuf> {
+    let cache =
+        crate::safety::resolve_env_dir("XDG_CACHE_HOME", "", home.join(".cache"), "explore");
+    let data =
+        crate::safety::resolve_env_dir("XDG_DATA_HOME", "", home.join(".local/share"), "explore");
+    let state =
+        crate::safety::resolve_env_dir("XDG_STATE_HOME", "", home.join(".local/state"), "explore");
     vec![
         home.join("Library/Application Support"),
         home.join("Library/Caches"),
-        home.join(".cache"),
-        home.join(".local/share"),
+        cache,
+        data,
+        state,
     ]
 }
 
@@ -132,10 +147,87 @@ pub fn preset_roots(home: &Path, preset: &str) -> Option<Vec<PathBuf>> {
     }
 }
 
-/// Returns `Some(clean_target)` if `path` matches a managed pattern, else `None`.
-fn is_managed(path: &Path, home: &Path) -> Option<&'static str> {
-    for pat in MANAGED_PATTERNS {
-        let expanded = Config::expand_tilde(pat.path_pattern, home);
+/// Env-resolved XDG bases for one scan. Resolved once per scan — not per
+/// entry — so an invalid var warns once per scan instead of once per entry.
+struct ScanBases {
+    cache: PathBuf,
+    data: PathBuf,
+    state: PathBuf,
+}
+
+impl ScanBases {
+    fn resolve(home: &Path) -> Self {
+        Self {
+            cache: crate::safety::resolve_env_dir(
+                "XDG_CACHE_HOME",
+                "",
+                home.join(".cache"),
+                "explore",
+            ),
+            data: crate::safety::resolve_env_dir(
+                "XDG_DATA_HOME",
+                "",
+                home.join(".local/share"),
+                "explore",
+            ),
+            state: crate::safety::resolve_env_dir(
+                "XDG_STATE_HOME",
+                "",
+                home.join(".local/state"),
+                "explore",
+            ),
+        }
+    }
+
+    fn base_for(&self, var: &str) -> &PathBuf {
+        match var {
+            "XDG_CACHE_HOME" => &self.cache,
+            "XDG_DATA_HOME" => &self.data,
+            _ => &self.state,
+        }
+    }
+}
+
+/// One XDG-aware candidate list for a managed pattern: the default path plus
+/// the XDG-resolved equivalent when the pattern lives under a resolved prefix.
+/// XDG_* が未設定・不正なら長さ1 = 既定のみ (resolve_env_dir が既定に
+/// フォールバックし、重複排除で1件になる)。
+fn xdg_candidates_for_with_bases(pattern: &str, home: &Path, bases: &ScanBases) -> Vec<PathBuf> {
+    let default = Config::expand_tilde(pattern, home);
+    // (tilde prefix, env var)
+    let table: &[(&str, &str)] = &[
+        ("~/.cache", "XDG_CACHE_HOME"),
+        ("~/.local/share", "XDG_DATA_HOME"),
+        ("~/.local/state", "XDG_STATE_HOME"),
+    ];
+    for (prefix, var) in table {
+        let Some(after) = pattern.strip_prefix(prefix) else {
+            continue;
+        };
+        // prefix 直後は "" (完全一致) か "/..." のみ有効 ("~/.cache2" 等の誤爆防止)。
+        let Some(rest) = after
+            .strip_prefix('/')
+            .or(if after.is_empty() { Some("") } else { None })
+        else {
+            continue;
+        };
+        let base = bases.base_for(var).clone();
+        let resolved = if rest.is_empty() {
+            base
+        } else {
+            base.join(rest)
+        };
+        if resolved == default {
+            return vec![default];
+        }
+        return vec![default, resolved];
+    }
+    vec![default]
+}
+
+/// 現行の exact / prefix-glob 判定を候補パス列のいずれかに適用する。
+fn matches_managed_pattern(pat: &ManagedPattern, candidates: &[PathBuf], path: &Path) -> bool {
+    for expanded in candidates {
         if pat.path_pattern.ends_with('*') {
             let Some(prefix_dir) = expanded.parent() else {
                 continue;
@@ -148,13 +240,41 @@ fn is_managed(path: &Path, home: &Path) -> Option<&'static str> {
                 continue;
             };
             if path.parent() == Some(prefix_dir) && name.starts_with(stem) {
-                return Some(pat.clean_target);
+                return true;
             }
-        } else if path == expanded {
+        } else if path == *expanded {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `Some(clean_target)` if `path` matches a managed pattern, else `None`.
+/// 既定パスとXDG解決後パスの両方にマッチさせる (dual-match)。
+/// Scan path resolves bases once; this wrapper exists for unit tests.
+#[cfg(test)]
+fn is_managed(path: &Path, home: &Path) -> Option<&'static str> {
+    is_managed_with_bases(path, home, &ScanBases::resolve(home))
+}
+
+fn is_managed_with_bases(path: &Path, home: &Path, bases: &ScanBases) -> Option<&'static str> {
+    for pat in MANAGED_PATTERNS {
+        if matches_managed_pattern(
+            pat,
+            &xdg_candidates_for_with_bases(pat.path_pattern, home, bases),
+            path,
+        ) {
             return Some(pat.clean_target);
         }
     }
     None
+}
+
+/// `true` when `root` is the resolved DATA or STATE dir (second-layer scope).
+/// 判定は「root が data_dir/state_dir と等しいか」で行う (home.join ではなく
+/// default_roots と同じ resolve 済みパスと比較すること)。
+fn is_data_or_state_root_with_bases(root: &Path, bases: &ScanBases) -> bool {
+    root == bases.data || root == bases.state
 }
 
 /// Collects all first-level entries across `roots`, invoking `on_entry` after
@@ -173,25 +293,56 @@ where
             continue;
         };
         for entry in rd.flatten() {
-            candidates.push(entry.path());
+            candidates.push((root.clone(), entry.path()));
         }
     }
     let total = candidates.len();
     let mut total_bytes: u64 = 0;
     let mut entries = Vec::new();
-    for (idx, path) in candidates.into_iter().enumerate() {
+    // XDG bases are resolved once per scan (not per entry): invalid vars
+    // warn once per scan instead of once per entry.
+    let bases = ScanBases::resolve(home);
+    for (idx, (root, path)) in candidates.into_iter().enumerate() {
         let size = dir_size(&path);
         total_bytes = total_bytes.saturating_add(size);
         on_entry(&path, size, idx + 1, total, total_bytes);
         if size == 0 {
             continue;
         }
-        let managed = is_managed(&path, home);
+        let managed = is_managed_with_bases(&path, home, &bases);
         entries.push(ExploreEntry {
-            path,
+            path: path.clone(),
             size,
             managed,
+            parent_size: None,
         });
+        // roots が解決後のDATA/STATEディレクトリ配下のときだけ第2層を見る。
+        if is_data_or_state_root_with_bases(&root, &bases) {
+            for name in SECOND_LAYER_NAMES {
+                let child = path.join(name);
+                if !child.is_dir() {
+                    continue;
+                }
+                let child_size = dir_size(&child);
+                if child_size == 0 {
+                    continue;
+                }
+                let big_enough = child_size >= SECOND_LAYER_MIN_BYTES
+                    || (size > 0 && child_size.saturating_mul(100) >= size.saturating_mul(30));
+                if !big_enough {
+                    continue;
+                }
+                let child_managed = is_managed_with_bases(&child, home, &bases).or(managed);
+                // 子は on_entry には報告しない (total は事後的に増えるため。
+                // entries への追加のみ行い、SSE の monotonic 性を壊さない)。
+                entries.push(ExploreEntry {
+                    path: child,
+                    size: child_size,
+                    managed: child_managed,
+                    parent_size: Some(size),
+                });
+            }
+        }
     }
     entries
 }
@@ -253,6 +404,7 @@ pub(crate) fn display_path_for(path: &Path, home: &Path) -> String {
 }
 
 fn print_managed_table(entries: &[ExploreEntry], home: &Path) {
+    println!("※ 親は合計のまま。子の行は内訳の再掲です。");
     let mut table = Table::new();
     if crate::format::use_unicode() {
         table.load_style(UTF8_FULL);
@@ -262,12 +414,17 @@ fn print_managed_table(entries: &[ExploreEntry], home: &Path) {
     table.set_header(vec!["Path", "Size", "Clean with"]);
     for e in entries {
         let cmd = format!("sasurahime clean {}", e.managed.unwrap_or("-"));
-        table.add_row(vec![display_path(&e.path, home), format_bytes(e.size), cmd]);
+        table.add_row(vec![
+            display_path_indented(e, home),
+            format_bytes(e.size),
+            cmd,
+        ]);
     }
     println!("{table}");
 }
 
 fn print_unmanaged_table(entries: &[ExploreEntry], home: &Path) {
+    println!("※ 親は合計のまま。子の行は内訳の再掲です。");
     let mut table = Table::new();
     if crate::format::use_unicode() {
         table.load_style(UTF8_FULL);
@@ -276,9 +433,33 @@ fn print_unmanaged_table(entries: &[ExploreEntry], home: &Path) {
     }
     table.set_header(vec!["Path", "Size"]);
     for e in entries {
-        table.add_row(vec![display_path(&e.path, home), format_bytes(e.size)]);
+        table.add_row(vec![display_path_indented(e, home), format_bytes(e.size)]);
     }
     println!("{table}");
+}
+
+/// 第2層 (`parent_size.is_some()`) の表示: ファイル名部分だけを `↳ {name}` に
+/// 置き換え、末尾に `(親の{percent}%)` を付ける。`parent_size == 0` のときは
+/// 割合を付けない (ゼロ除算回避)。
+fn display_path_indented(entry: &ExploreEntry, home: &Path) -> String {
+    let base = display_path(&entry.path, home);
+    let Some(parent_size) = entry.parent_size else {
+        return base;
+    };
+    let name = entry
+        .path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("?");
+    let indented = match base.rsplit_once('/') {
+        Some((dir, _)) => format!("{dir}/↳ {name}"),
+        None => format!("↳ {name}"),
+    };
+    if parent_size == 0 {
+        return indented;
+    }
+    let percent = entry.size.saturating_mul(100) / parent_size;
+    format!("{indented} (親の{percent}%)")
 }
 
 /// Runs `open "<path>"` via `std::process::Command`. macOS-only; not unit-tested.
@@ -438,6 +619,7 @@ mod tests {
             path: PathBuf::from("/fake"),
             size,
             managed: None,
+            parent_size: None,
         }
     }
 
@@ -471,6 +653,91 @@ mod tests {
         assert_eq!(is_managed(&path, &home), Some("brew"));
     }
 
+    // ── Task 1: pre-commit fix + XDG dual-match ─────────────────────────────
+
+    #[test]
+    fn is_managed_pre_commit_matches_cache_not_share() {
+        // pre-commit 掃除側は ~/.cache/pre-commit (XDG_CACHE準拠): 探索側も
+        // そちらに一致し、旧 ~/.local/share/pre-commit には誤マッチしない。
+        let _lock = crate::context::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let home = PathBuf::from("/Users/test");
+        assert_eq!(
+            is_managed(&home.join(".cache/pre-commit"), &home),
+            Some("pre-commit")
+        );
+        assert_eq!(
+            is_managed(&home.join(".local/share/pre-commit"), &home),
+            None
+        );
+    }
+
+    #[test]
+    fn is_managed_follows_xdg_cache_home_override() {
+        // XDG_CACHE_HOME 上書き時に uv 判定が追従し、既定パスにも一致し続ける。
+        let _lock = crate::context::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let home = PathBuf::from("/Users/test");
+        let custom = PathBuf::from("/Users/test/custom-cache");
+        let _g = crate::test_helpers::EnvGuard::set("XDG_CACHE_HOME", custom.to_str().unwrap());
+        assert_eq!(
+            is_managed(&custom.join("uv"), &home),
+            Some("uv"),
+            "XDG解決後の uv に一致すること"
+        );
+        assert_eq!(
+            is_managed(&home.join(".cache/uv"), &home),
+            Some("uv"),
+            "既定パスにも一致し続けること (dual-match)"
+        );
+        // XDG配下の未知ツールは unmanaged のまま。
+        assert_eq!(is_managed(&custom.join("some-random-tool"), &home), None);
+    }
+
+    #[test]
+    fn is_managed_ignores_unsafe_xdg_value_without_widening_scope() {
+        // XDG_DATA_HOME=/ 等の不正値は警告の上で既定にフォールバックし、
+        // スキャン範囲を拡大しない: "/" 直下は managed にならない。
+        let _lock = crate::context::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let home = PathBuf::from("/Users/test");
+        let _g = crate::test_helpers::EnvGuard::set("XDG_DATA_HOME", "/");
+        assert_eq!(
+            is_managed(&home.join(".local/share/mise"), &home),
+            Some("mise"),
+            "不正値は既定にフォールバックすること"
+        );
+        assert_eq!(
+            is_managed(&PathBuf::from("/mise"), &home),
+            None,
+            "不正値がスコープを拡大してはならない"
+        );
+    }
+
+    #[test]
+    fn default_roots_follows_xdg_cache_home_override() {
+        // XDG_CACHE_HOME 上書き時に roots が追従する (spec §3 テスト7)。
+        let _lock = crate::context::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path();
+        let custom = tmp.path().join("custom-cache");
+        let _g1 = crate::test_helpers::EnvGuard::set("XDG_CACHE_HOME", custom.to_str().unwrap());
+        let _g2 = crate::test_helpers::EnvGuard::set("XDG_DATA_HOME", "");
+        let _g3 = crate::test_helpers::EnvGuard::set("XDG_STATE_HOME", "");
+        let roots = super::default_roots(home);
+        assert_eq!(roots.len(), 5);
+        assert!(
+            roots.contains(&custom),
+            "解決後のCACHEがrootsに含まれること"
+        );
+        assert!(!roots.contains(&home.join(".cache")));
+    }
+
     #[test]
     fn is_managed_playwright_exact_prefix_not_matched() {
         // "ms-playwright" itself (without suffix) should NOT match "ms-playwright*"
@@ -492,14 +759,39 @@ mod tests {
     }
 
     #[test]
-    fn default_roots_contains_all_four() {
+    fn default_roots_has_five_with_state_and_respects_xdg() {
+        let _lock = crate::context::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path();
+        let _g1 = crate::test_helpers::EnvGuard::set("XDG_CACHE_HOME", "");
+        let _g2 = crate::test_helpers::EnvGuard::set("XDG_DATA_HOME", "");
+        let _g3 = crate::test_helpers::EnvGuard::set("XDG_STATE_HOME", "");
+        // NOTE: EnvGuard はこのリポジトリの既存テストヘルパー。
+        let roots = super::default_roots(home);
+        assert_eq!(roots.len(), 5);
+        assert!(roots.contains(&home.join("Library/Application Support")));
+        assert!(roots.contains(&home.join("Library/Caches")));
+        assert!(roots.contains(&home.join(".cache")));
+        assert!(roots.contains(&home.join(".local/share")));
+        assert!(roots.contains(&home.join(".local/state")));
+    }
+
+    #[test]
+    fn default_roots_contains_all_five() {
         let home = PathBuf::from("/Users/test");
         let roots = default_roots(&home);
-        assert_eq!(roots.len(), 4);
+        assert_eq!(roots.len(), 5);
     }
 
     #[test]
     fn preset_roots_maps_known_presets_and_rejects_unknown() {
+        // default_roots は env 解決する (Task 1): 比較の両辺が同一 env を
+        // 見るよう TEST_LOCK で直列化する。
+        let _lock = crate::context::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let home = PathBuf::from("/Users/test");
         assert_eq!(preset_roots(&home, "default"), Some(default_roots(&home)));
         assert_eq!(preset_roots(&home, "home"), Some(vec![home.clone()]));
@@ -690,6 +982,87 @@ mod tests {
         let (managed, unmanaged) = explore_results(home.path(), &opts);
         assert!(managed.is_empty());
         assert!(unmanaged.is_empty());
+    }
+
+    // ── Task 2: conditional second layer (DATA/STATE children) ───────────
+
+    #[test]
+    fn second_layer_expands_large_logs_and_skips_tiny_tmp() {
+        // is_data_or_state_root reads XDG_* env: pin env so the test is
+        // deterministic regardless of the ambient environment.
+        let _lock = crate::context::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let _g1 = crate::test_helpers::EnvGuard::set("XDG_DATA_HOME", "");
+        let _g2 = crate::test_helpers::EnvGuard::set("XDG_STATE_HOME", "");
+        let home = tempfile::TempDir::new().unwrap();
+        let tool = home.path().join(".local/share/bigtool");
+        std::fs::create_dir_all(tool.join("logs")).unwrap();
+        std::fs::create_dir_all(tool.join("tmp")).unwrap();
+        // logs は 100MiB 以上にするためスパースではなく実データを書くのは重いので、
+        // このテストではしきい値の「親の30%」側で引っかかるよう小さめ構成にする:
+        // 親全体に対する子の割合ロジックは同じ関数を通る。
+        //
+        // NOTE: dir_size は st_blocks×512 (物理ブロック) で測るため、端数サイズは
+        // ブロック単位に切り上がる。親に対する logs の比率を確実に30%以上、
+        // tmp の比率を確実に30%未満にするよう、親本体 (main.bin) を logs と同規模
+        // (100KiB) にして tmp (1B) との差をつける。
+        std::fs::write(tool.join("logs/big.bin"), vec![7u8; 102_400]).unwrap();
+        std::fs::write(tool.join("tmp/tiny"), b"x").unwrap();
+        std::fs::write(tool.join("main.bin"), vec![8u8; 102_400]).unwrap();
+        let opts = super::ExploreOptions {
+            roots: vec![home.path().join(".local/share")],
+            top: None,
+            dry_run: false,
+        };
+        let (managed, unmanaged) = super::explore_results(home.path(), &opts);
+        let all: Vec<_> = managed.iter().chain(unmanaged.iter()).collect();
+        let child = all.iter().find(|e| e.path.ends_with("bigtool/logs"));
+        assert!(child.is_some(), "大きい logs は別行になること");
+        assert_eq!(
+            child.unwrap().parent_size,
+            Some(
+                all.iter()
+                    .find(|e| e.path.ends_with("bigtool"))
+                    .map(|e| e.size)
+                    .unwrap_or(0)
+            )
+        );
+        assert!(
+            all.iter().all(|e| !e.path.ends_with("bigtool/tmp")),
+            "小さい tmp は省略されること"
+        );
+    }
+
+    #[test]
+    fn second_layer_ignored_outside_data_state_roots() {
+        // `.cache/*` と `Library/*` は対象外: 子が親の30%以上でも別行にしない。
+        let _lock = crate::context::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let _g1 = crate::test_helpers::EnvGuard::set("XDG_CACHE_HOME", "");
+        let _g2 = crate::test_helpers::EnvGuard::set("XDG_DATA_HOME", "");
+        let _g3 = crate::test_helpers::EnvGuard::set("XDG_STATE_HOME", "");
+        let home = tempfile::TempDir::new().unwrap();
+        let tool = home.path().join(".cache/bigtool");
+        std::fs::create_dir_all(tool.join("logs")).unwrap();
+        std::fs::write(tool.join("logs/big.bin"), vec![7u8; 102_400]).unwrap();
+        std::fs::write(tool.join("main.bin"), vec![8u8; 1024]).unwrap();
+        let opts = super::ExploreOptions {
+            roots: vec![home.path().join(".cache")],
+            top: None,
+            dry_run: false,
+        };
+        let (managed, unmanaged) = super::explore_results(home.path(), &opts);
+        let all: Vec<_> = managed.iter().chain(unmanaged.iter()).collect();
+        assert!(
+            all.iter().all(|e| !e.path.ends_with("bigtool/logs")),
+            "CACHE配下では第2層を展開しないこと"
+        );
+        assert!(
+            all.iter().any(|e| e.path.ends_with("bigtool")),
+            "親行自体は残ること"
+        );
     }
 
     // ── PBI-50: the in-process seam for managed entries ────────────────────

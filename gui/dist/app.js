@@ -901,6 +901,36 @@ function buildRevealButton(absPath) {
   return btn;
 }
 
+// 第2層 (parentSizeBytes が Some) の表示: ファイル名部分だけを `↳ {name}` に
+// 置き換え、末尾に `(親の{percent}%)` を付ける。parent が 0/欠損のときは割合なし。
+// TUI (`src/explorer.rs` の display_path_indented) と同じ式にする。
+function exploreChildLabel(pathStr, sizeBytes, parentSize) {
+  const name = pathStr.includes("/") ? pathStr.slice(pathStr.lastIndexOf("/") + 1) : pathStr;
+  const dir = pathStr.includes("/") ? pathStr.slice(0, pathStr.lastIndexOf("/")) : "";
+  const indented = dir ? `${dir}/↳ ${name}` : `↳ ${name}`;
+  if (!parentSize) {
+    return indented;
+  }
+  const percent = Math.floor(((Number(sizeBytes) || 0) * 100) / parentSize);
+  return `${indented} (親の${percent}%)`;
+}
+
+function exploreParentSizeOf(item) {
+  if (!item) {
+    return null;
+  }
+  const v = item.parentSizeBytes ?? item.parent_size_bytes;
+  return typeof v === "number" && Number.isFinite(v) ? v : null;
+}
+
+function exploreShownPath(item) {
+  const pathStr = String((item && item.displayPath) || "");
+  const parentSize = exploreParentSizeOf(item);
+  return parentSize !== null
+    ? exploreChildLabel(pathStr, item && item.sizeBytes, parentSize)
+    : pathStr;
+}
+
 function buildExploreUnmanagedRow(item) {
   const tr = document.createElement("tr");
 
@@ -924,7 +954,7 @@ function buildExploreUnmanagedRow(item) {
   tr.appendChild(checkCell);
 
   const pathCell = el("td", "", "cell-name");
-  pathCell.appendChild(el("div", item.displayPath, "cell-name"));
+  pathCell.appendChild(el("div", exploreShownPath(item), "cell-name"));
   const badges = el("div", "", "explore-path-badges");
   badges.appendChild(el("span", "未管理", "status status-warn"));
   pathCell.appendChild(badges);
@@ -942,7 +972,7 @@ function buildExploreManagedRow(item) {
   const tr = document.createElement("tr");
 
   const pathCell = el("td", "", "cell-name");
-  pathCell.appendChild(el("div", item.displayPath, "cell-name"));
+  pathCell.appendChild(el("div", exploreShownPath(item), "cell-name"));
   const badges = el("div", "", "explore-path-badges");
   badges.appendChild(el("span", "管理対象", "status status-ok"));
   if (item.managedTarget) {

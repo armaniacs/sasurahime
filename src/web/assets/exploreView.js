@@ -34,6 +34,28 @@ let exploreBusyClean = false;
 let exploreNoticeMsg = "";
 let exploreErrorMsg = "";
 
+// 第2層 (parent_size_bytes が Some) の表示: ファイル名部分だけを `↳ {name}` に
+// 置き換え、末尾に `(親の{percent}%)` を付ける。parent が 0/欠損のときは割合なし。
+// TUI (`explorer.rs` の display_path_indented) と同じ式にする。
+export function exploreChildLabel(pathStr, sizeBytes, parentSize) {
+  const name = pathStr.includes("/") ? pathStr.slice(pathStr.lastIndexOf("/") + 1) : pathStr;
+  const dir = pathStr.includes("/") ? pathStr.slice(0, pathStr.lastIndexOf("/")) : "";
+  const indented = dir ? `${dir}/↳ ${name}` : `↳ ${name}`;
+  if (!parentSize) {
+    return indented;
+  }
+  const percent = Math.floor(((Number(sizeBytes) || 0) * 100) / parentSize);
+  return `${indented} (親の${percent}%)`;
+}
+
+export function exploreParentSizeOf(item) {
+  if (!item) {
+    return null;
+  }
+  const v = item.parent_size_bytes ?? item.parentSizeBytes;
+  return typeof v === "number" && Number.isFinite(v) ? v : null;
+}
+
 export function resetExploreState() {
   explorePreset = "default";
   exploreResultsData = null;
@@ -724,6 +746,8 @@ function renderExploreUnmanagedSection(root, unmanaged, busy) {
 
   const rows = sorted.map((item) => {
     const pathStr = String((item && item.display_path) || "");
+    const parentSize = exploreParentSizeOf(item);
+    const shownPath = parentSize !== null ? exploreChildLabel(pathStr, item && item.size_bytes, parentSize) : pathStr;
     const cbTd = tdCheckbox(
       exploreSelectedPaths.has(pathStr),
       frozenMode || busy,
@@ -745,7 +769,7 @@ function renderExploreUnmanagedSection(root, unmanaged, busy) {
 
     const pathTd = document.createElement("td");
     const pathWrap = el("div", null, "explore-path-cell");
-    pathWrap.appendChild(el("code", pathStr));
+    pathWrap.appendChild(el("code", shownPath));
     pathWrap.appendChild(el("span", T.exploreBadgeUnmanaged, "badge badge-warn target-badge"));
     pathTd.appendChild(pathWrap);
 
@@ -792,10 +816,12 @@ function renderExploreManagedSection(root, managed, busy) {
   const rows = sorted.map((item) => {
     const pathStr = String((item && item.display_path) || "");
     const targetName = item && item.managed_target ? String(item.managed_target) : "";
+    const parentSize = exploreParentSizeOf(item);
+    const shownPath = parentSize !== null ? exploreChildLabel(pathStr, item && item.size_bytes, parentSize) : pathStr;
 
     const pathTd = document.createElement("td");
     const pathWrap = el("div", null, "explore-path-cell");
-    pathWrap.appendChild(el("code", pathStr));
+    pathWrap.appendChild(el("code", shownPath));
     pathWrap.appendChild(el("span", T.exploreBadgeManaged, "badge badge-ok target-badge"));
     if (targetName) {
       pathWrap.appendChild(el("span", targetName, "status status-info target-badge"));

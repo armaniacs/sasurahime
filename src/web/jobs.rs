@@ -852,6 +852,8 @@ pub struct ExploreItemView {
     pub abs_path: PathBuf,
     pub size_bytes: u64,
     pub managed_target: Option<String>,
+    /// None = 第1階層、Some = 第2階層の親サイズ。
+    pub parent_size_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
@@ -1609,12 +1611,14 @@ mod tests {
             abs_path: PathBuf::from("/Users/alice/.cache/uv"),
             size_bytes: 1024,
             managed_target: Some("uv".to_string()),
+            parent_size_bytes: None,
         }];
         let unmanaged = vec![ExploreItemView {
             display_path: "~/.cache/huge".to_string(),
             abs_path: PathBuf::from("/Users/alice/.cache/huge"),
             size_bytes: 4096,
             managed_target: None,
+            parent_size_bytes: None,
         }];
         ex.finish_run(managed, unmanaged, 1700000000);
         assert!(!ex.active);

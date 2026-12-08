@@ -663,6 +663,19 @@ mod tests {
     }
 
     #[test]
+    fn explore_item_views_carry_parent_size() {
+        let home = std::path::PathBuf::from("/Users/test");
+        let entries = vec![crate::explorer::ExploreEntry {
+            path: home.join(".local/share/bigtool/logs"),
+            size: 100,
+            managed: None,
+            parent_size: Some(200),
+        }];
+        let views = crate::web::api::to_explore_item_views(entries, &home);
+        assert_eq!(views[0].parent_size_bytes, Some(200));
+    }
+
+    #[test]
     fn views_doctor_and_explore_map() {
         let tmp = tempfile::TempDir::new().unwrap();
         let state = test_state_in(&tmp);

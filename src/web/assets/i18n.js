@@ -78,7 +78,7 @@ export const T = {
   doctorEmpty: "問題は見つかりませんでした。",
   exploreEmpty: "探索パターンがありません。",
   exploreRootLabel: "探索ルート",
-  explorePresetDefault: "標準ルート (Application Support / Caches / .cache / .local/share)",
+  explorePresetDefault: "標準ルート (Application Support / Caches / .cache / .local/share / .local/state)",
   explorePresetHome: "ホーム (~)",
   explorePresetLibrary: "ライブラリ (~/Library)",
   explorePresetCaches: "キャッシュ (~/Library/Caches, ~/.cache)",
