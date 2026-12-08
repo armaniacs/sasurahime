@@ -7,11 +7,14 @@
 //!   the walk yields what it can read and finishes normally);
 //! * an optional `max_depth` bounds how deep the walk descends.
 //!
+//! Sizing stays with [`format::dir_size`](crate::format::dir_size) — the
+//! single byte-count implementation (round-14 unification; the seam only
+//! yields entries).
+//!
 //! Migration completed in round 13: all five `WalkDir` sites (mise,
 //! project_artifacts, retention_generations, sccache, varfolders_clone)
 //! route via [`walk_entries`](crate::walker::walk_entries); see their parity goldens.
 
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 /// Builds the shared traversal with the pinned policy: symlinks are
@@ -46,18 +49,6 @@ pub fn walk_files(root: &Path, max_depth: Option<usize>) -> Vec<walkdir::DirEntr
         .into_iter()
         .filter(|e| e.file_type().is_file())
         .collect()
-}
-
-/// Total physical disk usage in bytes via the shared seam
-/// (`st_blocks × 512`, like `du`). Byte-identical to
-/// [`crate::format::dir_size`] on the same tree; returns 0 when the
-/// path does not exist or cannot be read.
-pub fn dir_size(root: &Path) -> u64 {
-    walk_files(root, None)
-        .iter()
-        .filter_map(|e| e.metadata().ok())
-        .map(|m| m.blocks() * 512)
-        .sum()
 }
 
 #[cfg(test)]
@@ -125,7 +116,6 @@ mod tests {
         // WalkDir reports the root failure as one skipped entry.
         assert!(walk_entries(Path::new("/nonexistent/path/12345"), None).is_empty());
         assert!(walk_files(Path::new("/nonexistent/path/12345"), None).is_empty());
-        assert_eq!(dir_size(Path::new("/nonexistent/path/12345")), 0);
 
         // An unreadable subtree must not abort the rest of the walk.
         let tmp = fixture_tree();
@@ -171,21 +161,6 @@ mod tests {
         assert!(
             full.iter().any(|p| p.ends_with("sub/deep/bottom.bin")),
             "unbounded walk reaches the bottom: {full:?}"
-        );
-    }
-
-    #[test]
-    fn dir_size_matches_format_dir_size_on_fixture() {
-        let tmp = fixture_tree();
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(tmp.path().join("sub"), tmp.path().join("link_to_sub"))
-                .unwrap();
-        }
-        assert_eq!(
-            dir_size(tmp.path()),
-            crate::format::dir_size(tmp.path()),
-            "walker size must be byte-identical to format::dir_size"
         );
     }
 }
