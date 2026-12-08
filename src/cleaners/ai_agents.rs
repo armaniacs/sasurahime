@@ -489,6 +489,12 @@ pub fn scan_sessions(
     now: SystemTime,
     keep_days: u32,
 ) -> Vec<SessionCandidate> {
+    // Rows without a session shape use "__unused__" as the projects dir
+    // (see OPENCODE_SHAPES): without this guard a literal directory of
+    // that name holding an aged jsonl would become a deletion candidate.
+    if agent.shapes.projects_dir == "__unused__" {
+        return vec![];
+    };
     let projects = root.join(agent.shapes.projects_dir);
     let Ok(encoded_dirs) = fs::read_dir(&projects) else {
         return vec![];
@@ -1060,14 +1066,19 @@ impl Cleaner for AiAgentsCleaner {
             });
         }
         for s in sessions {
+            // Sessions are never preselected, but the hold still reports:
+            // the first future row that pairs sessions with liveness must
+            // not silently misreport them as safe (kilo's row emits none
+            // today, so this only fires when that changes).
+            let held = kilo_held && is_kilo_id(&s.id);
             items.push(SelectableItem {
                 detail: Some(s.id.clone()),
                 id: s.id.clone(),
                 label: s.uuid,
                 size_bytes: Some(s.size),
                 default_selected: false,
-                running: false,
-                warning: None,
+                running: held,
+                warning: held.then(|| kilo_hold_reason(kilo_state)),
             });
         }
         Ok(items)
@@ -1450,6 +1461,36 @@ mod tests {
 
         let sessions = scan_sessions(&AGENTS[0], &root, SystemTime::now(), 30);
         assert!(sessions.is_empty(), "{sessions:?}");
+    }
+
+    #[test]
+    fn scan_sessions_ignores_the_no_session_placeholder_dir() {
+        // Rows without a session shape point `projects_dir` at
+        // "__unused__" (deliberate dead name): even a literal directory of
+        // that name holding an aged jsonl must never become a candidate.
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join(".local/share/kilo");
+        assert_eq!(AGENTS[4].id, "kilo", "the kilo row under test");
+        let encoded = root.join("__unused__").join("ab12cd34");
+        std::fs::create_dir_all(&encoded).unwrap();
+        std::fs::write(
+            encoded.join("9f8e7d6c-5b4a-3c2d-1e0f-fedcba987654.jsonl"),
+            b"{}",
+        )
+        .unwrap();
+        let sessions = scan_sessions(&AGENTS[4], &root, SystemTime::now(), 30);
+        assert!(sessions.is_empty(), "{sessions:?}");
+    }
+
+    #[test]
+    fn is_kilo_id_matches_only_the_kilo_prefix() {
+        // The discriminator the sessions-held computation rides on: opaque
+        // ids only, never filesystem paths.
+        assert!(is_kilo_id("kilo/indexing"));
+        assert!(is_kilo_id("kilo/snapshot"));
+        assert!(!is_kilo_id("claude/projects/x/y.jsonl"));
+        assert!(!is_kilo_id("kilo"));
+        assert!(!is_kilo_id("/home/u/.local/share/kilo/indexing"));
     }
 
     #[test]
@@ -2386,7 +2427,7 @@ mod tests {
         kilo_fixture_root(&tmp);
         let stopped = AiAgentsCleaner::new(
             tmp.path(),
-            Box::new(MockRunner::new().with_exit_code("pgrep", 1)),
+            Box::new(MockRunner::new().with_exit_code("pgrep", 1 << 8)),
         );
         assert_eq!(stopped.kilo_state(), RunningState::Stopped);
         let running = AiAgentsCleaner::new(

@@ -582,7 +582,7 @@ mod tests {
     fn stopped(tmp: &tempfile::TempDir) -> LmstudioCleaner {
         LmstudioCleaner::new(
             tmp.path(),
-            Box::new(MockRunner::new().with_exit_code("pgrep", 1)),
+            Box::new(MockRunner::new().with_exit_code("pgrep", 1 << 8)),
         )
     }
 
@@ -688,7 +688,7 @@ mod tests {
         lmstudio_home(&tmp);
         let stopped = LmstudioCleaner::new(
             tmp.path(),
-            Box::new(MockRunner::new().with_exit_code("pgrep", 1)),
+            Box::new(MockRunner::new().with_exit_code("pgrep", 1 << 8)),
         );
         assert_eq!(stopped.probe(), RunningState::Stopped);
         let running = LmstudioCleaner::new(
@@ -877,6 +877,48 @@ mod tests {
                 .unwrap();
             assert_eq!(r.bytes_freed, 0);
             assert!(root.join("extensions").exists());
+            assert!(!r.skipped.is_empty());
+            assert!(
+                r.skipped[0].reason.to_string().contains(needle),
+                "got: {}",
+                r.skipped[0].reason
+            );
+            assert_eq!(r.exit_code(), 1);
+        }
+    }
+
+    #[test]
+    fn whole_target_clean_holds_without_items_when_running() {
+        // The interactive (no-items) path probes liveness itself: a live
+        // or unconfirmable LM Studio holds every candidate, never reaches
+        // the multi-select prompt, and deletes nothing.
+        for (runner, needle) in [
+            (
+                Box::new(MockRunner::new().with_success("pgrep")) as Box<dyn CommandRunner>,
+                "実行中",
+            ),
+            (
+                Box::new(MockRunner::new()) as Box<dyn CommandRunner>,
+                "確認",
+            ),
+        ] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let root = lmstudio_home(&tmp);
+            tree(&root);
+            let c = LmstudioCleaner::new(tmp.path(), runner);
+            let r = c
+                .clean(
+                    false,
+                    &crate::progress::DeepSuppressReporter,
+                    &CleanOptions {
+                        trash_mode: crate::trash::TrashMode::Permanent,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(r.bytes_freed, 0);
+            assert!(root.join("extensions").exists());
+            assert!(root.join("models").exists());
             assert!(!r.skipped.is_empty());
             assert!(
                 r.skipped[0].reason.to_string().contains(needle),

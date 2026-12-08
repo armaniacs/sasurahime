@@ -28,7 +28,9 @@
 //! cache/report lines this cleaner looks for, without a new dependency.
 
 use crate::cleaner::{CleanResult, Cleaner, Risk, ScanResult, ScanStatus};
+use crate::cleaners::generic::{meets_age_filter, meets_size_filter};
 use crate::command::{CommandRunner, SystemCommandRunner};
+use crate::config::Config;
 use crate::format::dir_size;
 use crate::progress::ProgressReporter;
 use anyhow::Result;
@@ -104,8 +106,11 @@ fn days_in_month(year: u32, month: u32) -> u32 {
 /// `clean` re-enumerates and matches IDs instead of resolving input strings.
 pub fn retention_id(path: &Path) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in path.to_string_lossy().bytes() {
-        hash ^= u64::from(byte);
+    // Hash the raw bytes, not the lossy rendering: two distinct
+    // non-UTF-8 paths share a lossy string, and selecting one id must
+    // never resolve to the other.
+    for byte in path.as_os_str().as_encoded_bytes() {
+        hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x0100_0000_0001_00b3);
     }
     format!("rg-{hash:016x}")
@@ -304,7 +309,17 @@ fn is_gitignore_confirmed(candidate: &Path, root: &Path) -> bool {
         .unwrap_or_default();
     let mut ignored = false;
     for git_dir in chain {
-        let content = match std::fs::read_to_string(git_dir.join(".gitignore")) {
+        // Read through real files only: a symlinked `.gitignore` with
+        // planted content must not confirm a deletion (the same rule the
+        // manifest check applies — a symlinked marker proves nothing).
+        let gitignore = git_dir.join(".gitignore");
+        let is_real_file = std::fs::symlink_metadata(&gitignore)
+            .map(|m| m.is_file())
+            .unwrap_or(false);
+        if !is_real_file {
+            continue;
+        }
+        let content = match std::fs::read_to_string(&gitignore) {
             Ok(c) => c,
             Err(_) => continue,
         };
@@ -333,6 +348,8 @@ pub struct RetentionGenerationsCleaner {
     roots: Vec<PathBuf>,
     max_depth: usize,
     runner: Box<dyn CommandRunner>,
+    older_than_days: Option<u32>,
+    larger_than_mb: Option<u64>,
 }
 
 impl RetentionGenerationsCleaner {
@@ -341,12 +358,48 @@ impl RetentionGenerationsCleaner {
             roots,
             max_depth: 5,
             runner: Box::new(SystemCommandRunner),
+            older_than_days: None,
+            larger_than_mb: None,
         }
     }
 
     pub fn with_max_depth(mut self, max_depth: usize) -> Self {
         self.max_depth = max_depth;
         self
+    }
+
+    /// Keep the entry when it is older than `days` (stale only).
+    pub fn with_older_than(mut self, days: u32) -> Self {
+        self.older_than_days = Some(days);
+        self
+    }
+
+    /// Skip the entry when its total size is below `mb` MiB.
+    pub fn with_larger_than(mut self, mb: u64) -> Self {
+        self.larger_than_mb = Some(mb);
+        self
+    }
+
+    /// Apply per-cleaner config filters from the parsed config file
+    /// (the same `[cleaner.<name>]` contract the generic path cleaners
+    /// honour).
+    pub fn with_config(self, config: &Config) -> Self {
+        if let Some(pcc) = config.per_cleaner.get(self.name()) {
+            let mut c = self;
+            if let Some(days) = pcc.older_than_days {
+                c = c.with_older_than(days);
+            }
+            if let Some(mb) = pcc.larger_than_mb {
+                c = c.with_larger_than(mb);
+            }
+            c
+        } else {
+            self
+        }
+    }
+
+    fn filters(&self) -> (Option<u32>, Option<u64>) {
+        (self.older_than_days, self.larger_than_mb)
     }
 
     /// Injects the runner for the deletion seam (tests pin `git`/trash
@@ -471,11 +524,32 @@ impl Cleaner for RetentionGenerationsCleaner {
     }
 
     fn detect(&self) -> ScanResult {
+        let (older_than_days, larger_than_mb) = self.filters();
         let candidates = self.candidates();
         if candidates.is_empty() {
             return ScanResult::new(self.name(), ScanStatus::NotFound);
         }
-        let total: u64 = candidates.iter().map(|c| c.size).sum();
+        // The configured filters gate the scan the same way they gate
+        // the clean (the sccache contract). The mtime read runs only
+        // when an age filter is set, so default runs keep their exact
+        // previous totals; an unreadable mtime then fails the gate
+        // (excluded, never presented as reclaimable).
+        let total: u64 = candidates
+            .iter()
+            .filter(|c| {
+                meets_size_filter(c.size, larger_than_mb)
+                    && match older_than_days {
+                        None => true,
+                        Some(_) => std::fs::metadata(&c.path)
+                            .map(|m| meets_age_filter(&m, older_than_days))
+                            .unwrap_or(false),
+                    }
+            })
+            .map(|c| c.size)
+            .sum();
+        if total == 0 {
+            return ScanResult::new(self.name(), ScanStatus::Clean);
+        }
         ScanResult::new(self.name(), ScanStatus::Pruneable(total))
     }
 
@@ -485,11 +559,33 @@ impl Cleaner for RetentionGenerationsCleaner {
         reporter: &dyn ProgressReporter,
         opts: &crate::cleaner::CleanOptions,
     ) -> Result<CleanResult> {
+        // The global filters are the user's explicit intent and combine
+        // with the cleaner's own config (the stricter value wins), the
+        // same contract the generic path cleaners honour.
+        let older = match (self.older_than_days, opts.older_than_days) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        let larger = match (self.larger_than_mb, opts.larger_than_mb) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
         let mut candidates = self.candidates();
         if let Some(ids) = &opts.selected_items {
             let keep: HashSet<&str> = ids.iter().map(String::as_str).collect();
             candidates.retain(|c| keep.contains(retention_id(&c.path).as_str()));
         }
+        // Gate the plan the same way the scan is gated; the mtime read
+        // runs only when an age filter is set.
+        candidates.retain(|c| {
+            meets_size_filter(c.size, larger)
+                && match older {
+                    None => true,
+                    Some(_) => std::fs::metadata(&c.path)
+                        .map(|m| meets_age_filter(&m, older))
+                        .unwrap_or(false),
+                }
+        });
         let items: Vec<(PathBuf, u64)> = candidates
             .iter()
             .map(|c| (c.path.clone(), c.size))
@@ -519,6 +615,10 @@ impl Cleaner for RetentionGenerationsCleaner {
 
     fn risk(&self) -> Risk {
         Risk::Manual
+    }
+
+    fn per_cleaner_filters(&self) -> crate::cleaner::PerCleanerFilters {
+        crate::cleaner::PerCleanerFilters::Both
     }
 
     fn advisory(&self) -> Option<String> {
@@ -943,6 +1043,74 @@ mod tests {
     // ── cleaner contract ──
 
     #[test]
+    fn gitignore_confirmation_ignores_symlinked_gitignore() {
+        // A symlinked `.gitignore` with planted content must not confirm
+        // a deletion: only a real file counts (the manifest rule).
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        let cand = root.join(".browsers");
+        std::fs::create_dir_all(&cand).unwrap();
+        std::fs::write(root.join(".gitignore"), ".browsers\n").unwrap();
+        assert!(
+            is_gitignore_confirmed(&cand, root),
+            "a real .gitignore confirms"
+        );
+        let real = root.join("elsewhere");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join(".gitignore"), ".browsers\n").unwrap();
+        std::fs::remove_file(root.join(".gitignore")).unwrap();
+        std::os::unix::fs::symlink(real.join(".gitignore"), root.join(".gitignore")).unwrap();
+        assert!(
+            !is_gitignore_confirmed(&cand, root),
+            "a symlinked .gitignore must not confirm"
+        );
+    }
+
+    #[test]
+    fn filters_gate_scan_and_clean() {
+        // The global filters combine with the cleaner config
+        // (stricter wins): a fresh fixture is hidden by --older-than
+        // and a small one by --larger-than, in both scan and clean.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let video = video_fixture(tmp.path(), Some(FULL_GITIGNORE));
+        assert!(video.join("node_modules/pkg/lib.js").exists());
+        let plain = RetentionGenerationsCleaner::new(vec![tmp.path().to_path_buf()]);
+        assert!(
+            matches!(plain.detect().status, ScanStatus::Pruneable(_)),
+            "the fixture is pruneable unfiltered"
+        );
+
+        let aged =
+            RetentionGenerationsCleaner::new(vec![tmp.path().to_path_buf()]).with_older_than(30);
+        assert!(
+            matches!(aged.detect().status, ScanStatus::Clean),
+            "fresh caches fail the 30-day gate: {:?}",
+            aged.detect().status
+        );
+
+        let big = RetentionGenerationsCleaner::new(vec![tmp.path().to_path_buf()])
+            .with_larger_than(1024 * 1024);
+        assert!(
+            matches!(big.detect().status, ScanStatus::Clean),
+            "small caches fail the size gate: {:?}",
+            big.detect().status
+        );
+
+        let r = aged
+            .clean(
+                false,
+                &crate::progress::DeepSuppressReporter,
+                &crate::cleaner::CleanOptions {
+                    trash_mode: crate::trash::TrashMode::Permanent,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(r.bytes_freed, 0, "gated-out candidates delete nothing");
+        assert!(video.join(".browsers/chrome/lib.bin").exists());
+    }
+
+    #[test]
     fn name_is_retention_and_risk_is_manual() {
         let cleaner = RetentionGenerationsCleaner::new(vec![PathBuf::from("/nonexistent")]);
         assert_eq!(cleaner.name(), "retention");
@@ -960,6 +1128,22 @@ mod tests {
         assert_eq!(a, b);
         assert_ne!(a, c);
         assert!(a.starts_with("rg-"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retention_id_distinguishes_non_utf8_paths() {
+        // Lossy rendering collapses distinct non-UTF-8 bytes to U+FFFD:
+        // hashing the raw bytes keeps the ids distinct.
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let a = PathBuf::from(OsString::from_vec(b"/x/\xff".to_vec()));
+        let b = PathBuf::from(OsString::from_vec(b"/x/\xfe".to_vec()));
+        assert_ne!(
+            retention_id(&a),
+            retention_id(&b),
+            "non-UTF-8 paths must not share an id"
+        );
     }
 
     #[test]

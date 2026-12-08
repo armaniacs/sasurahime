@@ -69,7 +69,9 @@ impl MockRunner {
         self
     }
 
-    /// A specific tool exists but exits non-zero with the given code.
+    /// A specific tool exists but exits non-zero. `code` is the raw
+    /// wait status (`1 << 8` for exit 1, `2 << 8` for exit 2); a bare
+    /// small integer is a signal death, not an exit code.
     pub fn with_exit_code(mut self, program: &str, code: i32) -> Self {
         self.behaviors.push(MockBehavior::Output {
             program: program.to_string(),

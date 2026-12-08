@@ -75,10 +75,13 @@ mod tests {
     use std::os::unix::process::ExitStatusExt;
 
     /// pgrep fixture: names in `running` exit 0, names in `failing` are a
-    /// spawn error (pgrep missing / PATH broken), everything else exits 1.
+    /// spawn error (pgrep missing / PATH broken), names in `error_exit`
+    /// exit 2 (pgrep usage/internal error — proves nothing), everything
+    /// else exits 1.
     struct ProbeRunner {
         running: Vec<String>,
         failing: Vec<String>,
+        error_exit: Vec<String>,
     }
 
     impl CommandRunner for ProbeRunner {
@@ -90,6 +93,8 @@ mod tests {
             }
             let code = if self.running.iter().any(|r| r == name) {
                 0
+            } else if self.error_exit.iter().any(|r| r == name) {
+                2 << 8
             } else {
                 256
             };
@@ -110,6 +115,7 @@ mod tests {
         let runner = ProbeRunner {
             running: vec!["Code".to_string()],
             failing: vec![],
+            error_exit: vec![],
         };
         assert_eq!(running_state(&["Code"], &runner), RunningState::Running);
     }
@@ -121,6 +127,7 @@ mod tests {
         let runner = ProbeRunner {
             running: vec!["claude-agent-acp".to_string()],
             failing: vec![],
+            error_exit: vec![],
         };
         assert_eq!(
             running_state(&["claude-agent-acp", "claude"], &runner),
@@ -138,6 +145,7 @@ mod tests {
         let runner = ProbeRunner {
             running: vec![],
             failing: vec!["Code".to_string()],
+            error_exit: vec![],
         };
         assert_eq!(running_state(&["Code"], &runner), RunningState::Unknown);
     }
@@ -150,9 +158,22 @@ mod tests {
         let runner = ProbeRunner {
             running: vec!["a".to_string()],
             failing: vec!["b".to_string()],
+            error_exit: vec![],
         };
         assert_eq!(running_state(&["a", "b"], &runner), RunningState::Running);
         assert_eq!(running_state(&["b", "c"], &runner), RunningState::Unknown);
+    }
+
+    #[test]
+    fn running_state_is_unknown_when_pgrep_exits_error() {
+        // pgrep exit 2 (usage/internal error) proves nothing about
+        // liveness: it is Unknown, never "proven absent".
+        let runner = ProbeRunner {
+            running: vec![],
+            failing: vec![],
+            error_exit: vec!["Code".to_string()],
+        };
+        assert_eq!(running_state(&["Code"], &runner), RunningState::Unknown);
     }
 
     #[test]
@@ -161,6 +182,7 @@ mod tests {
         let runner = ProbeRunner {
             running: vec![],
             failing: vec![],
+            error_exit: vec![],
         };
         assert_eq!(running_state(&[], &runner), RunningState::Stopped);
     }
@@ -176,16 +198,19 @@ mod tests {
         let stopped = ProbeRunner {
             running: vec![],
             failing: vec![],
+            error_exit: vec![],
         };
         assert!(!is_running("Code", &stopped));
         let running = ProbeRunner {
             running: vec!["Code".to_string()],
             failing: vec![],
+            error_exit: vec![],
         };
         assert!(is_running("Code", &running));
         let unknown = ProbeRunner {
             running: vec![],
             failing: vec!["Code".to_string()],
+            error_exit: vec![],
         };
         assert!(
             !is_running("Code", &unknown),

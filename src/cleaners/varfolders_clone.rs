@@ -241,10 +241,11 @@ impl Cleaner for VarfoldersCloneCleaner {
         NAME
     }
 
-    /// Moderate on purpose (never Safe): the remnants belong to a live
-    /// desktop app, and a Chrome-gated deletion must never run unattended.
+    /// Manual: the remnants belong to a live desktop app, and a
+    /// Chrome-gated deletion must never run unattended (not even with the
+    /// include-manual opt-in).
     fn risk(&self) -> crate::cleaner::Risk {
-        crate::cleaner::Risk::Moderate
+        crate::cleaner::Risk::Manual
     }
 
     fn detect(&self) -> ScanResult {
@@ -358,12 +359,24 @@ impl Cleaner for VarfoldersCloneCleaner {
         } else {
             0
         };
-        result
-            .skipped
-            .extend(dir_skips.into_iter().map(|reason| SkippedEntry {
-                path: self.base.clone(),
-                reason: SkipCause::Reason(reason),
-            }));
+        // Informative refusals (a symlinked container, a non-directory, an
+        // unreadable sibling) explain failures — but they must not flip a
+        // successful run to exit 1: with purgeable-delayed APFS reclamation
+        // the physical delta can read 0 while everything deletable was
+        // deleted. When the ledger proves deletions, the notes ride the
+        // log; otherwise they ride the skip channel.
+        if result.removal == Removal::Nothing {
+            result
+                .skipped
+                .extend(dir_skips.into_iter().map(|reason| SkippedEntry {
+                    path: self.base.clone(),
+                    reason: SkipCause::Reason(reason),
+                }));
+        } else {
+            for reason in dir_skips {
+                eprintln!("[{NAME}] note: {reason}");
+            }
+        }
         // The honest report: the ledger's logical sum is restated as the
         // logical axis, and bytes_freed carries the PHYSICAL delta — the
         // batch's `Freed:` line must never present the du-sum as recovery.
@@ -569,8 +582,8 @@ mod tests {
             Box::new(ProbeRunner::new(ProbeMode::Stopped)),
         );
         assert_eq!(c.name(), "varfolders-clone");
-        assert_eq!(c.risk(), Risk::Moderate);
-        assert!(!c.auto_clean_allowed(), "Moderate never runs unattended");
+        assert_eq!(c.risk(), Risk::Manual);
+        assert!(!c.auto_clean_allowed(), "Manual never runs unattended");
         assert!(
             !c.quits_running_apps(),
             "the clean path skips a running Chrome instead of quitting it"
@@ -688,6 +701,48 @@ mod tests {
             pgrep[0].1,
             vec!["-x".to_string(), "Google Chrome".to_string()]
         );
+    }
+
+    #[test]
+    fn informative_skips_do_not_fail_a_physically_delayed_success() {
+        // Purgeable-delay honesty (PBI 2026-12-06-02): deletions succeed
+        // but the df delta reads 0, and an informative refusal (a symlinked
+        // sibling container) exists. The run must exit 0 — the notes ride
+        // the log, not the skip channel.
+        let tmp = tempfile::tempdir().unwrap();
+        let (_x, _clone_dir, clones) = make_tree(tmp.path(), 2);
+        let outside = tmp.path().join("outside-target");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("big.bin"), vec![0u8; 1_048_576]).unwrap();
+        // A second container elsewhere under the base, symlinked: phase 1
+        // collects it by exact name, phase 2 refuses it with an
+        // informational note (not a failure).
+        let other = tmp.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::os::unix::fs::symlink(&outside, other.join("com.google.Chrome.code_sign_clone"))
+            .unwrap();
+        let c = VarfoldersCloneCleaner::new(
+            tmp.path().to_path_buf(),
+            Box::new(ProbeRunner::new(ProbeMode::Stopped)),
+        )
+        .with_free_space(|| Some(10_000_000));
+        let result = c
+            .clean(
+                false,
+                &crate::progress::DeepSuppressReporter,
+                &permanent_opts(),
+            )
+            .expect("clean must succeed");
+        for f in &clones {
+            assert!(!f.exists(), "clone files must be deleted");
+        }
+        assert!(result.skipped.is_empty(), "notes must not become skips");
+        assert_eq!(
+            result.exit_code(),
+            0,
+            "delayed reclamation is not a failure"
+        );
+        assert!(matches!(result.removal, Removal::Something));
     }
 
     #[test]
@@ -843,12 +898,16 @@ mod tests {
             clone_dir.join("subdir").exists(),
             "an unexpected subdir is never descended into"
         );
+        // Informative refusals ride the log on success, not the skip
+        // channel: recording them as entries would flip a fully successful
+        // (but purge-delayed, physical 0) run to exit 1. The dedicated
+        // delayed-success pin lives in
+        // informative_skips_do_not_fail_a_physically_delayed_success.
         assert!(
-            result
-                .skipped
-                .iter()
-                .any(|s| s.reason.to_string().contains("allowlist")),
-            "non-matching children must be reported as allowlist skips"
+            result.skipped.is_empty(),
+            "notes must not become skips on success: {:?}",
+            result.skipped
         );
+        assert_eq!(result.exit_code(), 0);
     }
 }

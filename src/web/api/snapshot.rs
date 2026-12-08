@@ -149,11 +149,21 @@ fn build_snapshot(
     let hints_row_shown = rows
         .iter()
         .any(|r| r.name == "hints" && matches!(r.status, crate::cleaner::ScanStatus::Pruneable(_)));
-    let notes: Vec<String> = if hints_row_shown {
+    let mut notes: Vec<String> = if hints_row_shown {
         vec![crate::scanner::HINTS_OVERLAP_NOTE.to_string()]
     } else {
         Vec::new()
     };
+    // CLI と同一条件・同一文言: project-artifacts と retention が共に
+    // Pruneable のときだけ node_modules 二重計上の注意文を載せる。
+    let overlap_pair_shown = ["project-artifacts", "retention"].iter().all(|want| {
+        rows.iter().any(|r| {
+            r.name == *want && matches!(r.status, crate::cleaner::ScanStatus::Pruneable(_))
+        })
+    });
+    if overlap_pair_shown {
+        notes.push(crate::scanner::NODE_MODULES_OVERLAP_NOTE.to_string());
+    }
     // CLI の Tip セクションと同一集合 (閾値以上・top5)。detect() 内の集計で
     // 捨てられているのと同じデータを、Web では表示のために保持する。
     let hints_apps: Vec<serde_json::Value> =
