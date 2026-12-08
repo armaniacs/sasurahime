@@ -6,6 +6,8 @@
 **sasurahime** is a macOS developer cache cleaner. It scans known cache
 locations, reports disk usage, and lets you selectively remove stale data.
 
+See [Agent Safety Contract](../AGENT-CONTRACT.md).
+
 ---
 
 ## Installation
