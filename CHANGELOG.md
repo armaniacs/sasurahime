@@ -36,6 +36,10 @@ All notable changes to sasurahime will be documented in this file. The format is
   LM Studio keeps conversations and settings while `extensions`/`models`
   are candidates (full wipe needs explicit approval). Both fail closed
   while their processes run.
+- **Generational retention.** The newest dated generation and root
+  artifacts are kept while older generations are removed; video-project
+  regenerable caches are deleted only with `.gitignore` confirmation,
+  outputs and manuscripts stay protected.
 
 ### Fixed
 
