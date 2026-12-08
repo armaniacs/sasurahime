@@ -707,15 +707,15 @@ fn run_clean_flow(
                 );
             }
             CleanTarget::Ollama { dry_run } => {
-                let cleaner =
-                    cleaners::ollama::OllamaCleaner::new(home, Box::new(SystemCommandRunner));
-                run_and_exit(
-                    "ollama",
-                    move |dry, rep, opts| cleaner.clean(dry, rep, opts),
-                    dry_run,
-                    reporter,
-                    clean_opts,
-                )?;
+                // Pure-construct arm: delegate to the shared seam so the
+                // factory lives in the registry table only. History is
+                // written once inside run_clean_target; the Hints-style exit
+                // check keeps the single-target exit contract.
+                let result =
+                    clean_by_name(home, config, "ollama", None, dry_run, reporter, clean_opts)?;
+                if result.exit_code() != 0 {
+                    std::process::exit(1);
+                }
             }
             CleanTarget::LibraryLogs { dry_run, all } => {
                 let cleaner = cleaners::library_logs::LibraryLogsCleaner::new(
@@ -750,15 +750,19 @@ fn run_clean_flow(
                 )?;
             }
             CleanTarget::IosBackup { dry_run } => {
-                let cleaner =
-                    cleaners::ios_backup::IosCleaner::new(home, Box::new(SystemCommandRunner));
-                run_and_exit(
+                // Pure-construct arm: same shared-seam delegation as Ollama.
+                let result = clean_by_name(
+                    home,
+                    config,
                     "ios-backup",
-                    move |dry, rep, opts| cleaner.clean(dry, rep, opts),
+                    None,
                     dry_run,
                     reporter,
                     clean_opts,
                 )?;
+                if result.exit_code() != 0 {
+                    std::process::exit(1);
+                }
             }
             CleanTarget::ApfsSnapshot {
                 dry_run,
@@ -806,17 +810,19 @@ fn run_clean_flow(
                 println!(
                     "vm-swap is a no-op: swap files in /private/var/vm are re-initialized on reboot. Nothing was deleted."
                 );
-                let cleaner = cleaners::vm_swap::VmSwapCleaner::new(
-                    std::path::PathBuf::from("/private/var/vm"),
-                    Box::new(SystemCommandRunner),
-                );
-                run_and_exit(
+                // Pure-construct arm otherwise: delegate to the shared seam.
+                let result = clean_by_name(
+                    home,
+                    config,
                     "vm-swap",
-                    move |dry, rep, opts| cleaner.clean(dry, rep, opts),
+                    None,
                     dry_run,
                     reporter,
                     clean_opts,
                 )?;
+                if result.exit_code() != 0 {
+                    std::process::exit(1);
+                };
             }
             CleanTarget::All {
                 dry_run,
