@@ -13,6 +13,9 @@
 //!   before a delete.
 
 pub mod batch;
+pub mod batch_history;
+pub mod batch_report;
+pub mod batch_run;
 pub mod cleaner;
 pub mod cleaners;
 pub mod cli_fallback;
