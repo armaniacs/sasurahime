@@ -249,6 +249,7 @@ struct ExploreItemDto {
     abs_path: String,
     size_bytes: u64,
     managed_target: Option<String>,
+    parent_size_bytes: Option<u64>,
 }
 
 /// The finished explore scan: both sections (the engine's size-desc order)
@@ -804,6 +805,7 @@ fn to_explore_item_dto(item: &ExploreItemView) -> ExploreItemDto {
         abs_path: item.abs_path.display().to_string(),
         size_bytes: item.size_bytes,
         managed_target: item.managed_target.clone(),
+        parent_size_bytes: item.parent_size_bytes,
     }
 }
 
@@ -2749,12 +2751,14 @@ mod tests {
             abs_path: PathBuf::from("/Users/u/.cache/uv"),
             size_bytes: 10,
             managed_target: Some("uv".to_string()),
+            parent_size_bytes: None,
         }];
         let unmanaged = vec![ExploreItemView {
             display_path: "~/.cache/mystery".to_string(),
             abs_path: PathBuf::from("/Users/u/.cache/mystery"),
             size_bytes: 20,
             managed_target: None,
+            parent_size_bytes: None,
         }];
         let dto = to_explore_results_dto("default", 1_700_000_000, &managed, &unmanaged);
         let value = serde_json::to_value(&dto).unwrap();
@@ -2764,11 +2768,30 @@ mod tests {
         assert_eq!(value["managed"][0]["absPath"], "/Users/u/.cache/uv");
         assert_eq!(value["managed"][0]["sizeBytes"], 10);
         assert_eq!(value["managed"][0]["managedTarget"], "uv");
+        assert_eq!(
+            value["managed"][0]["parentSizeBytes"],
+            serde_json::Value::Null
+        );
         assert_eq!(value["unmanaged"][0]["displayPath"], "~/.cache/mystery");
         assert_eq!(
             value["unmanaged"][0]["managedTarget"],
             serde_json::Value::Null
         );
+    }
+
+    #[test]
+    fn explore_dto_carries_parent_size() {
+        let view = ExploreItemView {
+            display_path: "~/.local/share/bigtool/logs".to_string(),
+            abs_path: PathBuf::from("/Users/u/.local/share/bigtool/logs"),
+            size_bytes: 100,
+            managed_target: None,
+            parent_size_bytes: Some(200),
+        };
+        let dto = to_explore_item_dto(&view);
+        assert_eq!(dto.parent_size_bytes, Some(200));
+        let value = serde_json::to_value(&dto).unwrap();
+        assert_eq!(value["parentSizeBytes"], 200);
     }
 
     #[test]
@@ -2824,12 +2847,14 @@ mod tests {
             abs_path: PathBuf::from("/Users/u/.cache/uv"),
             size_bytes: 10,
             managed_target: Some("uv".to_string()),
+            parent_size_bytes: None,
         }];
         let unmanaged = vec![ExploreItemView {
             display_path: "~/.cache/mystery".to_string(),
             abs_path: PathBuf::from("/Users/u/.cache/mystery"),
             size_bytes: 20,
             managed_target: None,
+            parent_size_bytes: None,
         }];
         let explore = std::sync::Mutex::new(ExploreState {
             managed,
@@ -2883,6 +2908,7 @@ mod tests {
                 abs_path: doomed.clone(),
                 size_bytes: 512,
                 managed_target: None,
+                parent_size_bytes: None,
             }],
             ..Default::default()
         });
@@ -2929,6 +2955,7 @@ mod tests {
                 abs_path: doomed.clone(),
                 size_bytes: 4096,
                 managed_target: None,
+                parent_size_bytes: None,
             }],
             ..Default::default()
         });

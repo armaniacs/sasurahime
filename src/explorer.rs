@@ -364,7 +364,11 @@ fn print_managed_table(entries: &[ExploreEntry], home: &Path) {
     table.set_header(vec!["Path", "Size", "Clean with"]);
     for e in entries {
         let cmd = format!("sasurahime clean {}", e.managed.unwrap_or("-"));
-        table.add_row(vec![display_path_indented(e, home), format_bytes(e.size), cmd]);
+        table.add_row(vec![
+            display_path_indented(e, home),
+            format_bytes(e.size),
+            cmd,
+        ]);
     }
     println!("{table}");
 }
