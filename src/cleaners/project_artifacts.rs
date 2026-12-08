@@ -281,11 +281,14 @@ impl ProjectArtifactsCleaner {
         if !root.exists() {
             return;
         }
-        let mut it = walkdir::WalkDir::new(root)
-            .max_depth(self.max_depth)
-            .into_iter();
-        while let Some(entry) = it.next() {
-            let Ok(entry) = entry else { continue };
+        // Via the shared walker seam (same yield order and no-follow
+        // policy as the old iterator walk); the old `skip_current_dir`
+        // after a detected artifact is emulated with a prefix list.
+        let mut pruned: Vec<PathBuf> = Vec::new();
+        for entry in crate::walker::walk_entries(root, Some(self.max_depth)) {
+            if pruned.iter().any(|p| entry.path().starts_with(p)) {
+                continue;
+            }
             if !entry.file_type().is_dir() {
                 continue;
             }
@@ -293,7 +296,7 @@ impl ProjectArtifactsCleaner {
                 continue;
             }
             // Do not descend into a detected artifact tree.
-            it.skip_current_dir();
+            pruned.push(entry.path().to_path_buf());
             if !seen.insert(entry.path().to_path_buf()) {
                 continue;
             }
@@ -312,12 +315,14 @@ impl ProjectArtifactsCleaner {
         if !root.exists() {
             return Vec::new();
         }
+        // Via the shared walker seam; the old `skip_current_dir` on
+        // `.worktrees` dirs is emulated with a prefix list.
+        let mut pruned: Vec<PathBuf> = Vec::new();
         let mut projects = Vec::new();
-        let mut it = walkdir::WalkDir::new(root)
-            .max_depth(self.max_depth)
-            .into_iter();
-        while let Some(entry) = it.next() {
-            let Ok(entry) = entry else { continue };
+        for entry in crate::walker::walk_entries(root, Some(self.max_depth)) {
+            if pruned.iter().any(|p| entry.path().starts_with(p)) {
+                continue;
+            }
             if !entry.file_type().is_dir() {
                 continue;
             }
@@ -326,7 +331,7 @@ impl ProjectArtifactsCleaner {
             }
             // The worktree checkouts are handled directly: keep the bounded
             // walk out of them (depth budget and double-counting).
-            it.skip_current_dir();
+            pruned.push(entry.path().to_path_buf());
             let Ok(children) = std::fs::read_dir(entry.path()) else {
                 continue;
             };
@@ -377,6 +382,34 @@ impl ProjectArtifactsCleaner {
         out
     }
 
+    /// Post-filter emulating the old recency `filter_entry` prune: false
+    /// when `entry` is a `.git` entry (any file type) or sits at/below a
+    /// `.git` or `RECENCY_SKIP_DIRS` dir. The project dir itself (empty
+    /// relative path) is always visible.
+    fn recency_visible(project_dir: &Path, entry: &walkdir::DirEntry) -> bool {
+        let Ok(rel) = entry.path().strip_prefix(project_dir) else {
+            return false;
+        };
+        let mut comps = rel.components().peekable();
+        while let Some(comp) = comps.next() {
+            let name = comp.as_os_str().to_string_lossy();
+            let is_last = comps.peek().is_none();
+            if name == ".git" {
+                return false;
+            }
+            // Ancestor components are always dirs (only dirs have
+            // children); the entry itself prunes only when it is a dir —
+            // a *file* named e.g. `target` was still yielded by the old
+            // filter.
+            if RECENCY_SKIP_DIRS.contains(&name.as_ref())
+                && (!is_last || entry.file_type().is_dir())
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Newest source mtime in the project, from FILE mtimes only: directory
     /// mtimes are contaminated by artifact creation (creating node_modules
     /// updates the parent dir's mtime). Artifact trees and VCS internals are
@@ -385,20 +418,21 @@ impl ProjectArtifactsCleaner {
     /// activity either, so it is excluded like the `.git` directory.
     fn project_is_recent(&self, project_dir: &Path) -> bool {
         let now = now();
-        let newest = walkdir::WalkDir::new(project_dir)
-            .max_depth(self.max_depth)
+        // The old `filter_entry` also pruned the project dir itself when
+        // its own name matched (a `.git`/skip-list dir as the walk root
+        // yielded nothing): replicate the empty walk as conservative.
+        if project_dir.file_name().is_some_and(|n| {
+            n == ".git" || RECENCY_SKIP_DIRS.contains(&n.to_string_lossy().as_ref())
+        }) {
+            return true;
+        }
+        // Via the shared walker seam; the old `filter_entry` prune (drop
+        // `.git` entries of any type and never descend into
+        // `RECENCY_SKIP_DIRS`) is emulated as a post-filter over the entry
+        // Vec — an entry at or below a pruned dir is never consumed.
+        let newest = crate::walker::walk_entries(project_dir, Some(self.max_depth))
             .into_iter()
-            .filter_entry(|e| {
-                let name = e.file_name().to_string_lossy().to_string();
-                if name == ".git" {
-                    return false;
-                }
-                if !e.file_type().is_dir() {
-                    return true;
-                }
-                !RECENCY_SKIP_DIRS.contains(&name.as_str())
-            })
-            .filter_map(|e| e.ok())
+            .filter(|e| Self::recency_visible(project_dir, e))
             .filter(|e| e.file_type().is_file())
             .filter_map(|e| e.metadata().ok())
             .filter_map(|m| m.modified().ok())
@@ -1238,7 +1272,44 @@ mod tests {
         );
     }
 
-    // ── ledger migration (PBI 77) ──
+    // ── C6 walker-migration parity golden ──
+
+    #[test]
+    fn walker_parity_nested_artifact_pruned_and_excluded_recency() {
+        // Pins pre-migration output: a nested artifact inside a detected
+        // tree is never separately listed (`skip_current_dir`), and a
+        // fresh file inside `target/` never rescues the project
+        // (`RECENCY_SKIP_DIRS` pruning). A naive seam swap without prune
+        // emulation would report 2 artifacts here.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let project = tmp.path().join("proj");
+        std::fs::create_dir_all(project.join("node_modules/pkg/node_modules")).unwrap();
+        std::fs::create_dir_all(project.join("target")).unwrap();
+        std::fs::write(project.join("package.json"), b"{}").unwrap();
+        std::fs::write(project.join("src.rs"), b"code").unwrap();
+        std::fs::write(project.join("node_modules/lib.js"), vec![0u8; 4096]).unwrap();
+        std::fs::write(project.join("node_modules/pkg/package.json"), b"{}").unwrap();
+        std::fs::write(
+            project.join("node_modules/pkg/node_modules/nested.js"),
+            vec![0u8; 4096],
+        )
+        .unwrap();
+        make_old(&project.join("package.json"));
+        make_old(&project.join("src.rs"));
+        make_old(&project.join("node_modules/pkg/package.json"));
+        // Fresh build output: excluded from the recency walk.
+        std::fs::write(project.join("target/fresh.bin"), vec![0u8; 4096]).unwrap();
+
+        let cleaner =
+            ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()]).with_tmpdir(None);
+        let found = cleaner.detect_artifacts();
+        assert_eq!(
+            found.len(),
+            1,
+            "only the outer artifact, never the nested one: {found:?}"
+        );
+        assert_eq!(found[0].path, project.join("node_modules"));
+    }
 
     /// A reporter that records the progress calls, so the threading of the
     /// reporter from `clean` into the delete ledger is observable.

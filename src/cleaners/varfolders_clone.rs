@@ -148,19 +148,16 @@ impl VarfoldersCloneCleaner {
     fn discover(&self) -> (Vec<(PathBuf, u64)>, Vec<String>) {
         let mut items = Vec::new();
         let mut skips = Vec::new();
-        let walker = walkdir::WalkDir::new(&self.base)
-            .max_depth(6)
+        // Phase 1: collect the container dirs via the shared walker seam
+        // (exact name match only; same no-follow policy as the old
+        // hand-rolled walk — a symlinked container is yielded as a
+        // symlink entry and collected so phase 2 can refuse it
+        // explicitly).
+        let mut containers: Vec<PathBuf> = crate::walker::walk_entries(&self.base, Some(6))
             .into_iter()
-            .filter_map(|e| e.ok());
-        // Phase 1: collect the container dirs (exact name match only; any
-        // file type — a symlinked container is yielded as a symlink entry
-        // and must be collected so phase 2 can refuse it explicitly).
-        let mut containers = Vec::new();
-        for entry in walker {
-            if entry.file_name().to_string_lossy() == CLONE_DIR_NAME {
-                containers.push(entry.path().to_path_buf());
-            }
-        }
+            .filter(|e| e.file_name().to_string_lossy() == CLONE_DIR_NAME)
+            .map(|e| e.path().to_path_buf())
+            .collect();
         containers.sort();
         // Phase 2: allowlist the children of each container. The container
         // dir itself is never a candidate; an unreadable container lists
@@ -505,7 +502,46 @@ mod tests {
         }
     }
 
-    // ── allowlist pins ──
+    // ── C6 walker-migration parity golden ──
+
+    #[test]
+    fn walker_parity_discover_golden_with_symlink_and_decoys() {
+        // Pins pre-migration `discover` output: exactly the real clone
+        // files are items; a symlinked container, a non-matching sibling
+        // file and an unexpected subdir all ride the skip channel. Must
+        // hold before AND after the `walk_entries` migration.
+        let tmp = tempfile::tempdir().unwrap();
+        let (_x, clone_dir, clones) = make_tree(tmp.path(), 2);
+        std::fs::write(clone_dir.join("notes.txt"), b"do not touch").unwrap();
+        std::fs::create_dir_all(clone_dir.join("subdir")).unwrap();
+        let outside = tmp.path().join("outside-target");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(tmp.path().join("other")).unwrap();
+        std::os::unix::fs::symlink(&outside, tmp.path().join("other").join(CLONE_DIR_NAME))
+            .unwrap();
+        let c = VarfoldersCloneCleaner::new(
+            tmp.path().to_path_buf(),
+            Box::new(ProbeRunner::new(ProbeMode::Stopped)),
+        );
+
+        let (mut items, skips) = c.discover();
+        items.sort();
+        let mut expected = clones.clone();
+        expected.sort();
+        assert_eq!(
+            items.iter().map(|(p, _)| p).collect::<Vec<_>>(),
+            expected.iter().collect::<Vec<_>>(),
+            "walker parity golden: exactly the real clone files"
+        );
+        assert!(
+            skips.iter().any(|s| s.contains("symlink")),
+            "the symlinked container must be refused: {skips:?}"
+        );
+        assert!(
+            skips.iter().any(|s| s.contains("notes.txt")),
+            "the non-matching sibling must be reported: {skips:?}"
+        );
+    }
 
     #[test]
     fn allowlist_accepts_only_suffixed_clone_files_in_the_exact_container() {

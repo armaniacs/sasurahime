@@ -75,10 +75,11 @@ impl SccacheCleaner {
     /// entries, so a hot cache with a stable file set looks "old" by its
     /// top dir alone. Only read when an age filter is actually set.
     fn newest_mtime(dir: &Path) -> Option<SystemTime> {
-        walkdir::WalkDir::new(dir)
-            .into_iter()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().is_file())
+        // Via the shared walker seam: same policy as the old hand-rolled
+        // walk (no symlink following, unreadable entries skipped) —
+        // `walk_files` already yields regular files only.
+        crate::walker::walk_files(dir, None)
+            .iter()
             .filter_map(|e| e.metadata().ok())
             .filter_map(|m| m.modified().ok())
             .max()
@@ -205,6 +206,33 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
+    }
+
+    // ── C6 walker-migration parity golden ──
+
+    #[test]
+    fn walker_parity_newest_mtime_ignores_symlinks() {
+        // Pins pre-migration output: a symlink to a fresh outside file is
+        // not a file entry (`file_type().is_file()` is false for links),
+        // so it never counts as cache activity. Must hold before AND
+        // after the `walk_files` migration.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("Library/Caches/Mozilla.sccache");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_sized(&dir, "old.bin", 4096);
+        make_old(&dir.join("old.bin"));
+        write_sized(tmp.path(), "outside.bin", 4096);
+        std::os::unix::fs::symlink(tmp.path().join("outside.bin"), dir.join("link.bin")).unwrap();
+
+        let newest = SccacheCleaner::newest_mtime(&dir).expect("must have an mtime");
+        let old_mtime = std::fs::metadata(dir.join("old.bin"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(
+            newest, old_mtime,
+            "a symlinked fresh file must not count as cache activity"
+        );
     }
 
     #[test]
