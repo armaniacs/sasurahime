@@ -222,8 +222,7 @@ mod tests {
         write_sized(&dir, "old.bin", 4096);
         make_old(&dir.join("old.bin"));
         write_sized(tmp.path(), "outside.bin", 4096);
-        std::os::unix::fs::symlink(tmp.path().join("outside.bin"), dir.join("link.bin"))
-            .unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("outside.bin"), dir.join("link.bin")).unwrap();
 
         let newest = SccacheCleaner::newest_mtime(&dir).expect("must have an mtime");
         let old_mtime = std::fs::metadata(dir.join("old.bin"))

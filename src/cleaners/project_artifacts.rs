@@ -421,10 +421,9 @@ impl ProjectArtifactsCleaner {
         // The old `filter_entry` also pruned the project dir itself when
         // its own name matched (a `.git`/skip-list dir as the walk root
         // yielded nothing): replicate the empty walk as conservative.
-        if project_dir
-            .file_name()
-            .is_some_and(|n| n == ".git" || RECENCY_SKIP_DIRS.contains(&n.to_string_lossy().as_ref()))
-        {
+        if project_dir.file_name().is_some_and(|n| {
+            n == ".git" || RECENCY_SKIP_DIRS.contains(&n.to_string_lossy().as_ref())
+        }) {
             return true;
         }
         // Via the shared walker seam; the old `filter_entry` prune (drop

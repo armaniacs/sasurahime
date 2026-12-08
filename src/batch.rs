@@ -10,8 +10,8 @@
 
 pub use crate::batch_history::write_history_entry_if_needed;
 pub use crate::batch_report::{
-    freed_message, post_clean_note, render_skip_line, report_single_target, SkipAdvice,
-    SingleTargetReport,
+    freed_message, post_clean_note, render_skip_line, report_single_target, SingleTargetReport,
+    SkipAdvice,
 };
 pub use crate::batch_run::{
     run_batch, run_selected_batch, BatchFailure, BatchOptions, BatchSummary,

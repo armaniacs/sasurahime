@@ -9,8 +9,8 @@ use sasurahime::registry::{builtin_target_names, CleanTarget};
 use sasurahime::batch::freed_message;
 
 use clap::{Parser, Subcommand};
-use sasurahime::cleaner::CleanOptions;
 use config::Config;
+use sasurahime::cleaner::CleanOptions;
 use sasurahime::progress::{build_reporter_from_flags, merge_suppress_flags, ProgressReporter};
 use std::path::PathBuf;
 
@@ -775,5 +775,4 @@ mod tests {
         assert_eq!(result.name, "apfs-snapshot");
         assert_eq!(result.bytes_freed, 0);
     }
-
 }

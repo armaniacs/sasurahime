@@ -517,11 +517,8 @@ mod tests {
         let outside = tmp.path().join("outside-target");
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::create_dir_all(tmp.path().join("other")).unwrap();
-        std::os::unix::fs::symlink(
-            &outside,
-            tmp.path().join("other").join(CLONE_DIR_NAME),
-        )
-        .unwrap();
+        std::os::unix::fs::symlink(&outside, tmp.path().join("other").join(CLONE_DIR_NAME))
+            .unwrap();
         let c = VarfoldersCloneCleaner::new(
             tmp.path().to_path_buf(),
             Box::new(ProbeRunner::new(ProbeMode::Stopped)),

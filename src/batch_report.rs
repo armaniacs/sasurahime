@@ -1,9 +1,9 @@
 //! Batch reporting: the single skip-line renderer, the single-target
 //! report engine and the display-family helpers they share.
-use std::io::Write;
 use crate::batch_history::write_history_entry_if_needed;
 use crate::batch_run::{BatchFailure, BatchSummary};
 use crate::cleaner::CancelClassified;
+use std::io::Write;
 
 /// The per-variant advice wordings one unattended flow owns (PBI 74: the
 /// wording stays at the call site). `None` renders the bare risk-only shape

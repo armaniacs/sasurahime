@@ -1,9 +1,9 @@
 //! One batch-execution path: run_batch / run_selected_batch plus the
 //! shared carry types. Reporting helpers live in [`crate::batch_report`],
 //! the history guard in [`crate::batch_history`].
-use crate::cleaner::CancelClassified;
 use crate::batch_history::write_history_entry_if_needed;
 use crate::batch_report::{gated_post_clean_note, skipped_detail};
+use crate::cleaner::CancelClassified;
 
 /// One batch failure carried as a typed error: the cleaner name plus the
 /// whole `anyhow::Error` (cause/context chain intact), instead of a

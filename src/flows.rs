@@ -5,20 +5,20 @@
 //! the same explicit arguments they had in `main.rs` (PBI 2026-12-09-05).
 //! Pure move, no logic changes.
 
-use sasurahime::{
-    batch, cleaner, cleaners, command, config, doctor, explorer, format, hint, history,
-    interactive, safety, scanner, unattended,
-};
+use cleaner::{CleanOptions, CleanResult, Cleaner};
+use command::SystemCommandRunner;
+use config::Config;
+use sasurahime::progress::ProgressReporter;
 use sasurahime::registry::{
     all_cleaners, builtin_target_names, caches_group_cleaners, clean_by_name,
     clean_by_name_with_thin, core_cleaners, dispatch_clean, log_cleaner_from_config,
     project_artifact_roots, run_clean_target, run_hints_clean, run_xcode_clean, CleanTarget,
     ALL_TARGETS,
 };
-use cleaner::{CleanOptions, CleanResult, Cleaner};
-use command::SystemCommandRunner;
-use config::Config;
-use sasurahime::progress::ProgressReporter;
+use sasurahime::{
+    batch, cleaner, cleaners, command, config, doctor, explorer, format, hint, history,
+    interactive, safety, scanner, unattended,
+};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -673,15 +673,8 @@ pub(crate) fn run_clean_flow(
                     "vm-swap is a no-op: swap files in /private/var/vm are re-initialized on reboot. Nothing was deleted."
                 );
                 // Pure-construct arm otherwise: delegate to the shared seam.
-                let result = clean_by_name(
-                    home,
-                    config,
-                    "vm-swap",
-                    None,
-                    dry_run,
-                    reporter,
-                    clean_opts,
-                )?;
+                let result =
+                    clean_by_name(home, config, "vm-swap", None, dry_run, reporter, clean_opts)?;
                 if result.exit_code() != 0 {
                     std::process::exit(1);
                 };

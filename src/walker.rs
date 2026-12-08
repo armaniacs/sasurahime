@@ -32,7 +32,10 @@ fn base(root: &Path, max_depth: Option<usize>) -> walkdir::WalkDir {
 pub fn walk_entries(root: &Path, max_depth: Option<usize>) -> Vec<walkdir::DirEntry> {
     // Skip contract: permission-denied (and other per-entry) errors are
     // dropped via `ok()` so the walk finishes over the readable remainder.
-    base(root, max_depth).into_iter().filter_map(|e| e.ok()).collect()
+    base(root, max_depth)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .collect()
 }
 
 /// Regular files only under the shared policy (symlink entries are
@@ -85,7 +88,9 @@ mod tests {
                 .collect();
             // Nothing under the symlink target's mirror may be listed twice …
             assert!(
-                !paths.iter().any(|p| p.starts_with(tmp.path().join("link_to_sub"))),
+                !paths
+                    .iter()
+                    .any(|p| p.starts_with(tmp.path().join("link_to_sub"))),
                 "symlink target must not be traversed: {paths:?}"
             );
             // … and the linked content is counted exactly once (via `sub/`).
