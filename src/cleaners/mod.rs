@@ -11,6 +11,7 @@ pub mod generic;
 pub mod gradle;
 pub mod huggingface;
 pub mod ios_backup;
+pub mod large_manual;
 pub mod library_caches;
 pub mod library_logs;
 pub mod lmstudio;
