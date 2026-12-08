@@ -694,6 +694,30 @@ mod tests {
         }
     }
 
+    // PBI 2026-12-08-02: Yes ignores every non-Pruneable status by construction;
+    // this test pins NotFound/Clean alongside Unavailable/Unknown.
+    #[test]
+    fn yes_puts_unavailable_notfound_clean_in_neither_list_for_every_risk() {
+        for risk in [Risk::Safe, Risk::Moderate, Risk::Risky, Risk::Manual] {
+            for status in [
+                ScanStatus::Unavailable,
+                ScanStatus::NotFound,
+                ScanStatus::Clean,
+                ScanStatus::Unknown,
+            ] {
+                let s = selection_for(Variant::Yes, risk, false, &status, false);
+                assert!(
+                    s.run.is_empty(),
+                    "risk {risk:?} status {status:?} must not run"
+                );
+                assert!(
+                    s.skipped.is_empty(),
+                    "risk {risk:?} status {status:?} must not report"
+                );
+            }
+        }
+    }
+
     #[test]
     fn yes_has_no_opt_in() {
         // The --yes flow has no --include-manual flag: the scan results, not

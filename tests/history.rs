@@ -356,3 +356,20 @@ fn assert_rfc3339_local_offset_shape(ts: &str) {
         "YYYY-MM-DDTHH:MM:SS±HH:MM is 25 bytes: {ts}"
     );
 }
+
+#[test]
+fn hints_dry_run_writes_no_history() {
+    // The hint flow is interactive-gated, so a non-TTY run skips at the
+    // gate; either way a dry-run must leave no history behind.
+    let tmp = TempDir::new().unwrap();
+    let output = sasurahime(tmp.path())
+        .args(["clean", "hints", "--dry-run"])
+        .output()
+        .unwrap();
+    let _ = combined_output(&output);
+    let history_path = tmp.path().join(".local/share/sasurahime/history.json");
+    assert!(
+        !history_path.exists(),
+        "hint dry-run must not write history"
+    );
+}

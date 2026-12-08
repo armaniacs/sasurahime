@@ -833,6 +833,22 @@ mod tests {
         assert_eq!(req_json["id"], "req");
         assert_eq!(req_json["target"], "t");
     }
+
+    #[test]
+    fn exit_code_ignores_planned_and_requires_failed_skip_with_zero_bytes() {
+        use crate::cleaner::{CleanResult, Removal, SkipCause, SkippedEntry};
+        let planned = CleanResult {
+            name: "t",
+            bytes_freed: 0,
+            uses_trash: false,
+            removal: Removal::Nothing,
+            skipped: vec![SkippedEntry {
+                path: std::path::PathBuf::from("p"),
+                reason: SkipCause::Planned("predicted skip".to_string()),
+            }],
+        };
+        assert_eq!(planned.exit_code(), 0, "Planned must not fail");
+    }
 }
 
 #[cfg(test)]

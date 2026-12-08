@@ -96,6 +96,8 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing
 gh attestation verify sasurahime-gui-macos-arm64.app.zip --repo armaniacs/sasurahime
 ```
 
+See [Agent Safety Contract](docs/AGENT-CONTRACT.md) for `--yes`/exit-code/`Unavailable` rules agents must follow.
+
 ## Usage
 
 ```bash
