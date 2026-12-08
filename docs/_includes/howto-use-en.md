@@ -240,7 +240,13 @@ The output has two sections:
   copy-paste) and optionally open the folder in Finder.
 
 Default scan roots: `~/Library/Application Support/`, `~/Library/Caches/`,
-`~/.cache/`, `~/.local/share/`. Empty directories (size 0) are never shown.
+`~/.cache/`, `~/.local/share/`, `~/.local/state/`. `~/.cache`, `~/.local/share`,
+and `~/.local/state` defer to `$XDG_CACHE_HOME`, `$XDG_DATA_HOME`, and
+`$XDG_STATE_HOME` when set (invalid values fall back to defaults). A nested
+`logs/log/cache/caches/tmp/temp` directory under `~/.local/share/*` or
+`~/.local/state/*` is shown on its own row when it is 100MiB or larger, or
+30% or more of its parent (the parent row keeps the total). Empty directories
+(size 0) are never shown.
 
 Requires a TTY (terminal).
 
@@ -255,7 +261,7 @@ Requires a TTY (terminal).
 **Examples:**
 
 ```bash
-# Default: top 20 per section across 4 default roots
+# Default: top 20 per section across 5 default roots
 sasurahime explore
 
 # Show only the 5 biggest entries per section

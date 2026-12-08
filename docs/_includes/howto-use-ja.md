@@ -231,7 +231,7 @@ Select unmanaged entries to inspect:
 - **Managed（管理済み）**: sasurahime にクリーン方法が登録されているパス。エントリを選択すると即座に `sasurahime clean <target>` を実行します。クリーン後はテーブルが更新されたサイズで再表示されます。
 - **Not managed（未管理）**: それ以外のすべて。エントリを選択するとフルパスを表示（コピー用）し、Finder でフォルダを開くか確認します。
 
-デフォルトのスキャン対象：`~/Library/Application Support/`・`~/Library/Caches/`・`~/.cache/`・`~/.local/share/`。サイズ 0（空）のディレクトリは表示されません。
+デフォルトのスキャン対象：`~/Library/Application Support/`・`~/Library/Caches/`・`~/.cache/`・`~/.local/share/`・`~/.local/state/`。`~/.cache`・`~/.local/share`・`~/.local/state` は `$XDG_CACHE_HOME`・`$XDG_DATA_HOME`・`$XDG_STATE_HOME` が設定されていればそちらを優先する（不正値は既定にフォールバック）。`~/.local/share/*`・`~/.local/state/*` の下に `logs/log/cache/caches/tmp/temp` があり、100MiB以上または親の30%以上の場合は別行で表示する（親は合計のまま）。サイズ 0（空）のディレクトリは表示されません。
 
 TTY（ターミナル）が必要です。
 
@@ -246,7 +246,7 @@ TTY（ターミナル）が必要です。
 **実行例：**
 
 ```bash
-# デフォルト：4つのデフォルトルートからセクションごと上位 20 件
+# デフォルト：5つのデフォルトルートからセクションごと上位 20 件
 sasurahime explore
 
 # セクションごとに上位 5 件のみ表示
