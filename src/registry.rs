@@ -361,6 +361,9 @@ define_cleaners! {
     VarfoldersClone : "varfolders-clone" => "Chrome code_sign_clone APFS-clone remnants (parents never deleted; skipped while Chrome runs)";
     (|_home, _config| cleaners::varfolders_clone::VarfoldersCloneCleaner::from_env(Box::new(SystemCommandRunner))),
 
+    Retention : "retention" => "Generational retention: latest graphify-out generation plus video-project regenerable caches";
+    (|home, config| cleaners::retention_generations::RetentionGenerationsCleaner::new(crate::registry::project_artifact_roots(home, config))),
+
     ;
     Caches : "caches"
         => "Clean all generic caches (bun, go, pip, node-gyp, npm, yarn, pnpm)" ;
@@ -1056,6 +1059,7 @@ mod tests {
         ("library-caches", cleaner::Risk::Manual),
         ("orphan-containers", cleaner::Risk::Manual),
         ("project-artifacts", cleaner::Risk::Manual),
+        ("retention", cleaner::Risk::Manual),
         // Risky: destructive or irreversible.
         ("ios-backup", cleaner::Risk::Risky),
         ("apfs-snapshot", cleaner::Risk::Risky),
