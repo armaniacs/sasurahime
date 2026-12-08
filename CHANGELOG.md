@@ -4,6 +4,45 @@ All notable changes to sasurahime will be documented in this file. The format is
 
 ---
 
+## [Unreleased]
+
+### Added
+
+- **XDG-aware explore defaults with state roots and dual-match managed check.**
+  The default explore roots are five XDG-conformant locations (two Apple
+  defaults plus `~/.cache`, `~/.local/share` and `~/.local/state`), honoring
+  XDG environment overrides with a warning and fallback. The managed check
+  matches both the cleaner list and the on-disk layout (dual-match), fixing
+  the pre-commit explore/clean drift. `DATA`/`STATE` children named
+  `logs`/`log`/`cache`/`caches`/`tmp`/`temp` get a conditional second layer
+  (shown when over 100 MiB or 30% of the parent), and the parent size flows
+  into the web views, the GUI DTO and the TUI indent display.
+
+### Documentation
+
+- **Agent safety contract (`docs/AGENT-CONTRACT.md`).** The four rules an
+  external agent must follow (`--yes` runs Safe targets only, `dry-run`
+  before confirm, the single-vs-batch exit-code asymmetry, `Unavailable`
+  excluded from totals), with the Status/SkipReason/exit-code tables and the
+  recommended `scan --json` → `clean <target> --dry-run` → confirm order.
+  Linked from the README and the English/Japanese HOWTO-USE guides.
+
+### Internal
+
+- **Structural cleanup round with no behavior change.** The special-target
+  dispatch match is exhaustive (a future variant breaks the build instead of
+  panicking at runtime); the pure-construct `ollama` / `ios-backup` /
+  `vm-swap` arms delegate to the shared `clean_by_name` seam; traversal
+  lives in the new `walker` seam (symlink never followed, permission errors
+  skipped, `max_depth`) with the five hand-rolled `WalkDir` sites migrated
+  onto parity goldens; the `run_*` flows moved to a binary-local `flows`
+  module so `main.rs` only dispatches; `batch` split into
+  run/report/history modules behind the same `batch::X` paths; and the
+  unused `walker::dir_size` duplicate was removed in favor of
+  `format::dir_size` as the single byte-count implementation.
+
+---
+
 ## [0.5.3] - 2026-12-08
 
 ### Added
