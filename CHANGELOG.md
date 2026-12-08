@@ -4,7 +4,7 @@ All notable changes to sasurahime will be documented in this file. The format is
 
 ---
 
-## [Unreleased]
+## [0.5.3] - 2026-12-08
 
 ### Added
 
@@ -12,25 +12,33 @@ All notable changes to sasurahime will be documented in this file. The format is
   worktree checkouts (`.worktrees/*/target`) and manifest-paired
   `$TMPDIR/**/target` are detected alongside the configured roots, and
   `clean` refuses dirty repositories (`git status` / `git worktree list`
-  fail-closed gate) instead of deleting uncommitted work.
+  fail-closed gate, now walked up to the enclosing repo so monorepo
+  subpackages are gated too) instead of deleting uncommitted work.
+  Linked-worktree enumeration never follows symlinks.
 - **Process-guard foundation and `zed-agents` target.** Running-state
   checks are three-valued (Running/Stopped/Unknown, Unknown fails
-  closed), `--yes` consults `quits_running_apps`, `doctor` reports pgrep
-  availability, and Zed's `external_agents` leftovers are cleaned with
-  running-process protection.
+  closed): pgrep exit 2 and signal death read as Unknown instead of
+  "proven absent". `--yes` consults `quits_running_apps`, `doctor`
+  verifies pgrep actually answers a no-match probe, and Zed's
+  `external_agents` leftovers are cleaned with running-process
+  protection. Both `zed-agents` and `varfolders-clone` are Manual and
+  never run unattended.
 - **`varfolders-clone` target with honest freed reporting.** APFS
   `code_sign_clone.*` remnants are removed allowlist-only (parents never
   touched, Chrome-running fails closed), and large-clone cleanups report
   logical vs physical freed bytes separately so delayed purgeable
-  reclamation is not mistaken for missing recovery.
+  reclamation is not mistaken for missing recovery. Informative refusals
+  ride the log on success instead of flipping the exit code.
 - **Ordered Colima teardown.** Stop → delete → uninstall → remnant order
   with running-state branching, `brew services` awareness, and a
   VM-disk-checked double-confirmed fallback full-delete (non-TTY
-  refused, never unattended).
+  refused, never unattended). An Unknown VM holds fstrim like a stopped
+  one, with an explicit re-run note.
 - **Python toolchain recovery in the right order.** Stale `.venv`
   directories (pyvenv.cfg-paired) are detected as project artifacts and
   removed before `uv cache prune --force` runs, plus a `Mozilla.sccache`
-  target for the browser-build cache remnants.
+  target for the browser-build cache remnants (age-gated on the newest
+  contained mtime, not the directory mtime).
 - **Partial deletion for AI tools.** Kilo keeps its database, storage and
   credentials while only `indexing`/`snapshot` caches are removed, and
   LM Studio keeps conversations and settings while `extensions`/`models`
@@ -38,8 +46,9 @@ All notable changes to sasurahime will be documented in this file. The format is
   while their processes run.
 - **Generational retention.** The newest dated generation and root
   artifacts are kept while older generations are removed; video-project
-  regenerable caches are deleted only with `.gitignore` confirmation,
-  outputs and manuscripts stay protected.
+  regenerable caches are deleted only with `.gitignore` confirmation
+  (symlinked gitignores never confirm), outputs and manuscripts stay
+  protected. Global age/size filters are honored.
 - **Large Manual targets with one-by-one decisions.** Aerials videos,
   Claude VM bundles, Code WebStorage and ONNX models are listed with
   size, recency and trade-offs for individual approval, with a
@@ -48,6 +57,10 @@ All notable changes to sasurahime will be documented in this file. The format is
 
 ### Fixed
 
+- **Bare `clean hints` re-probes liveness fail-closed.** The display
+  mapping reads a failed probe as not-running, but the deletion no
+  longer trusts it: an Unknown hint is skipped with a warning, and the
+  dry run predicts that skip instead of promising a clearance.
 - **CLI-delegated and dry-run removals report honestly.** Delegated-tool
   failures record unknown removal instead of asserting verified
   nothing-removed; plugin and brew dry runs carry plan bytes without
@@ -57,6 +70,18 @@ All notable changes to sasurahime will be documented in this file. The format is
   `Info.plist` entries that exist but cannot be read (top-level and
   nested) and symlinked app-holder folders mark the scan unverified, and
   the interactive orphan clean re-scans after selection.
+- **Scan overlap note for manifest-paired node_modules.** A stale,
+  manifest-paired and gitignore-confirmed `node_modules` is claimed by
+  both the project-artifacts and retention rows; the scan now says so
+  instead of silently double-counting the total.
+
+### Dependencies
+
+- **7 semver-compatible bumps, including a serde_json security fix.**
+  `serde_json` 1.0.156 → 1.0.157 remediates RUSTSEC-2026-0650 (stack
+  overflow parsing untrusted input) and RUSTSEC-2026-0649 (RawValue Map
+  validation skip); plus block-buffer, console, dialoguer, getrandom,
+  hyper and r-efi. No source changes required.
 
 ---
 
