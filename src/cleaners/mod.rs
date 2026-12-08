@@ -23,6 +23,7 @@ pub mod plugin;
 pub mod pre_commit;
 pub mod project_artifacts;
 pub mod retention;
+pub mod retention_generations;
 pub mod rustup;
 pub mod sccache;
 pub mod uv;

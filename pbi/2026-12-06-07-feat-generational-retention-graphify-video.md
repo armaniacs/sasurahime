@@ -21,10 +21,10 @@ Scenario: 動画プロジェクトの再生成部分のみ削除する
 ```
 
 ## 受け入れ基準
-- [ ] 保持規則：最新1日付フォルダ＋ルートファイル＋`cache/`（＋`.graphify_*`）残し、過去日付のみ削除。`find ... -name '2026-*' ! -name '<LATEST>'` 相当をコード化
-- [ ] 動画キャッシュ：`.browsers`/`node_modules`/`.npm-cache`/`.work`/`tmp-profile*` のみ対象。`output/`・`remotion/src`・`public/`・原稿はallowlist保護
-- [ ] `.gitignore` 対象確認を検出条件に含める（対象外は候補化しない）
-- [ ] `reports/mutation`・`coverage`等の `.gitignore` レポートも確認のうえ削除可能に（既定は候補表示＋明示選択）
+- [x] 保持規則：最新1日付フォルダ＋ルートファイル＋`cache/`（＋`.graphify_*`）残し、過去日付のみ削除。`find ... -name '2026-*' ! -name '<LATEST>'` 相当をコード化
+- [x] 動画キャッシュ：`.browsers`/`node_modules`/`.npm-cache`/`.work`/`tmp-profile*` のみ対象。`output/`・`remotion/src`・`public/`・原稿はallowlist保護
+- [x] `.gitignore` 対象確認を検出条件に含める（対象外は候補化しない）
+- [x] `reports/mutation`・`coverage`等の `.gitignore` レポートも確認のうえ削除可能に（既定は候補表示＋明示選択）
 
 ## テスト戦略（t_wadaスタイル）
 ### E2Eテスト
@@ -59,7 +59,7 @@ grep -rn "ManualOnly\|Risk::Manual" src/registry.rs | head -20
 - 実時刻依存flake。日付生成を注入化すること
 
 ## Definition of Done
-- [ ] 全BDDシナリオが自動テストとして実装されパスする
-- [ ] 最新世代残存の回帰テストあり
-- [ ] clippy 0、fmt clean
+- [x] 全BDDシナリオが自動テストとして実装されパスする
+- [x] 最新世代残存の回帰テストあり
+- [x] clippy 0、fmt clean
 - [ ] ドキュメント更新済み
