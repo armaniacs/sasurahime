@@ -38,4 +38,5 @@ pub mod skip_report;
 pub mod test_helpers;
 pub mod trash;
 pub mod unattended;
+pub mod walker;
 pub mod web;
