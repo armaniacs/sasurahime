@@ -99,7 +99,14 @@ pub struct ExploreEntry {
     pub size: u64,
     /// `Some("brew")` when a registered cleaner owns this path; `None` otherwise.
     pub managed: Option<&'static str>,
+    /// None = 第1階層、Some(parent_bytes) = 第2階層 (「親の39%」表示用)。
+    pub parent_size: Option<u64>,
 }
+
+/// 第2層の対象子名 (3系統6名で固定)。
+const SECOND_LAYER_NAMES: [&str; 6] = ["logs", "log", "cache", "caches", "tmp", "temp"];
+/// 100MiB (specで固定したバイト数)。
+const SECOND_LAYER_MIN_BYTES: u64 = 104_857_600;
 
 pub struct ExploreOptions {
     /// Directories to scan (first level only).
@@ -212,6 +219,17 @@ fn is_managed(path: &Path, home: &Path) -> Option<&'static str> {
     None
 }
 
+/// `true` when `root` is the resolved DATA or STATE dir (second-layer scope).
+/// 判定は「root が data_dir/state_dir と等しいか」で行う (home.join ではなく
+/// default_roots と同じ resolve 済みパスと比較すること)。
+fn is_data_or_state_root(root: &Path, home: &Path) -> bool {
+    let data =
+        crate::safety::resolve_env_dir("XDG_DATA_HOME", "", home.join(".local/share"), "explore");
+    let state =
+        crate::safety::resolve_env_dir("XDG_STATE_HOME", "", home.join(".local/state"), "explore");
+    root == data || root == state
+}
+
 /// Collects all first-level entries across `roots`, invoking `on_entry` after
 /// measuring each candidate entry. Skips missing roots and empty dirs silently.
 pub(crate) fn collect_entries_with_progress<F>(
@@ -228,13 +246,13 @@ where
             continue;
         };
         for entry in rd.flatten() {
-            candidates.push(entry.path());
+            candidates.push((root.clone(), entry.path()));
         }
     }
     let total = candidates.len();
     let mut total_bytes: u64 = 0;
     let mut entries = Vec::new();
-    for (idx, path) in candidates.into_iter().enumerate() {
+    for (idx, (root, path)) in candidates.into_iter().enumerate() {
         let size = dir_size(&path);
         total_bytes = total_bytes.saturating_add(size);
         on_entry(&path, size, idx + 1, total, total_bytes);
@@ -243,10 +261,38 @@ where
         }
         let managed = is_managed(&path, home);
         entries.push(ExploreEntry {
-            path,
+            path: path.clone(),
             size,
             managed,
+            parent_size: None,
         });
+        // roots が解決後のDATA/STATEディレクトリ配下のときだけ第2層を見る。
+        if is_data_or_state_root(&root, home) {
+            for name in SECOND_LAYER_NAMES {
+                let child = path.join(name);
+                if !child.is_dir() {
+                    continue;
+                }
+                let child_size = dir_size(&child);
+                if child_size == 0 {
+                    continue;
+                }
+                let big_enough = child_size >= SECOND_LAYER_MIN_BYTES
+                    || (size > 0 && child_size * 100 >= size * 30);
+                if !big_enough {
+                    continue;
+                }
+                let child_managed = is_managed(&child, home).or(managed);
+                // 進捗コールバックにも1件として報告する (total は事後的に増えるため
+                // ここでは報告せず、entries への追加のみ行う。SSE の monotonic 性を壊さない)。
+                entries.push(ExploreEntry {
+                    path: child,
+                    size: child_size,
+                    managed: child_managed,
+                    parent_size: Some(size),
+                });
+            }
+        }
     }
     entries
 }
@@ -493,6 +539,7 @@ mod tests {
             path: PathBuf::from("/fake"),
             size,
             managed: None,
+            parent_size: None,
         }
     }
 
@@ -855,6 +902,87 @@ mod tests {
         let (managed, unmanaged) = explore_results(home.path(), &opts);
         assert!(managed.is_empty());
         assert!(unmanaged.is_empty());
+    }
+
+    // ── Task 2: conditional second layer (DATA/STATE children) ───────────
+
+    #[test]
+    fn second_layer_expands_large_logs_and_skips_tiny_tmp() {
+        // is_data_or_state_root reads XDG_* env: pin env so the test is
+        // deterministic regardless of the ambient environment.
+        let _lock = crate::context::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let _g1 = crate::test_helpers::EnvGuard::set("XDG_DATA_HOME", "");
+        let _g2 = crate::test_helpers::EnvGuard::set("XDG_STATE_HOME", "");
+        let home = tempfile::TempDir::new().unwrap();
+        let tool = home.path().join(".local/share/bigtool");
+        std::fs::create_dir_all(tool.join("logs")).unwrap();
+        std::fs::create_dir_all(tool.join("tmp")).unwrap();
+        // logs は 100MiB 以上にするためスパースではなく実データを書くのは重いので、
+        // このテストではしきい値の「親の30%」側で引っかかるよう小さめ構成にする:
+        // 親全体に対する子の割合ロジックは同じ関数を通る。
+        //
+        // NOTE: dir_size は st_blocks×512 (物理ブロック) で測るため、端数サイズは
+        // ブロック単位に切り上がる。親に対する logs の比率を確実に30%以上、
+        // tmp の比率を確実に30%未満にするよう、親本体 (main.bin) を logs と同規模
+        // (100KiB) にして tmp (1B) との差をつける。
+        std::fs::write(tool.join("logs/big.bin"), vec![7u8; 102_400]).unwrap();
+        std::fs::write(tool.join("tmp/tiny"), b"x").unwrap();
+        std::fs::write(tool.join("main.bin"), vec![8u8; 102_400]).unwrap();
+        let opts = super::ExploreOptions {
+            roots: vec![home.path().join(".local/share")],
+            top: None,
+            dry_run: false,
+        };
+        let (managed, unmanaged) = super::explore_results(home.path(), &opts);
+        let all: Vec<_> = managed.iter().chain(unmanaged.iter()).collect();
+        let child = all.iter().find(|e| e.path.ends_with("bigtool/logs"));
+        assert!(child.is_some(), "大きい logs は別行になること");
+        assert_eq!(
+            child.unwrap().parent_size,
+            Some(
+                all.iter()
+                    .find(|e| e.path.ends_with("bigtool"))
+                    .map(|e| e.size)
+                    .unwrap_or(0)
+            )
+        );
+        assert!(
+            all.iter().all(|e| !e.path.ends_with("bigtool/tmp")),
+            "小さい tmp は省略されること"
+        );
+    }
+
+    #[test]
+    fn second_layer_ignored_outside_data_state_roots() {
+        // `.cache/*` と `Library/*` は対象外: 子が親の30%以上でも別行にしない。
+        let _lock = crate::context::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let _g1 = crate::test_helpers::EnvGuard::set("XDG_CACHE_HOME", "");
+        let _g2 = crate::test_helpers::EnvGuard::set("XDG_DATA_HOME", "");
+        let _g3 = crate::test_helpers::EnvGuard::set("XDG_STATE_HOME", "");
+        let home = tempfile::TempDir::new().unwrap();
+        let tool = home.path().join(".cache/bigtool");
+        std::fs::create_dir_all(tool.join("logs")).unwrap();
+        std::fs::write(tool.join("logs/big.bin"), vec![7u8; 102_400]).unwrap();
+        std::fs::write(tool.join("main.bin"), vec![8u8; 1024]).unwrap();
+        let opts = super::ExploreOptions {
+            roots: vec![home.path().join(".cache")],
+            top: None,
+            dry_run: false,
+        };
+        let (managed, unmanaged) = super::explore_results(home.path(), &opts);
+        let all: Vec<_> = managed.iter().chain(unmanaged.iter()).collect();
+        assert!(
+            all.iter().all(|e| !e.path.ends_with("bigtool/logs")),
+            "CACHE配下では第2層を展開しないこと"
+        );
+        assert!(
+            all.iter().any(|e| e.path.ends_with("bigtool")),
+            "親行自体は残ること"
+        );
     }
 
     // ── PBI-50: the in-process seam for managed entries ────────────────────
