@@ -374,7 +374,7 @@ define_cleaners! {
     (|_home, _config| cleaners::varfolders_clone::VarfoldersCloneCleaner::from_env(Box::new(SystemCommandRunner))),
 
     Retention : "retention" => "Generational retention: latest graphify-out generation plus video-project regenerable caches";
-    (|home, config| cleaners::retention_generations::RetentionGenerationsCleaner::new(crate::registry::project_artifact_roots(home, config))),
+    (|home, config| cleaners::retention_generations::RetentionGenerationsCleaner::new(crate::registry::project_artifact_roots(home, config)).with_config(config)),
 
     ;
     Caches : "caches"
@@ -1072,6 +1072,14 @@ mod tests {
         ("orphan-containers", cleaner::Risk::Manual),
         ("project-artifacts", cleaner::Risk::Manual),
         ("retention", cleaner::Risk::Manual),
+        ("python-toolchain", cleaner::Risk::Manual),
+        ("zed-agents", cleaner::Risk::Manual),
+        ("lmstudio", cleaner::Risk::Manual),
+        ("aerials", cleaner::Risk::Manual),
+        ("claude-vm", cleaner::Risk::Manual),
+        ("code-webstorage", cleaner::Risk::Manual),
+        ("onnx-models", cleaner::Risk::Manual),
+        ("varfolders-clone", cleaner::Risk::Manual),
         // Risky: destructive or irreversible.
         ("ios-backup", cleaner::Risk::Risky),
         ("apfs-snapshot", cleaner::Risk::Risky),
@@ -1092,6 +1100,7 @@ mod tests {
         ("cargo", cleaner::Risk::Moderate),
         ("docker", cleaner::Risk::Moderate),
         ("orbstack", cleaner::Risk::Moderate),
+        ("sccache", cleaner::Risk::Moderate),
         ("cocoapods", cleaner::Risk::Moderate),
         ("spm", cleaner::Risk::Moderate),
         ("conda", cleaner::Risk::Moderate),

@@ -71,10 +71,11 @@ pub(crate) fn denied_paths(home: &Path) -> Vec<&'static str> {
 /// closed to `Unknown` (skip + warn) instead of deleting under a live app.
 /// `None` means process detection works; `Some` is the warning to show.
 ///
-/// The unit under test is this pure mapping; `run` feeds it with the real
-/// `SystemCommandRunner.exists("pgrep")` PATH lookup (no spawn, so the
-/// check itself can never hang — the 30s `command.rs` timeout that bounds
-/// every real probe surfaces as `Unknown` at each call site, never here).
+/// The unit under test is this pure mapping; `run` feeds it with the
+/// no-match probe (`pgrep_usable`), which spawns exactly one search for
+/// an impossible name — the check itself can never hang or match
+/// anything, and the 30s `command.rs` timeout that bounds every real
+/// probe surfaces as `Unknown` at each call site, never here).
 pub(crate) fn pgrep_report(pgrep_available: bool) -> Option<&'static str> {
     if pgrep_available {
         None
@@ -87,6 +88,21 @@ pub(crate) fn pgrep_report(pgrep_available: bool) -> Option<&'static str> {
     }
 }
 
+/// Runs a no-match probe: `pgrep -x` against a name that cannot exist
+/// must exit 1. Presence on PATH is not enough — a pgrep that cannot
+/// spawn or answer would silently turn every running guard Unknown, so
+/// `doctor` verifies the probe actually works. Read-only and fast: the
+/// query matches nothing by construction.
+pub(crate) fn pgrep_usable(runner: &dyn crate::command::CommandRunner) -> bool {
+    if !runner.exists("pgrep") {
+        return false;
+    }
+    matches!(
+        runner.run("pgrep", &["-x", "sasurahime-no-such-process-7f3a"]),
+        Ok(out) if out.status.code() == Some(1)
+    )
+}
+
 /// Runs the `doctor` subcommand: reports protected paths that Full Disk
 /// Access gates, with granting instructions, plus the pgrep availability
 /// the process guards depend on. Informational only: never changes any
@@ -97,10 +113,7 @@ pub fn run(home: &Path) {
     let denied = denied_paths(home);
 
     println!("\nChecking process detection (pgrep)...");
-    let pgrep_warning = pgrep_report(crate::command::CommandRunner::exists(
-        &SystemCommandRunner,
-        "pgrep",
-    ));
+    let pgrep_warning = pgrep_report(pgrep_usable(&SystemCommandRunner));
     match &pgrep_warning {
         None => println!("pgrep is available."),
         Some(w) => println!("Warning: {w}"),
@@ -209,6 +222,24 @@ mod tests {
     #[test]
     fn pgrep_report_is_silent_when_pgrep_is_available() {
         assert_eq!(pgrep_report(true), None);
+    }
+
+    #[test]
+    fn pgrep_usable_requires_a_working_no_match_probe() {
+        use crate::test_helpers::MockRunner;
+        // Present and answering: exit 1 on the impossible name.
+        assert!(pgrep_usable(
+            &MockRunner::new().with_exit_code("pgrep", 1 << 8)
+        ));
+        // Missing from PATH.
+        assert!(!pgrep_usable(&MockRunner::new().with_not_found()));
+        // Present but broken: spawn failure, error exit, or an
+        // impossible match (exit 0) all read as unusable.
+        assert!(!pgrep_usable(&MockRunner::new().with_failure("pgrep")));
+        assert!(!pgrep_usable(
+            &MockRunner::new().with_exit_code("pgrep", 2 << 8)
+        ));
+        assert!(!pgrep_usable(&MockRunner::new().with_success("pgrep")));
     }
 
     #[test]

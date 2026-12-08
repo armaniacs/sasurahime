@@ -681,19 +681,28 @@ impl CliCleaner {
         if let Some(detect_dir) = detect_dir {
             // A stopped VM cannot discard blocks: skip the fstrim follow-up
             // explicitly (prune-only result) instead of failing into it.
+            // An Unknown VM is held the same way: trimming against
+            // unconfirmed liveness risks racing a live VM, so prune-only
+            // plus an explicit re-run note — never a silent trim.
             // The destructive stop/delete/uninstall steps from the field
             // recipe stay manual: this cleaner never runs them, it only
-            // refuses to race a live VM and to trim a stopped one.
-            let skip_fstrim = matches!(colima_state, Some(RunningState::Stopped));
+            // refuses to race a live VM and to trim a stopped or
+            // unverifiable one.
+            let fstrim_hold: Option<&str> = match colima_state {
+                Some(RunningState::Stopped) => Some("colima VM is stopped (`colima status` reports no live VM): ran prune only, skipped fstrim - start the VM and re-run to discard disk blocks"),
+                Some(RunningState::Unknown) => Some("colima liveness unknown (`colima status` and pgrep both inconclusive): ran prune only, skipped fstrim - re-run to discard disk blocks once the VM state is certain"),
+                _ => None,
+            };
             for (extra_program, extra_args, remedy) in &self.extra_commands {
-                if skip_fstrim && self.is_colima() && *extra_program == "colima" {
-                    let reason = "colima VM is stopped (`colima status` reports no live VM): ran prune only, skipped fstrim - start the VM and re-run to discard disk blocks";
-                    eprintln!("[{}] {reason}", self.display_name);
-                    colima_skips.push(SkippedEntry {
-                        path: detect_dir.to_path_buf(),
-                        reason: SkipCause::Reason(reason.to_string()),
-                    });
-                    continue;
+                if let Some(reason) = fstrim_hold {
+                    if self.is_colima() && *extra_program == "colima" {
+                        eprintln!("[{}] {reason}", self.display_name);
+                        colima_skips.push(SkippedEntry {
+                            path: detect_dir.to_path_buf(),
+                            reason: SkipCause::Reason(reason.to_string()),
+                        });
+                        continue;
+                    }
                 }
                 println!("$ {extra_program} {}", extra_args.join(" "));
                 match self.runner.run(extra_program, extra_args) {
@@ -1287,6 +1296,10 @@ impl Cleaner for PythonToolchainCleaner {
     ) -> Result<CleanResult> {
         // The one safe order, pinned by the call-sequence tests below:
         // venv deletion first, prune after. Never the reverse.
+        // Phase 1 currently has no fallible steps and no cancel path, so
+        // this `?` cannot fire today; if fallible steps are ever added,
+        // degrade into a recorded skip (like the phase-2 arm below) and
+        // continue the prune instead of aborting it.
         let phase1 = self.artifacts_cleaner().clean(dry_run, reporter, opts)?;
         let phase2 = match self.uv_cleaner().clean(dry_run, reporter, opts) {
             Ok(result) => result,
@@ -2294,6 +2307,19 @@ mod tests {
     }
 
     #[test]
+    fn colima_branches_key_on_the_colima_constructor() {
+        // Every colima-specific safety branch (running-state probe, brew
+        // service skip, fstrim hold, double-confirmed fallback) rides
+        // `is_colima()`, which keys on the display name: pin the coupling
+        // so a rename or a second cleaner reusing the name cannot
+        // silently gain or lose the ordered-teardown behavior.
+        let tmp = tempfile::TempDir::new().unwrap();
+        assert!(CliCleaner::colima_prune(tmp.path(), Box::new(MissingToolRunner)).is_colima());
+        assert!(!CliCleaner::docker(tmp.path(), Box::new(MissingToolRunner)).is_colima());
+        assert!(!CliCleaner::bun(Box::new(MissingToolRunner)).is_colima());
+    }
+
+    #[test]
     fn colima_advisory_reports_disk_images() {
         let tmp = tempfile::TempDir::new().unwrap();
         write_sparse_image(&tmp.path().join(".colima/_lima/colima/disk"));
@@ -2852,6 +2878,47 @@ mod tests {
             result.skipped[0].reason.to_string().contains("fstrim"),
             "the skip must name fstrim: {:?}",
             result.skipped[0].reason
+        );
+    }
+
+    #[test]
+    fn colima_unknown_liveness_runs_prune_only_and_never_fstrim() {
+        // Fail-closed: `colima status` fails AND pgrep errors (Unknown) —
+        // fstrim must not run against unconfirmed liveness. Prune still
+        // runs, and the hold is recorded as an explicit skip.
+        if prompt::is_interactive() {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        let stub = ColimaOrderStub {
+            status_code: 1,
+            pgrep_error: true,
+            ..ColimaOrderStub::new()
+        };
+        let cleaner = colima_with_measurable_tree(tmp.path(), stub.clone());
+        let result = cleaner
+            .clean(
+                false,
+                &crate::progress::DeepSuppressReporter,
+                &crate::cleaner::CleanOptions::default(),
+            )
+            .unwrap();
+        let calls = stub.calls();
+        assert!(
+            calls.iter().any(|c| c == "colima prune --all --force"),
+            "prune still runs when liveness is unknown: {calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|c| c.starts_with("colima ssh")),
+            "fstrim must not run when liveness is unknown: {calls:?}"
+        );
+        assert!(
+            result
+                .skipped
+                .iter()
+                .any(|s| s.reason.to_string().contains("liveness unknown")),
+            "the Unknown hold must be recorded: {:?}",
+            result.skipped
         );
     }
 

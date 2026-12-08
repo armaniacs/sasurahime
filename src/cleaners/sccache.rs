@@ -7,14 +7,15 @@
 use crate::cleaner::{
     CleanOptions, CleanResult, Cleaner, PerCleanerFilters, Risk, ScanResult, ScanStatus,
 };
-use crate::cleaners::generic::{meets_age_filter, meets_size_filter};
+use crate::cleaners::age;
+use crate::cleaners::generic::meets_size_filter;
 use crate::command::CommandRunner;
 use crate::config::Config;
 use crate::format::dir_size;
 use crate::progress::ProgressReporter;
 use anyhow::Result;
-use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 pub struct SccacheCleaner {
     dir: PathBuf,
@@ -68,6 +69,31 @@ impl SccacheCleaner {
     fn filters(&self) -> (Option<u32>, Option<u64>) {
         (self.older_than_days, self.larger_than_mb)
     }
+
+    /// The newest file mtime anywhere under the cache dir. Directory mtime
+    /// alone cannot judge activity: cache hits do not create or delete
+    /// entries, so a hot cache with a stable file set looks "old" by its
+    /// top dir alone. Only read when an age filter is actually set.
+    fn newest_mtime(dir: &Path) -> Option<SystemTime> {
+        walkdir::WalkDir::new(dir)
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_file())
+            .filter_map(|e| e.metadata().ok())
+            .filter_map(|m| m.modified().ok())
+            .max()
+    }
+
+    /// The age gate: without a filter everything passes; with one, the
+    /// newest contained mtime must clear it (an unreadable or empty tree
+    /// fails closed out of the scan).
+    fn age_ok(&self, older_than_days: Option<u32>) -> bool {
+        match older_than_days {
+            None => true,
+            Some(days) => Self::newest_mtime(&self.dir)
+                .is_some_and(|t| age::is_older_than(t, SystemTime::now(), days)),
+        }
+    }
 }
 
 impl Cleaner for SccacheCleaner {
@@ -102,10 +128,7 @@ impl Cleaner for SccacheCleaner {
             return make_result(ScanStatus::NotFound);
         }
         let (older_than_days, larger_than_mb) = self.filters();
-        if fs::metadata(&self.dir)
-            .map(|m| !meets_age_filter(&m, older_than_days))
-            .unwrap_or(true)
-        {
+        if !self.age_ok(older_than_days) {
             return make_result(ScanStatus::NotFound);
         }
         let size = crate::scan_cache::cached_dir_size(&self.dir);
@@ -138,9 +161,7 @@ impl Cleaner for SccacheCleaner {
         };
         let mut items: Vec<(PathBuf, u64)> = Vec::new();
         if self.dir.exists() {
-            let age_ok = fs::metadata(&self.dir)
-                .map(|m| meets_age_filter(&m, older))
-                .unwrap_or(false);
+            let age_ok = self.age_ok(older);
             let size = dir_size(&self.dir);
             if age_ok && meets_size_filter(size, larger) {
                 items.push((self.dir.clone(), size));
@@ -230,6 +251,43 @@ mod tests {
         let result = cleaner.detect();
         assert!(matches!(result.status, ScanStatus::Pruneable(_)));
         assert_eq!(result.bytes_for_test(), crate::format::dir_size(&dir));
+    }
+
+    #[test]
+    fn age_filter_reads_cache_activity_not_the_dir_mtime() {
+        // A hot cache with a stable file set: the top dir looks old, but
+        // a fresh hit inside means activity. The age gate must read the
+        // newest contained mtime, not the directory's own.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("Library/Caches/Mozilla.sccache");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_sized(&dir, "old.bin", 4096);
+        write_sized(&dir, "fresh-hit.bin", 4096);
+        make_old(&dir.join("old.bin"));
+        // The top dir itself looks old: the age gate must still see the
+        // fresh hit inside it.
+        make_old(&dir);
+
+        let stale = SccacheCleaner::new(tmp.path(), Box::new(crate::command::SystemCommandRunner))
+            .with_older_than(30);
+        assert!(
+            matches!(
+                stale.detect().status,
+                ScanStatus::NotFound | ScanStatus::Clean
+            ),
+            "a recently-hit cache is not stale"
+        );
+
+        make_old(&dir.join("fresh-hit.bin"));
+        let idle = SccacheCleaner::new(tmp.path(), Box::new(crate::command::SystemCommandRunner))
+            .with_older_than(30);
+        assert!(
+            matches!(
+                idle.detect().status,
+                ScanStatus::Pruneable(_) | ScanStatus::Clean
+            ),
+            "a fully idle cache passes the age gate"
+        );
     }
 
     #[test]

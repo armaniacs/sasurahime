@@ -406,7 +406,10 @@ mod tests {
                         .filter(|(p, _)| p == "pgrep")
                         .count();
                     let still_running = is_running && pgrep_count <= self.gone_after_pgrep_calls;
-                    Ok(make_output(if still_running { 0 } else { 1 }, ""))
+                    // Real exit codes as raw wait statuses: 0 = match,
+                    // 1 << 8 = no match. A bare 1 would be signal death,
+                    // which the 3-valued core reads as Unknown.
+                    Ok(make_output(if still_running { 0 } else { 1 << 8 }, ""))
                 }
                 "osascript" | "open" | "rm" => {
                     let code = self

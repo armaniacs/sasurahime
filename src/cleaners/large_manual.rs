@@ -857,7 +857,7 @@ mod tests {
     /// pgrep stopped + df answering: the full Tier-2 re-measurement path.
     fn runner_stopped() -> MockRunner {
         MockRunner::new()
-            .with_exit_code("pgrep", 1)
+            .with_exit_code("pgrep", 1 << 8)
             .with_stdout("df", DF_STDOUT)
     }
 

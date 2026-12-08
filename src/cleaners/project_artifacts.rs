@@ -88,8 +88,11 @@ pub struct ProjectArtifactsCleaner {
 /// differently, so `node_modules` in two projects never collide.
 pub fn artifact_id(path: &Path) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in path.to_string_lossy().bytes() {
-        hash ^= u64::from(byte);
+    // Hash the raw bytes, not the lossy rendering: two distinct
+    // non-UTF-8 paths share a lossy string, and selecting one id must
+    // never resolve to the other.
+    for byte in path.as_os_str().as_encoded_bytes() {
+        hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x0100_0000_0001_00b3);
     }
     format!("pa-{hash:016x}")
@@ -329,7 +332,12 @@ impl ProjectArtifactsCleaner {
             };
             for child in children.filter_map(|c| c.ok()) {
                 let path = child.path();
-                if path.is_dir() {
+                // Never follow symlinks: a symlinked child would redirect
+                // detection (and deletion) outside the scanned tree.
+                let is_real_dir = std::fs::symlink_metadata(&path)
+                    .map(|m| m.file_type().is_dir())
+                    .unwrap_or(false);
+                if is_real_dir {
                     projects.push(path);
                 }
             }
@@ -349,7 +357,12 @@ impl ProjectArtifactsCleaner {
             for project_dir in self.linked_worktree_projects(&root) {
                 for (artifact_name, _) in ARTIFACT_RULES {
                     let artifact_dir = project_dir.join(artifact_name);
-                    if !artifact_dir.is_dir() {
+                    // No-follow, like the main walk: a symlinked artifact
+                    // dir is never a candidate.
+                    let is_real_dir = std::fs::symlink_metadata(&artifact_dir)
+                        .map(|m| m.file_type().is_dir())
+                        .unwrap_or(false);
+                    if !is_real_dir {
                         continue;
                     }
                     if !seen.insert(artifact_dir.clone()) {
@@ -397,20 +410,39 @@ impl ProjectArtifactsCleaner {
         }
     }
 
+    /// The nearest `.git` entry at or above `dir` (a dir for checkouts, a
+    /// file for linked-worktree gitdirs, any symlink — an unreadable or
+    /// dangling entry counts as present: the gate then probes and fails
+    /// closed on the error instead of passing blind).
+    fn enclosing_git_dir(dir: &Path) -> Option<PathBuf> {
+        let mut current = Some(dir);
+        while let Some(d) = current {
+            if std::fs::symlink_metadata(d.join(".git")).is_ok() {
+                return Some(d.join(".git"));
+            }
+            current = d.parent();
+        }
+        None
+    }
+
     /// The fail-closed git gate for one project dir. Returns `None` when the
     /// artifact may be deleted, `Some(reason)` when it must be skipped.
     ///
-    /// Pass: no `.git` entry (not a git checkout — the legacy mtime-only
-    /// path decides, without touching the runner), or both `git status
-    /// --porcelain` (empty) and `git worktree list --porcelain` succeeding.
-    /// Skip: non-empty status (dirty worktree, with a `git status` pointer),
-    /// or any `git` failure / non-zero exit / non-UTF-8 path (state UNKNOWN —
-    /// never delete). The worktree-list probe must succeed too: it proves
-    /// the worktree metadata the clean must leave intact is coherent.
+    /// Pass: no `.git` entry in the project dir or any ancestor (not a git
+    /// checkout — the legacy mtime-only path decides, without touching the
+    /// runner), or both `git status --porcelain` (empty) and `git worktree
+    /// list --porcelain` succeeding. Skip: non-empty status (dirty worktree,
+    /// with a `git status` pointer), or any `git` failure / non-zero exit /
+    /// non-UTF-8 path (state UNKNOWN — never delete). The worktree-list
+    /// probe must succeed too: it proves the worktree metadata the clean
+    /// must leave intact is coherent.
+    ///
+    /// The ancestor walk matters for monorepo subpackages (e.g.
+    /// `repo/packages/foo/`): the `.git` dir lives at the repo root, but
+    /// a dirty checkout must still gate every artifact below it. Walking
+    /// past the filesystem root is impossible, so the walk always ends.
     fn git_gate(&self, project_dir: &Path) -> Option<String> {
-        if std::fs::symlink_metadata(project_dir.join(".git")).is_err() {
-            return None;
-        }
+        Self::enclosing_git_dir(project_dir)?;
         let Some(dir) = project_dir.to_str() else {
             return Some(format!(
                 "fail-closed: cannot verify git state of non-UTF-8 path {} — \
@@ -539,7 +571,8 @@ impl Cleaner for ProjectArtifactsCleaner {
         opts: &crate::cleaner::CleanOptions,
     ) -> Result<CleanResult> {
         // Stricter wins: the global age filter tightens the recency window,
-        // and the global size filter applies to whole project dirs.
+        // and the global size filter applies to each artifact dir
+        // (node_modules/target/.build/.venv), not the whole project.
         let effective = ProjectArtifactsCleaner {
             roots: self.roots.clone(),
             max_depth: self.max_depth,
@@ -578,6 +611,7 @@ impl Cleaner for ProjectArtifactsCleaner {
         Some(
             "Covers linked worktrees (.worktrees) and stale $TMPDIR build dirs. \
              Dirty or unverifiable git checkouts are skipped — review `git status` before cleaning. \
+             Scan figures are pre-gate estimates: clean re-checks every candidate and skips what it cannot verify. \
              Stale `.venv` dirs delete first; run `clean python-toolchain` for the ordered pair \
              afterwards — the cache prune only reclaims blobs once the referencing venvs are \
              gone, so prune-first leaves gigabytes behind."
@@ -1365,6 +1399,22 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn artifact_id_distinguishes_non_utf8_paths() {
+        // Lossy rendering collapses distinct non-UTF-8 bytes to U+FFFD:
+        // hashing the raw bytes keeps the ids distinct.
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let a = PathBuf::from(OsString::from_vec(b"/r/a/\xff".to_vec()));
+        let b = PathBuf::from(OsString::from_vec(b"/r/a/\xfe".to_vec()));
+        assert_ne!(
+            artifact_id(&a),
+            artifact_id(&b),
+            "non-UTF-8 paths must not share an id"
+        );
+    }
+
     #[test]
     fn tmpdir_root_containing_home_is_skipped() {
         // Pure hermeticity rule (no env involved): a TMPDIR root that
@@ -1461,6 +1511,41 @@ mod tests {
             "the linked-worktree target must be enumerated past max_depth"
         );
         assert!(found[0].worktree, "the worktree flag must be set");
+    }
+
+    #[test]
+    fn symlinked_worktree_children_are_never_enumerated() {
+        // A symlinked `.worktrees/<name>` child would redirect detection
+        // (and deletion) outside the scanned tree: the enumeration only
+        // admits real directories, matching the main walk's no-follow
+        // contract.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let wt_parent = tmp.path().join("repo/.worktrees");
+        std::fs::create_dir_all(&wt_parent).unwrap();
+        // The link target lives outside every scan root: only the
+        // `.worktrees` symlink points at it.
+        let outside_root = tempfile::TempDir::new().unwrap();
+        let outside = outside_root.path().join("w1");
+        std::fs::create_dir_all(outside.join("target/debug")).unwrap();
+        std::fs::write(outside.join("Cargo.toml"), "[package]\nname = \"w1\"\n").unwrap();
+        std::fs::write(outside.join("src.rs"), b"fn main() {}").unwrap();
+        std::fs::write(outside.join("target/debug/app.bin"), vec![0u8; 4096]).unwrap();
+        make_old(&outside.join("Cargo.toml"));
+        make_old(&outside.join("src.rs"));
+        std::os::unix::fs::symlink(&outside, wt_parent.join("w1")).unwrap();
+
+        let cleaner = ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()])
+            .with_tmpdir(None)
+            .with_max_depth(4);
+        let found: Vec<_> = cleaner
+            .detect_artifacts()
+            .into_iter()
+            .filter(|a| a.path == outside.join("target"))
+            .collect();
+        assert!(
+            found.is_empty(),
+            "a symlinked worktree child must not be enumerated: {found:?}"
+        );
     }
 
     #[test]
@@ -1620,6 +1705,39 @@ mod tests {
             "the skip names the reason and the `git status` pointer: {reason}"
         );
         assert_eq!(result.exit_code(), 1);
+    }
+
+    #[test]
+    fn git_gate_covers_monorepo_subpackages_via_the_repo_root() {
+        // The `.git` dir lives at the repo root, not beside the subpackage
+        // manifest: a dirty monorepo must gate every artifact below it.
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join("proj/.git")).unwrap();
+        let foo = tmp.path().join("proj/packages/foo");
+        std::fs::create_dir_all(foo.join("node_modules/pkg")).unwrap();
+        std::fs::write(foo.join("package.json"), b"{}").unwrap();
+        std::fs::write(foo.join("node_modules/pkg/lib.js"), vec![0u8; 4096]).unwrap();
+        make_old(&foo.join("package.json"));
+        make_old(&foo.join("node_modules"));
+        let runner =
+            crate::test_helpers::MockRunner::new().with_stdout("git", " M packages/foo/src.ts\n");
+        let cleaner = ProjectArtifactsCleaner::new(vec![tmp.path().to_path_buf()])
+            .with_tmpdir(None)
+            .with_runner(Box::new(runner));
+        let result = cleaner
+            .clean(
+                false,
+                &crate::progress::DeepSuppressReporter,
+                &permanent_opts(),
+            )
+            .unwrap();
+        assert!(
+            foo.join("node_modules").exists(),
+            "the dirty monorepo subpackage must survive"
+        );
+        assert_eq!(result.bytes_freed, 0);
+        assert_eq!(result.skipped.len(), 1);
+        assert_eq!(result.skipped[0].path, foo.join("node_modules"));
     }
 
     #[test]

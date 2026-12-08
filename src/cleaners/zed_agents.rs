@@ -170,10 +170,16 @@ impl ZedAgentsCleaner {
             if !path.is_dir() {
                 continue;
             }
+            // Size the link itself, never its target: walking an untrusted
+            // symlink target for a display number is I/O outside the
+            // registry (the deletion seam refuses the link anyway).
+            let is_link = std::fs::symlink_metadata(path)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(true);
             views.push(AgentView {
                 target,
                 path: path.clone(),
-                size: dir_size(path),
+                size: if is_link { 0 } else { dir_size(path) },
                 state: running_state_for(target.process_names, self.runner.as_ref()),
             });
         }
@@ -239,11 +245,12 @@ impl Cleaner for ZedAgentsCleaner {
         NAME
     }
 
-    /// Moderate (never Safe): agent runtimes belong to the live desktop.
-    /// Only stopped agents are ever deleted, but the target still needs an
-    /// explicit selection — never an unattended default.
+    /// Manual: agent runtimes belong to the live desktop. Only stopped
+    /// agents are ever deleted, but the target still needs an explicit
+    /// selection — never an unattended default (not even with the
+    /// include-manual opt-in).
     fn risk(&self) -> crate::cleaner::Risk {
-        crate::cleaner::Risk::Moderate
+        crate::cleaner::Risk::Manual
     }
 
     /// False by design: the clean path never quits anything — a running or
@@ -522,13 +529,14 @@ mod tests {
 
     #[test]
     fn pins_name_risk_and_never_quits() {
-        // Registry pins: 1 cleaner = 1 name, Moderate (never Safe), and the
-        // clean path never quits apps (it skips running ones instead).
+        // Registry pins: 1 cleaner = 1 name, Manual (never unattended,
+        // not even with the include-manual opt-in), and the clean path
+        // never quits apps (it skips running ones instead).
         let tmp = tempfile::tempdir().unwrap();
         let c = ZedAgentsCleaner::new(tmp.path(), Box::new(ProbeRunner::new(&[], &[], &[])));
         assert_eq!(c.name(), "zed-agents");
-        assert_eq!(c.risk(), crate::cleaner::Risk::Moderate);
-        assert!(!c.auto_clean_allowed(), "Moderate never runs unattended");
+        assert_eq!(c.risk(), crate::cleaner::Risk::Manual);
+        assert!(!c.auto_clean_allowed(), "Manual never runs unattended");
         assert!(
             !c.quits_running_apps(),
             "the clean path skips running agents instead of quitting them"
@@ -700,9 +708,19 @@ mod tests {
         std::fs::create_dir_all(registry_dir(tmp.path())).unwrap();
         std::os::unix::fs::symlink(&outside, registry_dir(tmp.path()).join("opencode")).unwrap();
         // read_dir finds the name; is_dir follows the link — the probe sees
-        // it, the plan refuses it before the seam.
+        // it, the plan refuses it before the seam. Sizing must not walk
+        // the link target either: the view carries 0.
         let c = ZedAgentsCleaner::new(tmp.path(), Box::new(ProbeRunner::new(&[], &[], &[])))
             .with_agents(TWO_AGENTS);
+        let (views, _) = c.inspect();
+        let view = views
+            .iter()
+            .find(|v| v.target.id == "opencode")
+            .expect("the linked leaf is still inspected");
+        assert_eq!(
+            view.size, 0,
+            "a symlinked leaf must not be sized by walking its target"
+        );
         let result = c
             .clean(
                 false,

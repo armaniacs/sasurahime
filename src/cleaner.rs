@@ -9,10 +9,12 @@ use std::path::PathBuf;
 /// warn), never like `Stopped`.
 ///
 /// The multi-name core is [`running_state_for`]; [`running_state`] is its
-/// exact-name wrapper, and the legacy `is_running` bool in `hint/detector`
-/// is the fail-closed projection (`Unknown` maps to `true`) for the bool
-/// surfaces that cannot change (`ProcessHint.running`, the library-caches
-/// / app-support running gates).
+/// exact-name wrapper. The legacy `is_running` bool in `hint/detector` is
+/// NOT this mapping: it returns `false` when the probe fails (fail-open
+/// display projection, kept for the bool surfaces that cannot change —
+/// `ProcessHint.running`, the library-caches / app-support running
+/// gates). Deletion decisions must use [`running_state`] and treat
+/// `Unknown` like `Running`, never like `Stopped`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RunningState {
     Running,
@@ -56,7 +58,14 @@ pub(crate) fn running_state_for(
         };
         match runner.run("pgrep", &[flag, pattern]) {
             Ok(output) if output.status.success() => return RunningState::Running,
-            Ok(_) => {}
+            // pgrep's contract is 0 = match, 1 = no match. Anything else
+            // (exit 2 = usage/internal error, signal death) proves nothing
+            // about liveness, so it must not read as "proven absent".
+            Ok(output) => {
+                if output.status.code() != Some(1) {
+                    unknown = true;
+                }
+            }
             Err(_) => unknown = true,
         }
     }

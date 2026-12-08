@@ -8,6 +8,14 @@ use rayon::prelude::*;
 /// the same sentence, so the text lives here and drifts nowhere.
 pub const HINTS_OVERLAP_NOTE: &str = "Known app hints (shown above) overlap the app-support / library-caches rows and are excluded from the total; log dirs below the 100 MB log threshold are counted only in the hints row.";
 
+/// The one manifest-overlap note: a stale, manifest-paired `node_modules`
+/// tree with a matching `.gitignore` is claimed by both the
+/// project-artifacts row (manifest + recency) and the retention row
+/// (gitignore confirmation) and counted in both totals. Cleaning either
+/// row first makes the other a no-op — the second clean finds nothing to
+/// delete and reports no failure. Same single-source rule as above.
+pub const NODE_MODULES_OVERLAP_NOTE: &str = "Some large directories (e.g. manifest-paired node_modules with a matching .gitignore) may be counted in both the project-artifacts and retention rows; cleaning either row first makes the other a no-op.";
+
 /// The one measured-bytes decision: a row's bytes are measurable exactly when
 /// its status is `Pruneable`. Every byte-count consumer (the size sort, the
 /// table's counted column, the JSON `size_bytes`/`estimable` pair and both
@@ -339,6 +347,17 @@ pub fn run_scan(cleaners: &[Box<dyn Cleaner>], home: &std::path::Path) {
         .any(|r| r.name == "hints" && matches!(r.status, ScanStatus::Pruneable(_)));
     if hints_row_shown {
         println!("\n{HINTS_OVERLAP_NOTE}");
+    }
+
+    // One note line when both rows that can claim the same manifest-paired
+    // node_modules are Pruneable: the bytes may be counted twice in the
+    // total above. Cleaning either row first makes the other a no-op.
+    let overlap_pair_shown = ["project-artifacts", "retention"].iter().all(|want| {
+        rows.iter()
+            .any(|r| r.name == *want && matches!(r.status, ScanStatus::Pruneable(_)))
+    });
+    if overlap_pair_shown {
+        println!("\n{NODE_MODULES_OVERLAP_NOTE}");
     }
 
     if unavailable > 0 {

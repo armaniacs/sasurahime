@@ -317,6 +317,20 @@ impl KnownAppHintsCleaner {
         collect_hints(&self.home, &*self.runner)
     }
 
+    /// Re-probe liveness fail-closed at clean time for the bare path.
+    /// `collect_hints` maps a failed probe to `running: false` for display,
+    /// but the deletion must never proceed under `Unknown`: a hint whose
+    /// liveness is not proven stopped is treated as running (skip + warn),
+    /// mirroring [`Self::static_sub_hint`].
+    fn refresh_running(&self, mut hint: ProcessHint) -> ProcessHint {
+        if let Some(name) = hint.entry.process_name {
+            hint.running =
+                !crate::cleaner::running_state(std::slice::from_ref(&name), &*self.runner)
+                    .is_proven_stopped();
+        }
+        hint
+    }
+
     /// The skip for an item selection whose running app has no approved quit.
     fn unconfirmed_skip(&self, hint: &ProcessHint, opts: &CleanOptions) -> Option<SkippedEntry> {
         if opts.selected_items.is_none() || !hint.running || hint.entry.quit_app.is_none() {
@@ -365,9 +379,9 @@ impl KnownAppHintsCleaner {
             .map(|s| crate::format::dir_size(&base.join(s)))
             .sum();
         let running = entry.process_name.is_some_and(|n| {
-            // Fail-closed like `collect_hints`: only a proven `Stopped`
-            // reports false (deliberately not the shared legacy `is_running`
-            // bool — see its doc).
+            // Fail-closed at clean time: only a proven `Stopped` reports
+            // false (deliberately not the shared legacy `is_running` bool,
+            // whose fail-open display mapping lives in `collect_hints`).
             !running_state(std::slice::from_ref(&n), &*self.runner).is_proven_stopped()
         });
         Some(ProcessHint {
@@ -544,7 +558,11 @@ impl Cleaner for KnownAppHintsCleaner {
                 .iter()
                 .filter_map(|name| self.static_sub_hint(name))
                 .collect(),
-            (None, None) => self.collect(),
+            (None, None) => self
+                .collect()
+                .into_iter()
+                .map(|hint| self.refresh_running(hint))
+                .collect(),
         };
 
         let mut summary = CleanResult::empty(self.name());
@@ -569,6 +587,27 @@ impl Cleaner for KnownAppHintsCleaner {
                 let size_str = format_bytes(hint.size_bytes);
                 let paths = hint_paths_display(&self.home, hint.entry);
                 if hint.running {
+                    // A failed probe reads as running for safety, but the
+                    // real run will bail Unknown instead of quitting: say
+                    // the skip the dry run predicts, not a clearance.
+                    let unknown = hint.entry.process_name.is_some_and(|n| {
+                        matches!(
+                            running_state(std::slice::from_ref(&n), &*self.runner),
+                            RunningState::Unknown
+                        )
+                    });
+                    if unknown {
+                        let reason = format!(
+                            "{}: liveness Unknown (pgrep failed) — would skip",
+                            hint.entry.display_name
+                        );
+                        eprintln!("[dry-run] would skip: {reason}");
+                        summary.skipped.push(SkippedEntry {
+                            path: base_path(&self.home, hint.entry.base_dir),
+                            reason: SkipCause::Planned(reason),
+                        });
+                        continue;
+                    }
                     eprintln!(
                         "[dry-run] would quit and clear {} ({size_str}, delete {paths})",
                         hint.entry.display_name
@@ -1093,6 +1132,66 @@ mod tests {
             "the Unknown quit wait must bail, not clean"
         );
         assert!(dir.exists(), "a pgrep outage must never delete the cache");
+    }
+
+    #[test]
+    fn bare_clean_never_deletes_when_pgrep_is_down() {
+        // Fail-closed regression: the bare `clean hints` path collects via
+        // the display mapping (probe failure reads as not-running), but the
+        // clean must re-probe fail-closed before deleting. With pgrep down,
+        // the live Claude cache survives and nothing is freed.
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let dir = home.join("Library/Logs/Claude");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("big.log"), vec![0u8; 2 * 1024 * 1024]).unwrap();
+
+        let cleaner = KnownAppHintsCleaner::new(home, Box::new(PgrepDownRunner))
+            .with_test_poll_interval(TEST_POLL_MS);
+        let result = cleaner
+            .clean(
+                false,
+                &crate::progress::DeepSuppressReporter,
+                &CleanOptions {
+                    trash_mode: crate::trash::TrashMode::Permanent,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(result.bytes_freed, 0, "nothing may be freed: {result:?}");
+        assert!(dir.exists(), "a pgrep outage must never delete the cache");
+    }
+
+    #[test]
+    fn bare_dry_run_predicts_a_skip_when_pgrep_is_down() {
+        // The dry run must predict what the real run does: an Unknown
+        // hint is a planned skip, never a promised clearance.
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let dir = home.join("Library/Logs/Claude");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("big.log"), vec![0u8; 2 * 1024 * 1024]).unwrap();
+
+        let cleaner = KnownAppHintsCleaner::new(home, Box::new(PgrepDownRunner))
+            .with_test_poll_interval(TEST_POLL_MS);
+        let dry = cleaner
+            .clean(
+                true,
+                &crate::progress::DeepSuppressReporter,
+                &CleanOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(dry.bytes_freed, 0);
+        assert_eq!(dry.skipped.len(), 1, "one planned skip: {dry:?}");
+        assert!(
+            matches!(
+                &dry.skipped[0].reason,
+                SkipCause::Planned(reason) if reason.contains("Unknown")
+            ),
+            "the prediction must name Unknown: {:?}",
+            dry.skipped[0].reason
+        );
+        assert!(dir.exists());
     }
 
     #[test]
