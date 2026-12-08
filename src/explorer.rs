@@ -147,19 +147,60 @@ pub fn preset_roots(home: &Path, preset: &str) -> Option<Vec<PathBuf>> {
     }
 }
 
+/// Env-resolved XDG bases for one scan. Resolved once per scan — not per
+/// entry — so an invalid var warns once per scan instead of once per entry.
+struct ScanBases {
+    cache: PathBuf,
+    data: PathBuf,
+    state: PathBuf,
+}
+
+impl ScanBases {
+    fn resolve(home: &Path) -> Self {
+        Self {
+            cache: crate::safety::resolve_env_dir(
+                "XDG_CACHE_HOME",
+                "",
+                home.join(".cache"),
+                "explore",
+            ),
+            data: crate::safety::resolve_env_dir(
+                "XDG_DATA_HOME",
+                "",
+                home.join(".local/share"),
+                "explore",
+            ),
+            state: crate::safety::resolve_env_dir(
+                "XDG_STATE_HOME",
+                "",
+                home.join(".local/state"),
+                "explore",
+            ),
+        }
+    }
+
+    fn base_for(&self, var: &str) -> &PathBuf {
+        match var {
+            "XDG_CACHE_HOME" => &self.cache,
+            "XDG_DATA_HOME" => &self.data,
+            _ => &self.state,
+        }
+    }
+}
+
 /// One XDG-aware candidate list for a managed pattern: the default path plus
 /// the XDG-resolved equivalent when the pattern lives under a resolved prefix.
 /// XDG_* が未設定・不正なら長さ1 = 既定のみ (resolve_env_dir が既定に
 /// フォールバックし、重複排除で1件になる)。
-fn xdg_candidates_for(pattern: &str, home: &Path) -> Vec<PathBuf> {
+fn xdg_candidates_for_with_bases(pattern: &str, home: &Path, bases: &ScanBases) -> Vec<PathBuf> {
     let default = Config::expand_tilde(pattern, home);
-    // (tilde prefix, env var, default subdir under home)
-    let table: &[(&str, &str, &str)] = &[
-        ("~/.cache", "XDG_CACHE_HOME", ".cache"),
-        ("~/.local/share", "XDG_DATA_HOME", ".local/share"),
-        ("~/.local/state", "XDG_STATE_HOME", ".local/state"),
+    // (tilde prefix, env var)
+    let table: &[(&str, &str)] = &[
+        ("~/.cache", "XDG_CACHE_HOME"),
+        ("~/.local/share", "XDG_DATA_HOME"),
+        ("~/.local/state", "XDG_STATE_HOME"),
     ];
-    for (prefix, var, sub) in table {
+    for (prefix, var) in table {
         let Some(after) = pattern.strip_prefix(prefix) else {
             continue;
         };
@@ -170,7 +211,7 @@ fn xdg_candidates_for(pattern: &str, home: &Path) -> Vec<PathBuf> {
         else {
             continue;
         };
-        let base = crate::safety::resolve_env_dir(var, "", home.join(sub), "explore");
+        let base = bases.base_for(var).clone();
         let resolved = if rest.is_empty() {
             base
         } else {
@@ -210,9 +251,19 @@ fn matches_managed_pattern(pat: &ManagedPattern, candidates: &[PathBuf], path: &
 
 /// Returns `Some(clean_target)` if `path` matches a managed pattern, else `None`.
 /// 既定パスとXDG解決後パスの両方にマッチさせる (dual-match)。
+/// Scan path resolves bases once; this wrapper exists for unit tests.
+#[cfg(test)]
 fn is_managed(path: &Path, home: &Path) -> Option<&'static str> {
+    is_managed_with_bases(path, home, &ScanBases::resolve(home))
+}
+
+fn is_managed_with_bases(path: &Path, home: &Path, bases: &ScanBases) -> Option<&'static str> {
     for pat in MANAGED_PATTERNS {
-        if matches_managed_pattern(pat, &xdg_candidates_for(pat.path_pattern, home), path) {
+        if matches_managed_pattern(
+            pat,
+            &xdg_candidates_for_with_bases(pat.path_pattern, home, bases),
+            path,
+        ) {
             return Some(pat.clean_target);
         }
     }
@@ -222,12 +273,8 @@ fn is_managed(path: &Path, home: &Path) -> Option<&'static str> {
 /// `true` when `root` is the resolved DATA or STATE dir (second-layer scope).
 /// 判定は「root が data_dir/state_dir と等しいか」で行う (home.join ではなく
 /// default_roots と同じ resolve 済みパスと比較すること)。
-fn is_data_or_state_root(root: &Path, home: &Path) -> bool {
-    let data =
-        crate::safety::resolve_env_dir("XDG_DATA_HOME", "", home.join(".local/share"), "explore");
-    let state =
-        crate::safety::resolve_env_dir("XDG_STATE_HOME", "", home.join(".local/state"), "explore");
-    root == data || root == state
+fn is_data_or_state_root_with_bases(root: &Path, bases: &ScanBases) -> bool {
+    root == bases.data || root == bases.state
 }
 
 /// Collects all first-level entries across `roots`, invoking `on_entry` after
@@ -252,6 +299,9 @@ where
     let total = candidates.len();
     let mut total_bytes: u64 = 0;
     let mut entries = Vec::new();
+    // XDG bases are resolved once per scan (not per entry): invalid vars
+    // warn once per scan instead of once per entry.
+    let bases = ScanBases::resolve(home);
     for (idx, (root, path)) in candidates.into_iter().enumerate() {
         let size = dir_size(&path);
         total_bytes = total_bytes.saturating_add(size);
@@ -259,7 +309,7 @@ where
         if size == 0 {
             continue;
         }
-        let managed = is_managed(&path, home);
+        let managed = is_managed_with_bases(&path, home, &bases);
         entries.push(ExploreEntry {
             path: path.clone(),
             size,
@@ -267,7 +317,7 @@ where
             parent_size: None,
         });
         // roots が解決後のDATA/STATEディレクトリ配下のときだけ第2層を見る。
-        if is_data_or_state_root(&root, home) {
+        if is_data_or_state_root_with_bases(&root, &bases) {
             for name in SECOND_LAYER_NAMES {
                 let child = path.join(name);
                 if !child.is_dir() {
@@ -278,13 +328,13 @@ where
                     continue;
                 }
                 let big_enough = child_size >= SECOND_LAYER_MIN_BYTES
-                    || (size > 0 && child_size * 100 >= size * 30);
+                    || (size > 0 && child_size.saturating_mul(100) >= size.saturating_mul(30));
                 if !big_enough {
                     continue;
                 }
-                let child_managed = is_managed(&child, home).or(managed);
-                // 進捗コールバックにも1件として報告する (total は事後的に増えるため
-                // ここでは報告せず、entries への追加のみ行う。SSE の monotonic 性を壊さない)。
+                let child_managed = is_managed_with_bases(&child, home, &bases).or(managed);
+                // 子は on_entry には報告しない (total は事後的に増えるため。
+                // entries への追加のみ行い、SSE の monotonic 性を壊さない)。
                 entries.push(ExploreEntry {
                     path: child,
                     size: child_size,
