@@ -706,7 +706,10 @@ mod tests {
                 ScanStatus::Unknown,
             ] {
                 let s = selection_for(Variant::Yes, risk, false, &status, false);
-                assert!(s.run.is_empty(), "risk {risk:?} status {status:?} must not run");
+                assert!(
+                    s.run.is_empty(),
+                    "risk {risk:?} status {status:?} must not run"
+                );
                 assert!(
                     s.skipped.is_empty(),
                     "risk {risk:?} status {status:?} must not report"

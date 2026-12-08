@@ -368,5 +368,8 @@ fn hints_dry_run_writes_no_history() {
         .unwrap();
     let _ = combined_output(&output);
     let history_path = tmp.path().join(".local/share/sasurahime/history.json");
-    assert!(!history_path.exists(), "hint dry-run must not write history");
+    assert!(
+        !history_path.exists(),
+        "hint dry-run must not write history"
+    );
 }
