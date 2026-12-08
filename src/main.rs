@@ -931,7 +931,66 @@ fn run_clean_flow(
                     )?;
                 }
             }
-            _ => unreachable!(),
+            // Exhaustive by construction: every standard variant is listed so
+            // that adding a CleanTarget variant (special or standard) breaks
+            // the build instead of falling through at runtime. Keep this list
+            // in sync with the standard rows of the define_cleaners! table
+            // (src/registry.rs); the special arms above cover the rest.
+            CleanTarget::Act { .. }
+            | CleanTarget::Uv { .. }
+            | CleanTarget::PythonToolchain { .. }
+            | CleanTarget::Brew { .. }
+            | CleanTarget::Mise { .. }
+            | CleanTarget::Browsers { .. }
+            | CleanTarget::Bun { .. }
+            | CleanTarget::Go { .. }
+            | CleanTarget::Pip { .. }
+            | CleanTarget::NodeGyp { .. }
+            | CleanTarget::Npm { .. }
+            | CleanTarget::Yarn { .. }
+            | CleanTarget::Pnpm { .. }
+            | CleanTarget::Cargo { .. }
+            | CleanTarget::Docker { .. }
+            | CleanTarget::Orbstack { .. }
+            | CleanTarget::CocoaPods { .. }
+            | CleanTarget::Colima { .. }
+            | CleanTarget::SwiftPM { .. }
+            | CleanTarget::Conda { .. }
+            | CleanTarget::Poetry { .. }
+            | CleanTarget::Pipx { .. }
+            | CleanTarget::Deno { .. }
+            | CleanTarget::Dotnet { .. }
+            | CleanTarget::Gem { .. }
+            | CleanTarget::Bundle { .. }
+            | CleanTarget::Rustup { .. }
+            | CleanTarget::Simulator { .. }
+            | CleanTarget::Gradle { .. }
+            | CleanTarget::Huggingface { .. }
+            | CleanTarget::PreCommit { .. }
+            | CleanTarget::JetBrains { .. }
+            | CleanTarget::Downloads { .. }
+            | CleanTarget::VscodeExtensions { .. }
+            | CleanTarget::Maven { .. }
+            | CleanTarget::Terraform { .. }
+            | CleanTarget::Flutter { .. }
+            | CleanTarget::Volta { .. }
+            | CleanTarget::Sbt { .. }
+            | CleanTarget::TreeSitter { .. }
+            | CleanTarget::Sccache { .. }
+            | CleanTarget::OrphanContainers { .. }
+            | CleanTarget::LibraryCaches { .. }
+            | CleanTarget::AppSupport { .. }
+            | CleanTarget::AiAgents { .. }
+            | CleanTarget::ZedAgents { .. }
+            | CleanTarget::Lmstudio { .. }
+            | CleanTarget::Aerials { .. }
+            | CleanTarget::ClaudeVm { .. }
+            | CleanTarget::CodeWebstorage { .. }
+            | CleanTarget::OnnxModels { .. }
+            | CleanTarget::VarfoldersClone { .. }
+            | CleanTarget::Retention { .. } => {
+                unreachable!("non-special target reached special dispatch")
+            }
         }
     } else {
         // --- Standard targets: dispatch through macro-generated handler ---
