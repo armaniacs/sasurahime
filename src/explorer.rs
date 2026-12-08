@@ -85,7 +85,7 @@ pub static MANAGED_PATTERNS: &[ManagedPattern] = &[
         clean_target: "sbt",
     },
     ManagedPattern {
-        path_pattern: "~/.local/share/pre-commit",
+        path_pattern: "~/.cache/pre-commit",
         clean_target: "pre-commit",
     },
 ];
@@ -109,13 +109,21 @@ pub struct ExploreOptions {
     pub dry_run: bool,
 }
 
-/// Returns the four default roots expanded from `home`.
+/// XDG-aware roots: Apple 2件は固定、残り3件は env 解決する。
+/// 不正値は `safety::resolve_env_dir` が警告の上で既定にフォールバックする。
 pub fn default_roots(home: &Path) -> Vec<PathBuf> {
+    let cache =
+        crate::safety::resolve_env_dir("XDG_CACHE_HOME", "", home.join(".cache"), "explore");
+    let data =
+        crate::safety::resolve_env_dir("XDG_DATA_HOME", "", home.join(".local/share"), "explore");
+    let state =
+        crate::safety::resolve_env_dir("XDG_STATE_HOME", "", home.join(".local/state"), "explore");
     vec![
         home.join("Library/Application Support"),
         home.join("Library/Caches"),
-        home.join(".cache"),
-        home.join(".local/share"),
+        cache,
+        data,
+        state,
     ]
 }
 
@@ -132,10 +140,46 @@ pub fn preset_roots(home: &Path, preset: &str) -> Option<Vec<PathBuf>> {
     }
 }
 
-/// Returns `Some(clean_target)` if `path` matches a managed pattern, else `None`.
-fn is_managed(path: &Path, home: &Path) -> Option<&'static str> {
-    for pat in MANAGED_PATTERNS {
-        let expanded = Config::expand_tilde(pat.path_pattern, home);
+/// One XDG-aware candidate list for a managed pattern: the default path plus
+/// the XDG-resolved equivalent when the pattern lives under a resolved prefix.
+/// XDG_* が未設定・不正なら長さ1 = 既定のみ (resolve_env_dir が既定に
+/// フォールバックし、重複排除で1件になる)。
+fn xdg_candidates_for(pattern: &str, home: &Path) -> Vec<PathBuf> {
+    let default = Config::expand_tilde(pattern, home);
+    // (tilde prefix, env var, default subdir under home)
+    let table: &[(&str, &str, &str)] = &[
+        ("~/.cache", "XDG_CACHE_HOME", ".cache"),
+        ("~/.local/share", "XDG_DATA_HOME", ".local/share"),
+        ("~/.local/state", "XDG_STATE_HOME", ".local/state"),
+    ];
+    for (prefix, var, sub) in table {
+        let Some(after) = pattern.strip_prefix(prefix) else {
+            continue;
+        };
+        // prefix 直後は "" (完全一致) か "/..." のみ有効 ("~/.cache2" 等の誤爆防止)。
+        let Some(rest) = after
+            .strip_prefix('/')
+            .or(if after.is_empty() { Some("") } else { None })
+        else {
+            continue;
+        };
+        let base = crate::safety::resolve_env_dir(var, "", home.join(sub), "explore");
+        let resolved = if rest.is_empty() {
+            base
+        } else {
+            base.join(rest)
+        };
+        if resolved == default {
+            return vec![default];
+        }
+        return vec![default, resolved];
+    }
+    vec![default]
+}
+
+/// 現行の exact / prefix-glob 判定を候補パス列のいずれかに適用する。
+fn matches_managed_pattern(pat: &ManagedPattern, candidates: &[PathBuf], path: &Path) -> bool {
+    for expanded in candidates {
         if pat.path_pattern.ends_with('*') {
             let Some(prefix_dir) = expanded.parent() else {
                 continue;
@@ -148,9 +192,20 @@ fn is_managed(path: &Path, home: &Path) -> Option<&'static str> {
                 continue;
             };
             if path.parent() == Some(prefix_dir) && name.starts_with(stem) {
-                return Some(pat.clean_target);
+                return true;
             }
-        } else if path == expanded {
+        } else if path == *expanded {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `Some(clean_target)` if `path` matches a managed pattern, else `None`.
+/// 既定パスとXDG解決後パスの両方にマッチさせる (dual-match)。
+fn is_managed(path: &Path, home: &Path) -> Option<&'static str> {
+    for pat in MANAGED_PATTERNS {
+        if matches_managed_pattern(pat, &xdg_candidates_for(pat.path_pattern, home), path) {
             return Some(pat.clean_target);
         }
     }
@@ -471,6 +526,91 @@ mod tests {
         assert_eq!(is_managed(&path, &home), Some("brew"));
     }
 
+    // ── Task 1: pre-commit fix + XDG dual-match ─────────────────────────────
+
+    #[test]
+    fn is_managed_pre_commit_matches_cache_not_share() {
+        // pre-commit 掃除側は ~/.cache/pre-commit (XDG_CACHE準拠): 探索側も
+        // そちらに一致し、旧 ~/.local/share/pre-commit には誤マッチしない。
+        let _lock = crate::context::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let home = PathBuf::from("/Users/test");
+        assert_eq!(
+            is_managed(&home.join(".cache/pre-commit"), &home),
+            Some("pre-commit")
+        );
+        assert_eq!(
+            is_managed(&home.join(".local/share/pre-commit"), &home),
+            None
+        );
+    }
+
+    #[test]
+    fn is_managed_follows_xdg_cache_home_override() {
+        // XDG_CACHE_HOME 上書き時に uv 判定が追従し、既定パスにも一致し続ける。
+        let _lock = crate::context::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let home = PathBuf::from("/Users/test");
+        let custom = PathBuf::from("/Users/test/custom-cache");
+        let _g = crate::test_helpers::EnvGuard::set("XDG_CACHE_HOME", custom.to_str().unwrap());
+        assert_eq!(
+            is_managed(&custom.join("uv"), &home),
+            Some("uv"),
+            "XDG解決後の uv に一致すること"
+        );
+        assert_eq!(
+            is_managed(&home.join(".cache/uv"), &home),
+            Some("uv"),
+            "既定パスにも一致し続けること (dual-match)"
+        );
+        // XDG配下の未知ツールは unmanaged のまま。
+        assert_eq!(is_managed(&custom.join("some-random-tool"), &home), None);
+    }
+
+    #[test]
+    fn is_managed_ignores_unsafe_xdg_value_without_widening_scope() {
+        // XDG_DATA_HOME=/ 等の不正値は警告の上で既定にフォールバックし、
+        // スキャン範囲を拡大しない: "/" 直下は managed にならない。
+        let _lock = crate::context::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let home = PathBuf::from("/Users/test");
+        let _g = crate::test_helpers::EnvGuard::set("XDG_DATA_HOME", "/");
+        assert_eq!(
+            is_managed(&home.join(".local/share/mise"), &home),
+            Some("mise"),
+            "不正値は既定にフォールバックすること"
+        );
+        assert_eq!(
+            is_managed(&PathBuf::from("/mise"), &home),
+            None,
+            "不正値がスコープを拡大してはならない"
+        );
+    }
+
+    #[test]
+    fn default_roots_follows_xdg_cache_home_override() {
+        // XDG_CACHE_HOME 上書き時に roots が追従する (spec §3 テスト7)。
+        let _lock = crate::context::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path();
+        let custom = tmp.path().join("custom-cache");
+        let _g1 = crate::test_helpers::EnvGuard::set("XDG_CACHE_HOME", custom.to_str().unwrap());
+        let _g2 = crate::test_helpers::EnvGuard::set("XDG_DATA_HOME", "");
+        let _g3 = crate::test_helpers::EnvGuard::set("XDG_STATE_HOME", "");
+        let roots = super::default_roots(home);
+        assert_eq!(roots.len(), 5);
+        assert!(
+            roots.contains(&custom),
+            "解決後のCACHEがrootsに含まれること"
+        );
+        assert!(!roots.contains(&home.join(".cache")));
+    }
+
     #[test]
     fn is_managed_playwright_exact_prefix_not_matched() {
         // "ms-playwright" itself (without suffix) should NOT match "ms-playwright*"
@@ -492,14 +632,39 @@ mod tests {
     }
 
     #[test]
-    fn default_roots_contains_all_four() {
+    fn default_roots_has_five_with_state_and_respects_xdg() {
+        let _lock = crate::context::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path();
+        let _g1 = crate::test_helpers::EnvGuard::set("XDG_CACHE_HOME", "");
+        let _g2 = crate::test_helpers::EnvGuard::set("XDG_DATA_HOME", "");
+        let _g3 = crate::test_helpers::EnvGuard::set("XDG_STATE_HOME", "");
+        // NOTE: EnvGuard はこのリポジトリの既存テストヘルパー。
+        let roots = super::default_roots(home);
+        assert_eq!(roots.len(), 5);
+        assert!(roots.contains(&home.join("Library/Application Support")));
+        assert!(roots.contains(&home.join("Library/Caches")));
+        assert!(roots.contains(&home.join(".cache")));
+        assert!(roots.contains(&home.join(".local/share")));
+        assert!(roots.contains(&home.join(".local/state")));
+    }
+
+    #[test]
+    fn default_roots_contains_all_five() {
         let home = PathBuf::from("/Users/test");
         let roots = default_roots(&home);
-        assert_eq!(roots.len(), 4);
+        assert_eq!(roots.len(), 5);
     }
 
     #[test]
     fn preset_roots_maps_known_presets_and_rejects_unknown() {
+        // default_roots は env 解決する (Task 1): 比較の両辺が同一 env を
+        // 見るよう TEST_LOCK で直列化する。
+        let _lock = crate::context::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let home = PathBuf::from("/Users/test");
         assert_eq!(preset_roots(&home, "default"), Some(default_roots(&home)));
         assert_eq!(preset_roots(&home, "home"), Some(vec![home.clone()]));
