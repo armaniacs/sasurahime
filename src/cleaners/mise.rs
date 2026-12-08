@@ -153,13 +153,14 @@ impl MiseCleaner {
         }
 
         // ── per-project (depth ≤ max_depth) ─────────────────────────────────
-        for entry in walkdir::WalkDir::new(home)
-            .max_depth(max_depth)
-            .follow_links(false)
-            .into_iter()
-            .filter_entry(|e| e.depth() == 0 || !Self::is_excluded_dir(e))
-            .filter_map(|e| e.ok())
-        {
+        // Via the shared walker seam: `walk_entries` yields the same set
+        // WalkDir would (no symlink following, per-entry errors skipped),
+        // and the excluded-dir prune is emulated as a post-filter (an
+        // entry at or below an excluded dir is never consumed).
+        for entry in crate::walker::walk_entries(home, Some(max_depth)) {
+            if Self::under_excluded_dir(home, &entry) {
+                continue;
+            }
             if entry.file_type().is_file() && entry.file_name().to_string_lossy() == ".mise.toml" {
                 if let Ok(content) = fs::read_to_string(entry.path()) {
                     Self::parse_tools_section(&content, &mut pinned);
@@ -170,10 +171,28 @@ impl MiseCleaner {
         pinned
     }
 
-    /// True for directories the pinned-version scan never descends into.
-    fn is_excluded_dir(entry: &walkdir::DirEntry) -> bool {
-        entry.file_type().is_dir()
-            && PINNED_SCAN_EXCLUDED_DIRS.contains(&entry.file_name().to_string_lossy().as_ref())
+    /// Post-filter emulating the old `filter_entry` prune: true when
+    /// `entry` is an excluded dir itself or lives below one. The root
+    /// itself (empty relative path) is never excluded, matching the old
+    /// `e.depth() == 0` pass-through.
+    fn under_excluded_dir(home: &Path, entry: &walkdir::DirEntry) -> bool {
+        let Ok(rel) = entry.path().strip_prefix(home) else {
+            return false;
+        };
+        let mut comps = rel.components().peekable();
+        while let Some(comp) = comps.next() {
+            let name = comp.as_os_str().to_string_lossy();
+            let is_last = comps.peek().is_none();
+            if PINNED_SCAN_EXCLUDED_DIRS.contains(&name.as_ref()) {
+                // Ancestor dirs always prune; the entry itself prunes only
+                // when it is a dir (a *file* named e.g. `target` was still
+                // yielded by the old filter).
+                if !is_last || entry.file_type().is_dir() {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Extracts the version strings a `[tools]` spec value may contain.
@@ -762,7 +781,63 @@ mod tests {
         assert!(MiseCleaner::output_unparseable(stdout, &active));
     }
 
-    // ── trash_mode pin contract ──
+    // ── C6 walker-migration parity golden ──
+
+    #[test]
+    fn walker_parity_pinned_scan_golden() {
+        // Pins the exact pre-migration output of `scan_pinned_versions` on
+        // a rich fixture: global + project + depth-boundary pins are found,
+        // excluded-dir pins and symlinked-outside pins are not. Must pass
+        // before AND after the walker-seam migration, byte-identical.
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        fs::create_dir_all(home.join(".config/mise")).unwrap();
+        fs::write(
+            home.join(".config/mise/config.toml"),
+            "[tools]\nnode = \"22.0.0\"\n",
+        )
+        .unwrap();
+        fs::write(home.join(".mise.toml"), "[tools]\npython = \"3.13.0\"\n").unwrap();
+        for dir in ["node_modules", ".git", "target"] {
+            fs::create_dir_all(home.join("proj").join(dir)).unwrap();
+            fs::write(
+                home.join("proj").join(dir).join(".mise.toml"),
+                "[tools]\nnode = \"19.0.0\"\n",
+            )
+            .unwrap();
+        }
+        fs::write(
+            home.join("proj/.mise.toml"),
+            "[tools]\nnode = \"20.11.0\"\n",
+        )
+        .unwrap();
+        // home(0)/a(1)/b(2)/c(3)/d(4)/.mise.toml(5): exactly at depth 5.
+        fs::create_dir_all(home.join("a/b/c/d")).unwrap();
+        fs::write(
+            home.join("a/b/c/d/.mise.toml"),
+            "[tools]\nruby = \"3.3.0\"\n",
+        )
+        .unwrap();
+        // A symlinked outside tree must never be followed.
+        let outside = TempDir::new().unwrap();
+        fs::write(
+            outside.path().join(".mise.toml"),
+            "[tools]\ngo = \"1.22.0\"\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(outside.path(), home.join("link-out")).unwrap();
+
+        let result = MiseCleaner::scan_pinned_versions(home, 5);
+        let expected: HashSet<(String, String)> = [
+            ("node".to_string(), "22.0.0".to_string()),
+            ("python".to_string(), "3.13.0".to_string()),
+            ("node".to_string(), "20.11.0".to_string()),
+            ("ruby".to_string(), "3.3.0".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(result, expected, "walker parity golden: {result:?}");
+    }
 
     /// One installed node version plus its cleaner: `mise ls --current`
     /// returns empty stdout, so the version is unused and deletable.

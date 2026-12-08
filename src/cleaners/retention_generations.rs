@@ -423,15 +423,19 @@ impl RetentionGenerationsCleaner {
         if !root.exists() {
             return;
         }
-        let mut it = walkdir::WalkDir::new(root)
-            .max_depth(self.max_depth)
-            .into_iter();
-        while let Some(entry) = it.next() {
-            let Ok(entry) = entry else { continue };
+        // Via the shared walker seam (same yield order and no-follow
+        // policy as the old iterator walk); the old `skip_current_dir`
+        // prunes are emulated with a prefix list: entries below a handled
+        // dir are skipped, exactly as if the walk had never descended.
+        let mut pruned: Vec<PathBuf> = Vec::new();
+        for entry in crate::walker::walk_entries(root, Some(self.max_depth)) {
+            let path = entry.path();
+            if pruned.iter().any(|p| path.starts_with(p)) {
+                continue;
+            }
             if !entry.file_type().is_dir() {
                 continue;
             }
-            let path = entry.path();
             if path == root || !seen.insert(path.to_path_buf()) {
                 continue;
             }
@@ -440,7 +444,7 @@ impl RetentionGenerationsCleaner {
                 self.generations_in(path, out);
                 // Handled via a direct `read_dir` below: keep the bounded
                 // walk out of the generation trees.
-                it.skip_current_dir();
+                pruned.push(path.to_path_buf());
                 continue;
             }
             let kind = self.cache_kind(path, &name);
@@ -452,7 +456,7 @@ impl RetentionGenerationsCleaner {
                         kind,
                     });
                     // A confirmed cache is a leaf: never descend into it.
-                    it.skip_current_dir();
+                    pruned.push(path.to_path_buf());
                 }
                 // Unconfirmed (or non-cache) dirs: keep descending — a
                 // project container may hold candidates deeper down.
@@ -1040,7 +1044,36 @@ mod tests {
         );
     }
 
-    // ── cleaner contract ──
+    // ── C6 walker-migration parity golden ──
+
+    #[test]
+    fn walker_parity_nested_cache_is_single_candidate() {
+        // Pins pre-migration output: a confirmed cache is a leaf
+        // (`skip_current_dir`), so a regenerable name nested inside it is
+        // never a second candidate. A naive seam swap without prune
+        // emulation would report both `.work` and `.work/.npm-cache`.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let video = tmp.path().join("video");
+        std::fs::create_dir_all(video.join(".work/.npm-cache")).unwrap();
+        write_sized(&video.join(".work/blob.bin"));
+        write_sized(&video.join(".work/.npm-cache/deep.bin"));
+        std::fs::write(video.join(".gitignore"), ".work\n.npm-cache\n").unwrap();
+
+        let cleaner = RetentionGenerationsCleaner::new(vec![tmp.path().to_path_buf()]);
+        let paths: Vec<PathBuf> = cleaner
+            .candidates()
+            .iter()
+            .map(|c| c.path.clone())
+            .collect();
+        assert!(
+            paths.contains(&video.join(".work")),
+            "the outer cache is a candidate: {paths:?}"
+        );
+        assert!(
+            !paths.contains(&video.join(".work/.npm-cache")),
+            "the nested cache must never be a second candidate: {paths:?}"
+        );
+    }
 
     #[test]
     fn gitignore_confirmation_ignores_symlinked_gitignore() {
