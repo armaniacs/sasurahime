@@ -354,6 +354,7 @@ pub(crate) fn display_path_for(path: &Path, home: &Path) -> String {
 }
 
 fn print_managed_table(entries: &[ExploreEntry], home: &Path) {
+    println!("※ 親は合計のまま。子の行は内訳の再掲です。");
     let mut table = Table::new();
     if crate::format::use_unicode() {
         table.load_style(UTF8_FULL);
@@ -363,12 +364,13 @@ fn print_managed_table(entries: &[ExploreEntry], home: &Path) {
     table.set_header(vec!["Path", "Size", "Clean with"]);
     for e in entries {
         let cmd = format!("sasurahime clean {}", e.managed.unwrap_or("-"));
-        table.add_row(vec![display_path(&e.path, home), format_bytes(e.size), cmd]);
+        table.add_row(vec![display_path_indented(e, home), format_bytes(e.size), cmd]);
     }
     println!("{table}");
 }
 
 fn print_unmanaged_table(entries: &[ExploreEntry], home: &Path) {
+    println!("※ 親は合計のまま。子の行は内訳の再掲です。");
     let mut table = Table::new();
     if crate::format::use_unicode() {
         table.load_style(UTF8_FULL);
@@ -377,9 +379,33 @@ fn print_unmanaged_table(entries: &[ExploreEntry], home: &Path) {
     }
     table.set_header(vec!["Path", "Size"]);
     for e in entries {
-        table.add_row(vec![display_path(&e.path, home), format_bytes(e.size)]);
+        table.add_row(vec![display_path_indented(e, home), format_bytes(e.size)]);
     }
     println!("{table}");
+}
+
+/// 第2層 (`parent_size.is_some()`) の表示: ファイル名部分だけを `↳ {name}` に
+/// 置き換え、末尾に `(親の{percent}%)` を付ける。`parent_size == 0` のときは
+/// 割合を付けない (ゼロ除算回避)。
+fn display_path_indented(entry: &ExploreEntry, home: &Path) -> String {
+    let base = display_path(&entry.path, home);
+    let Some(parent_size) = entry.parent_size else {
+        return base;
+    };
+    let name = entry
+        .path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("?");
+    let indented = match base.rsplit_once('/') {
+        Some((dir, _)) => format!("{dir}/↳ {name}"),
+        None => format!("↳ {name}"),
+    };
+    if parent_size == 0 {
+        return indented;
+    }
+    let percent = entry.size.saturating_mul(100) / parent_size;
+    format!("{indented} (親の{percent}%)")
 }
 
 /// Runs `open "<path>"` via `std::process::Command`. macOS-only; not unit-tested.

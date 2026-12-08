@@ -36,6 +36,7 @@ pub fn to_explore_item_views(
             abs_path: entry.path,
             size_bytes: entry.size,
             managed_target: entry.managed.map(str::to_string),
+            parent_size_bytes: entry.parent_size,
         })
         .collect()
 }
@@ -709,6 +710,7 @@ mod tests {
             abs_path: dir.clone(),
             size_bytes: 512,
             managed_target: None,
+            parent_size_bytes: None,
         }];
         let delete_items = explore_clean_delete_items(&matched);
         let reporter = crate::progress::DeepSuppressReporter;
@@ -742,12 +744,14 @@ mod tests {
             abs_path: PathBuf::from("/Users/u/.cache/uv"),
             size_bytes: 10,
             managed_target: Some("uv".to_string()),
+            parent_size_bytes: None,
         }];
         let unmanaged = vec![ExploreItemView {
             display_path: "~/.cache/mystery".to_string(),
             abs_path: PathBuf::from("/Users/u/.cache/mystery"),
             size_bytes: 20,
             managed_target: None,
+            parent_size_bytes: None,
         }];
         assert_eq!(
             match_explore_clean_items(
