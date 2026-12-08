@@ -7,10 +7,9 @@
 //!   the walk yields what it can read and finishes normally);
 //! * an optional `max_depth` bounds how deep the walk descends.
 //!
-//! This module only *defines* the seam; migrating the hand-rolled
-//! `WalkDir` sites (mise, project_artifacts, retention_generations,
-//! sccache, varfolders_clone) is follow-up work, not done here —
-//! existing cleaners keep their behaviour unchanged.
+//! Migration completed in round 13: all five `WalkDir` sites (mise,
+//! project_artifacts, retention_generations, sccache, varfolders_clone)
+//! route via [`walk_entries`](crate::walker::walk_entries); see their parity goldens.
 
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
