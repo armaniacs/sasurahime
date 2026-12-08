@@ -40,6 +40,11 @@ All notable changes to sasurahime will be documented in this file. The format is
   artifacts are kept while older generations are removed; video-project
   regenerable caches are deleted only with `.gitignore` confirmation,
   outputs and manuscripts stay protected.
+- **Large Manual targets with one-by-one decisions.** Aerials videos,
+  Claude VM bundles, Code WebStorage and ONNX models are listed with
+  size, recency and trade-offs for individual approval, with a
+  re-download reminder after wallpaper removal and Tier-2
+  re-measurement before execution.
 
 ### Fixed
 
