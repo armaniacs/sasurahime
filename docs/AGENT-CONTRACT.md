@@ -21,7 +21,7 @@
 
 ### 2.3 Exit code
 
-- Single-target: `CleanResult::exit_code() != 0 → exit 1` via `run_and_exit` (`src/main.rs:256-272`).
+- Single-target: `CleanResult::exit_code() != 0 → exit 1` via `run_and_exit` (`src/main.rs:257-272`).
 - `bytes == 0 + failed skip → 1`, else `0`. `SkipCause::Planned` is not failure (`src/cleaner.rs:309-316`).
 - Batch (`clean all` / `clean caches` / `auto`) is report-only, always exit 0 (intentional asymmetry, `src/batch.rs:73`).
 
@@ -35,7 +35,7 @@
 
 | Status | Meaning | Counted in total | `--yes` |
 |---|---|---|---|
-| `Pruneable(n)` | reclaimable bytes | yes (except hints row, netted) | run iff Safe + !quits |
+| `Pruneable(n)` | reclaimable bytes | yes (except hints row, netted) | run iff Safe + auto_clean_allowed() + !quits |
 | `Clean` | nothing to do | n/a | neither |
 | `NotFound` | tool/target absent | n/a | neither |
 | `Unavailable` | cannot measure | no, annotated | neither |
@@ -45,7 +45,7 @@
 
 | Reason | Meaning | Flows |
 |---|---|---|
-| `NeverUnattended` | no opt-in unlocks | auto Risky/Manual + quits-based |
+| `NeverUnattended` | no opt-in unlocks | auto Risky/Manual + quits-based (non-Safe only; Safe+quits set is currently empty) |
 | `NeedsOptIn` | flag unlocks | auto `[policy] include_manual` (Moderate only); all `--include-manual` |
 | `NeedsExplicitSelection` | explicit `clean <target>` or TUI only | `--yes` leftovers with bytes |
 
