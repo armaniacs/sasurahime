@@ -29,7 +29,11 @@
 
 - Unmeasurable (permission / command failure) is excluded from total, never 0 B.
 - `--yes` puts it in neither run nor skipped. `scan` annotates it.
-- Code: `src/scanner.rs` measured_bytes/counts_toward_total.
+- Where the cause is known, the row carries it: `scan --json` gains a `reason`
+  key (absent otherwise, so old documents are unchanged) and verbose `scan`
+  lists `name: reason` lines. Agents should use the reason to choose between
+  retrying with elevation, installing the missing tool, or filing a bug.
+- Code: `src/scanner.rs` measured_bytes/counts_toward_total, `ScanResult::reason`.
 
 ## 3. Status table
 

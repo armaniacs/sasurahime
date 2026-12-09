@@ -137,6 +137,11 @@ pub struct ScanJsonEntry {
     pub risk: &'static str,
     /// Whether a byte estimate is available for this target.
     pub estimable: bool,
+    /// Why the target could not be measured. Absent (not `null`) when the
+    /// cleaner reported no cause, so reason-less rows serialize exactly as
+    /// before and existing golden documents stay byte-identical.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// Serializes the scan document: entries plus the total reclaimable bytes.
@@ -158,6 +163,7 @@ pub fn scan_json_document(
                 status: status_label(&r.status),
                 risk: risks.get(r.name).map(|risk| risk.label()).unwrap_or("-"),
                 estimable: bytes.is_some(),
+                reason: r.reason.clone(),
             }
         })
         .collect();
@@ -167,6 +173,14 @@ pub fn scan_json_document(
         "unreadable_protected_paths": denied,
     });
     serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// `name: reason` lines for rows that carry a detect-failure cause.
+/// Pure so the verbose-only display stays testable without capturing stdout.
+fn unavailable_details(rows: &[ScanResult]) -> Vec<String> {
+    rows.iter()
+        .filter_map(|r| r.reason.as_deref().map(|why| format!("{}: {why}", r.name)))
+        .collect()
 }
 
 /// Runs detect on every available cleaner and returns the results
@@ -364,6 +378,14 @@ pub fn run_scan(cleaners: &[Box<dyn Cleaner>], home: &std::path::Path) {
         println!(
             "\n{unavailable} target(s) unavailable (could not be measured); excluded from the total."
         );
+        // Verbose-only: per-row causes. The default table stays byte-stable
+        // for scripts that parse it; details ride --verbose like the Target
+        // column's primary_target.
+        if crate::context::is_verbose() {
+            for line in unavailable_details(&rows) {
+                println!("  - {line}");
+            }
+        }
     }
 
     if !denied.is_empty() {
@@ -550,6 +572,50 @@ mod tests {
         assert_eq!(parsed["targets"][1]["status"], "unknown");
         assert_eq!(parsed["targets"][0]["risk"], "Safe");
         assert_eq!(parsed["targets"][1]["risk"], "Moderate");
+    }
+
+    #[test]
+    fn scan_json_reason_key_appears_only_when_set() {
+        let with_reason = ScanResult::new("mise", ScanStatus::Unavailable)
+            .with_reason("mise command failed or timed out");
+        let without = ScanResult::new("uv", ScanStatus::Pruneable(10));
+        let mut risks = std::collections::HashMap::new();
+        risks.insert("mise", Risk::Moderate);
+        risks.insert("uv", Risk::Safe);
+        let doc = scan_json_document(&[with_reason, without], 10, &risks, &[]);
+        // Byte check on the raw document: exactly one reason key (the mise
+        // row), so reason-less rows — and existing golden documents — stay
+        // byte-identical.
+        assert_eq!(
+            doc.matches("\"reason\"").count(),
+            1,
+            "only the reason-carrying row may gain a key:\n{doc}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&doc).expect("valid JSON");
+        let targets = parsed["targets"].as_array().unwrap();
+        assert_eq!(
+            targets[0]["reason"], "mise command failed or timed out",
+            "reason rides the row that carries it"
+        );
+        assert!(
+            targets[1].get("reason").is_none(),
+            "reason-less rows serialize exactly as before"
+        );
+    }
+
+    #[test]
+    fn unavailable_details_lists_only_reason_carrying_rows() {
+        let rows = vec![
+            ScanResult::new("mise", ScanStatus::Unavailable)
+                .with_reason("mise command failed or timed out"),
+            ScanResult::new("uv", ScanStatus::Pruneable(10)),
+            ScanResult::new("docker", ScanStatus::Unknown),
+        ];
+        assert_eq!(
+            unavailable_details(&rows),
+            vec!["mise: mise command failed or timed out"]
+        );
+        assert!(unavailable_details(&[]).is_empty());
     }
 
     #[test]

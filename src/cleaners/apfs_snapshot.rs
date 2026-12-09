@@ -201,7 +201,10 @@ impl Cleaner for ApfsSnapshotCleaner {
             Ok(o) if o.status.success() => o,
             // tmutil exists but the command failed/timed out: snapshots cannot
             // be measured, so report unavailable instead of `not found`.
-            _ => return ScanResult::new(self.name(), ScanStatus::Unavailable),
+            _ => {
+                return ScanResult::new(self.name(), ScanStatus::Unavailable)
+                    .with_reason("tmutil listlocalsnapshots failed or timed out")
+            }
         };
         let names = parse_snapshot_names(&String::from_utf8_lossy(&output.stdout));
         if names.is_empty() {
@@ -812,6 +815,10 @@ mod tests {
             matches!(result.status, ScanStatus::Unavailable),
             "expected Unavailable, got {:?}",
             result.status
+        );
+        assert_eq!(
+            result.reason.as_deref(),
+            Some("tmutil listlocalsnapshots failed or timed out")
         );
     }
 
