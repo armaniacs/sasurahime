@@ -15,7 +15,7 @@
 Tauri の frontendDist は `gui/dist` 配下しか配信できず、Web UI も
 `src/web/assets/` 配下に置く必要がある（外部パス参照不可）。
 
-- 置き場所：`gui/dist/icon.png` と `src/web/assets/icon.png`（中身は同一、現行 `gui/src-tauri/icons/icon.png` 11.3KB のコピー）
+- 置き場所：`gui/dist/icon.png`（現行 `gui/src-tauri/icons/icon.png` 11.3KB のコピー。TauriはfrontendDist配下の静的ファイルをそのまま配信する）。Web UI側は配信層が `include_str!`（UTF-8文字列）専用のためバイナリ配置は不可。代わりに `src/web/assets/index.html` 内に base64 data URI でインライン化する（ヘッダーimg＋favicon linkの2箇所。パイプライン改修は invasive なので見送り）
 - 生成手順：`scripts/generate-icon.py` の出力物一覧コメントに header/favicon 用コピーを追記し、将来の作り直し時の再コピー手順を残す。新規スクリプトは作らない
 - 表示サイズはHTML側の `width`/`height` で制御。1024px→28pxのブラウザ縮小の鮮明度は実機目視で検証する
 - 角丸はCSS `border-radius: 22%`（実機で違和感があれば調整）
