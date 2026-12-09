@@ -4,6 +4,21 @@ All notable changes to sasurahime will be documented in this file. The format is
 
 ---
 
+## [Unreleased]
+
+### Added
+
+- **`scan` failure reasons for unmeasurable targets.** `ScanResult` carries an
+  optional machine-readable cause: `scan --json` gains a `reason` key on rows
+  that have one (absent otherwise, so existing documents are unchanged), and
+  verbose `scan` lists `name: reason` lines for unavailable rows. The web
+  scan view follows through the shared JSON document. Seeded with mise
+  (command failure, unparsable active-version output) and `apfs_snapshot`
+  (`tmutil` failure) causes, so agents can choose between retrying with
+  elevation, installing the missing tool, or filing a bug.
+
+---
+
 ## [0.5.4] - 2026-12-09
 
 ### Added
