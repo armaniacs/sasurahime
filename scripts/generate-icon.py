@@ -6,6 +6,11 @@ Outputs (committed to the repo, so cargo build never needs Python):
 - gui/src-tauri/icons/icon.icns (ic07 128 / ic08 256 / ic09 512 / ic10 1024)
 - gui/src-tauri/icons/icon.ico  (16 / 32 / 64 / 128 / 256 PNG payloads)
 
+Downstream copies (not auto-generated — recopy icon.png by hand after
+regenerating, then re-embed the web copy as base64):
+- gui/dist/icon.png  (Tauri header, <img src="icon.png">)
+- src/web/assets/index.html  (header <img> + favicon <link>, data URI)
+
 No iconutil (it rejects valid PNG iconsets) and no Pillow: pixels are drawn
 into a flat RGBA buffer and encoded with zlib + struct.
 """

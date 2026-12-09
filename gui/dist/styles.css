@@ -77,8 +77,14 @@ body {
 
 .app-title-wrap {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: 10px;
+}
+
+.app-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 22%;
 }
 
 .app-title {
