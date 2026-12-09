@@ -134,11 +134,11 @@ fn info_plist_values_other_than_identity_never_reach_output_or_logs() {
     for secret in [SECRET_URL_SCHEME, SECRET_VALUE] {
         assert!(
             !stdout.contains(secret),
-            "stdout leaked {secret}:\n{stdout}"
+            "stdout leaked a forbidden test-secret value:\n{stdout}"
         );
         assert!(
             !stderr.contains(secret),
-            "stderr or log leaked {secret}:\n{stderr}"
+            "stderr or log leaked a forbidden test-secret value:\n{stderr}"
         );
     }
     assert!(keeper.exists() && gone.exists(), "dry-run must not delete");
