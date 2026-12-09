@@ -17,6 +17,17 @@ All notable changes to sasurahime will be documented in this file. The format is
   (`tmutil` failure) causes, so agents can choose between retrying with
   elevation, installing the missing tool, or filing a bug.
 
+### Security
+
+- **Least-privilege `GITHUB_TOKEN` in CI.** `ci.yml` now declares
+  `permissions: contents: read`, matching the existing `release-gui.yml`
+  precedent (CodeQL `missing-workflow-permissions` resolved, verified
+  green with no cache-step elevation needed).
+- **No secret values in test failure output.** The orphan-containers leak
+  assertions no longer interpolate the canary secret into the failure
+  message itself; the stdout/stderr dumps remain for diagnosis
+  (CodeQL `cleartext-logging` resolved).
+
 ---
 
 ## [0.5.4] - 2026-12-09
