@@ -10,6 +10,12 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# Least privilege: read-only by default (mirrors release-gui.yml).
+# If the cache step ever needs more, CI will show it and we elevate
+# that step only.
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: macos-latest
