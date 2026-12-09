@@ -1069,6 +1069,25 @@ function updateExploreControls() {
   document.getElementById("explore-clear-selection").disabled =
     busy || exploreState.selected.size === 0;
 
+  // Header select-all checkbox: checked when every unmanaged row is
+  // selected, indeterminate on partial selection, disabled when there is
+  // nothing to select or interaction is locked. Rendered rows always drive
+  // from exploreState.selected, so this is the single sync point (called
+  // after every render and every row toggle).
+  const selectAll = document.getElementById("explore-select-all");
+  if (selectAll) {
+    const total = exploreState.unmanaged.length;
+    let count = 0;
+    for (const item of exploreState.unmanaged) {
+      if (exploreState.selected.has(item.displayPath)) {
+        count += 1;
+      }
+    }
+    selectAll.checked = total > 0 && count === total;
+    selectAll.indeterminate = count > 0 && count < total;
+    selectAll.disabled = busy || total === 0;
+  }
+
   // The 2-stage gate's second stage only exists while a preview stands.
   const items = exploreState.preview && exploreState.preview.items;
   document.getElementById("explore-confirm-clean").disabled =
@@ -1249,6 +1268,24 @@ async function boot() {
   document
     .getElementById("explore-clear-selection")
     .addEventListener("click", () => clearExploreSelection());
+  document
+    .getElementById("explore-select-all")
+    .addEventListener("change", (ev) => {
+      if (exploreBusy()) {
+        return;
+      }
+      if (ev.target.checked) {
+        // Select-all: same post-change flow as a row toggle (web parity).
+        for (const item of exploreState.unmanaged) {
+          exploreState.selected.add(item.displayPath);
+        }
+        exploreState.preview = null;
+        setHidden(document.getElementById("explore-preview"), true);
+        updateExploreControls();
+      } else {
+        clearExploreSelection();
+      }
+    });
   document
     .getElementById("explore-confirm-clean")
     .addEventListener("click", () => runExploreClean());
