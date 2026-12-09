@@ -1275,13 +1275,16 @@ async function boot() {
         return;
       }
       if (ev.target.checked) {
-        // Select-all: same post-change flow as a row toggle (web parity).
+        // Select-all: same post-change flow as a row toggle (web parity),
+        // then rebuild the rows so their checkboxes reflect the new
+        // selection (the header alone is synced by updateExploreControls,
+        // but row boxes are render-time snapshots).
         for (const item of exploreState.unmanaged) {
           exploreState.selected.add(item.displayPath);
         }
         exploreState.preview = null;
         setHidden(document.getElementById("explore-preview"), true);
-        updateExploreControls();
+        renderExploreResults();
       } else {
         clearExploreSelection();
       }
