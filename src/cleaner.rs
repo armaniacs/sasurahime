@@ -108,6 +108,11 @@ pub struct ScanResult {
     /// Primary cache directory this cleaner monitors.
     /// Populated when running under --verbose. Otherwise empty.
     pub primary_target: Option<String>,
+    /// Why the target could not be measured. `None` on every path that
+    /// produces a measurement; `Some` only where detect degrades to
+    /// `Unavailable`/`Unknown` for a known cause (command failure, timeout,
+    /// untrusted parse). Surfaced to agents by the scan views (C2).
+    pub reason: Option<String>,
 }
 
 impl ScanResult {
@@ -116,6 +121,7 @@ impl ScanResult {
             name,
             status,
             primary_target: None,
+            reason: None,
         }
     }
 
@@ -123,6 +129,14 @@ impl ScanResult {
     /// Callers should gate this behind `crate::context::is_verbose()` as needed.
     pub fn with_target(mut self, target: impl Into<String>) -> Self {
         self.primary_target = Some(target.into());
+        self
+    }
+
+    /// Attaches the machine-readable cause of an unmeasurable result.
+    /// Call only on `Unavailable`/`Unknown` paths with a known cause;
+    /// leave `None` everywhere else so reason-carrying rows stay meaningful.
+    pub fn with_reason(mut self, reason: impl Into<String>) -> Self {
+        self.reason = Some(reason.into());
         self
     }
 }
@@ -636,6 +650,22 @@ mod tests {
     fn scan_result_with_target_sets_primary() {
         let r = ScanResult::new("test", ScanStatus::Clean).with_target("/some/path");
         assert_eq!(r.primary_target.as_deref(), Some("/some/path"));
+    }
+
+    #[test]
+    fn scan_result_new_has_no_reason() {
+        let r = ScanResult::new("test", ScanStatus::Unavailable);
+        assert!(r.reason.is_none());
+    }
+
+    #[test]
+    fn scan_result_with_reason_sets_reason() {
+        let r = ScanResult::new("test", ScanStatus::Unavailable)
+            .with_reason("mise command failed or timed out");
+        assert_eq!(
+            r.reason.as_deref(),
+            Some("mise command failed or timed out")
+        );
     }
 
     // ── Risk ──

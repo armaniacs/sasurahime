@@ -327,13 +327,17 @@ impl Cleaner for MiseCleaner {
             Some(ref s) => s.clone(),
             // mise is installed but the command failed/timed out: the target is
             // present, so report it as unavailable instead of `not found`.
-            None => return ScanResult::new(self.name(), ScanStatus::Unavailable),
+            None => {
+                return ScanResult::new(self.name(), ScanStatus::Unavailable)
+                    .with_reason("mise command failed or timed out")
+            }
         };
         let active = Self::parse_active_versions(&stdout);
         if Self::output_unparseable(&stdout, &active) {
             // Fail closed (PBI 53): report the target as unavailable rather
             // than pruneable when the active-version parse cannot be trusted.
-            return ScanResult::new(self.name(), ScanStatus::Unavailable);
+            return ScanResult::new(self.name(), ScanStatus::Unavailable)
+                .with_reason("mise active-version output is unparseable");
         }
         let pinned = self.get_pinned().clone();
         let unused = self.unused_versions(&active, &pinned);
@@ -687,6 +691,10 @@ mod tests {
             "expected Unavailable, got {:?}",
             detect_result.status
         );
+        assert_eq!(
+            detect_result.reason.as_deref(),
+            Some("mise command failed or timed out")
+        );
     }
 
     // ── fail-closed on unparseable `ls --current` output (PBI 53) ──
@@ -725,6 +733,10 @@ mod tests {
             matches!(detect_result.status, ScanStatus::Unavailable),
             "expected Unavailable, got {:?}",
             detect_result.status
+        );
+        assert_eq!(
+            detect_result.reason.as_deref(),
+            Some("mise active-version output is unparseable")
         );
     }
 
