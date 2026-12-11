@@ -8,6 +8,8 @@ All notable changes to sasurahime will be documented in this file. The format is
 
 ### Added
 
+- **GUI再スキャン中の詳細進捗表示.** `再スキャン` 実行中に完了したクリーナーごとの tick（クリーナー名・完了件数/総数・検出済みサイズ・経過秒）が `#scan-progress` 行に逐次表示される。従来は開始から完了まで無言だった。`scan --json` の出力バイトは不変。
+
 - **`scan` failure reasons for unmeasurable targets.** `ScanResult` carries an
   optional machine-readable cause: `scan --json` gains a `reason` key on rows
   that have one (absent otherwise, so existing documents are unchanged), and
