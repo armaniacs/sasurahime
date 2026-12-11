@@ -433,6 +433,40 @@ pub fn build_scan_json_document(cleaners: &[Box<dyn Cleaner>], home: &std::path:
     scan_json_document(&rows, total, &risks, &denied)
 }
 
+/// Same document as [`build_scan_json_document`], but reports per-cleaner
+/// completion through `on_progress` as detect finishes (cleaner name,
+/// completed count, total available, measured bytes so far). The callback is
+/// observation-only: for the same inputs the returned bytes are identical to
+/// the no-callback builder (pinned by
+/// `build_scan_json_document_with_progress_matches_plain_document`).
+/// GUI scan uses this to narrate long runs; `scan --json` keeps the plain
+/// builder so its output contract never depends on progress plumbing.
+pub fn build_scan_json_document_with_progress<F>(
+    cleaners: &[Box<dyn Cleaner>],
+    home: &std::path::Path,
+    on_progress: F,
+) -> String
+where
+    F: Fn(&str, usize, usize, u64) + Sync,
+{
+    // Same single-`available` pass as `detect_all`: classify once, detect
+    // the available set with the caller's callback, then assemble exactly
+    // like the plain builder below.
+    let available = available_cleaners(cleaners);
+    let results = detect_selected_with_progress(cleaners, &available, on_progress);
+    let (risks, denied) = scan_preamble(cleaners, &available, home);
+    // Same row selection as the table: available cleaners only, sorted by
+    // size, from the one `available` pass.
+    let mut rows: Vec<ScanResult> = available.iter().map(|&i| results[i].clone()).collect();
+    sort_by_size(&mut rows);
+    let total: u64 = rows
+        .iter()
+        .filter(|r| counts_toward_total(r))
+        .filter_map(measured_bytes)
+        .sum();
+    scan_json_document(&rows, total, &risks, &denied)
+}
+
 /// Machine-readable scan: prints one JSON document, no table, no hints and no
 /// prompt. Used by `scan --json` for scripts and CI. The total excludes the
 /// hints row (it overlaps the app-support / library-caches rows); the hints
@@ -687,6 +721,76 @@ mod tests {
             !body.contains("detect_all") && !body.contains("scan_preamble"),
             "run_scan_json must not re-assemble the document outside the builder"
         );
+    }
+
+    #[test]
+    fn build_scan_json_document_with_progress_matches_plain_document() {
+        // The with-progress variant must emit byte-identical JSON: the
+        // callback is observation-only and must never change document content.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cleaners: Vec<Box<dyn Cleaner>> = vec![
+            Box::new(StubCleaner {
+                name: "uv",
+                status: ScanStatus::Pruneable(1234),
+                available: true,
+            }),
+            Box::new(StubCleaner {
+                name: "docker",
+                status: ScanStatus::Unknown,
+                available: true,
+            }),
+            Box::new(StubCleaner {
+                name: "hidden",
+                status: ScanStatus::Pruneable(500),
+                available: false,
+            }),
+        ];
+        let plain = build_scan_json_document(&cleaners, tmp.path());
+        let with_cb =
+            build_scan_json_document_with_progress(&cleaners, tmp.path(), |_, _, _, _| {});
+        assert_eq!(with_cb, plain);
+    }
+
+    #[test]
+    fn scan_progress_callback_reports_each_available_cleaner_once() {
+        // rayon runs detect in parallel, so arrival order is nondeterministic:
+        // assert set membership and monotonic counts, never order.
+        use std::sync::Mutex;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cleaners: Vec<Box<dyn Cleaner>> = vec![
+            Box::new(StubCleaner {
+                name: "uv",
+                status: ScanStatus::Pruneable(1234),
+                available: true,
+            }),
+            Box::new(StubCleaner {
+                name: "docker",
+                status: ScanStatus::Unknown,
+                available: true,
+            }),
+            Box::new(StubCleaner {
+                name: "mise",
+                status: ScanStatus::Clean,
+                available: true,
+            }),
+            Box::new(StubCleaner {
+                name: "hidden",
+                status: ScanStatus::Pruneable(500),
+                available: false,
+            }),
+        ];
+        let seen = Mutex::new(Vec::new());
+        build_scan_json_document_with_progress(&cleaners, tmp.path(), |name, done, total, _| {
+            seen.lock().unwrap().push((name.to_string(), done, total));
+        });
+        let mut seen = seen.into_inner().unwrap();
+        seen.sort();
+        let names: Vec<&str> = seen.iter().map(|(n, _, _)| n.as_str()).collect();
+        assert_eq!(names, vec!["docker", "mise", "uv"]);
+        let mut dones: Vec<usize> = seen.iter().map(|(_, d, _)| *d).collect();
+        dones.sort_unstable();
+        assert_eq!(dones, vec![1, 2, 3]);
+        assert!(seen.iter().all(|(_, _, t)| *t == 3));
     }
 
     #[test]

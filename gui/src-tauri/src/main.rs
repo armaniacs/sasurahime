@@ -16,7 +16,7 @@ use sasurahime::cleaner::{
 use sasurahime::config::Config;
 use sasurahime::progress::ProgressReporter;
 use sasurahime::registry::{all_cleaners, clean_by_name_with_thin, ALL_TARGETS};
-use sasurahime::scanner::build_scan_json_document;
+use sasurahime::scanner::build_scan_json_document_with_progress;
 // GUI parity seam: config saves go through the SAME validation and file
 // write path as web PUT /api/config (no duplicated rules), and the history
 // view reads the library's history module directly.
@@ -643,6 +643,31 @@ fn progress_tick_payload(
     }
 }
 
+/// Scan-stage tick message with elapsed time. The base wording reuses the
+/// library's `tick_message` (file name + count + size, no absolute paths);
+/// the GUI appends its own elapsed readout so the other stages
+/// (preview/clean/explore) keep their existing messages byte-identical.
+fn scan_tick_message(
+    label: &str,
+    name: &str,
+    done: usize,
+    total: usize,
+    size_bytes: u64,
+    elapsed: std::time::Duration,
+) -> String {
+    format!(
+        "{}・経過 {}秒",
+        sasurahime::progress::tick_message(
+            label,
+            std::path::Path::new(name),
+            done,
+            total,
+            size_bytes
+        ),
+        elapsed.as_secs()
+    )
+}
+
 /// The progress-finish event payload.
 fn progress_finish_payload(stage: &'static str, label: &str, total: usize) -> ProgressPayload {
     ProgressPayload {
@@ -1123,12 +1148,35 @@ async fn run_scan(app: AppHandle, state: State<'_, GuiState>) -> Result<String, 
     let home = state.home.clone();
     let config_path = state.config_path.clone();
     let fallback = state.startup_config.clone();
+    let app2 = app.clone();
     let reporter = TauriProgressReporter::new(app, STAGE_SCAN);
+    let scan_started = std::time::Instant::now();
     tauri::async_runtime::spawn_blocking(move || {
         let config = load_config_for_run(&config_path, &fallback);
         let cleaners = all_cleaners(&home, &config);
         reporter.progress_init("スキャン", cleaners.len());
-        let document = build_scan_json_document(&cleaners, &home);
+        // Tick per finished cleaner so long runs narrate themselves; the
+        // document bytes stay identical to `scan --json` (pinned).
+        let document =
+            build_scan_json_document_with_progress(&cleaners, &home, |name, done, total, bytes| {
+                let _ = app2.emit(
+                    PROGRESS_EVENT,
+                    ProgressPayload {
+                        stage: STAGE_SCAN,
+                        message: scan_tick_message(
+                            "スキャン",
+                            name,
+                            done,
+                            total,
+                            bytes,
+                            scan_started.elapsed(),
+                        ),
+                        current: done,
+                        total,
+                        size_bytes: bytes,
+                    },
+                );
+            });
         reporter.progress_finish();
         Ok(document)
     })
@@ -1918,6 +1966,19 @@ mod tests {
     }
 
     // --- progress payloads ----------------------------------------------------
+
+    #[test]
+    fn scan_tick_message_names_cleaner_count_size_and_elapsed() {
+        let msg = scan_tick_message(
+            "スキャン",
+            "mise",
+            3,
+            56,
+            2097152,
+            std::time::Duration::from_secs(12),
+        );
+        assert_eq!(msg, "スキャン: mise (3/56, 2.0 MB)・経過 12秒");
+    }
 
     #[test]
     fn progress_tick_payload_names_the_file_without_absolute_paths() {
