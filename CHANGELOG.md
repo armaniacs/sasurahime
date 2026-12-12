@@ -4,7 +4,16 @@ All notable changes to sasurahime will be documented in this file. The format is
 
 ---
 
-## [Unreleased]
+## [0.5.5] - 2026-12-12
+
+### Added
+
+- **Explore view: select-all checkbox for unmanaged rows.** The unmanaged table header gains a checkbox that selects/clears all rows with tri-state (checked/unchecked/indeterminate) display, reusing the existing selection, preview-invalidation, and busy-guard flow.
+- **App icon in GUI and web headers plus web favicon.** The broom-and-moon icon (28px, 22% rounding) now appears left of the title in the Tauri GUI header and the web topbar; browsers show it as the favicon.
+
+### Fixed
+
+- **Explore select-all header now refreshes its rows.** Checking the header checkbox re-renders the table so row checkboxes reflect the new selection instead of appearing unchanged.
 
 ### Added
 
